@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal, Self
+
+from pydantic import model_validator
+from pydantic_settings import BaseSettings
+
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+DATA_DIR = ROOT_DIR / "data"
+_DEFAULT_SQLITE_URL = f"sqlite:///{(DATA_DIR / 'portal.db').as_posix()}"
+
+
+class Settings(BaseSettings):
+    app_name: str = "Mobile Automation Portal"
+    api_prefix: str = "/api"
+    host: str = "127.0.0.1"
+    port: int = 8000
+    app_env: Literal["local", "staging", "production"] = "local"
+    # Full SQLAlchemy URL (sqlite or future PostgreSQL). Env: DATABASE_URL
+    database_url: str = _DEFAULT_SQLITE_URL
+    # SQLite file path when DATABASE_URL is unset. Env: PORTAL_DB_PATH (relative paths → repo root)
+    portal_db_path: Path | None = None
+    artifacts_dir: Path = DATA_DIR / "artifacts"
+    scripts_dir: Path = DATA_DIR / "scripts"
+    reports_dir: Path = DATA_DIR / "reports"
+    apps_dir: Path = DATA_DIR / "apps"
+    imports_dir: Path = DATA_DIR / "imports"
+    config_dir: Path = DATA_DIR / "config"
+    backups_dir: Path = DATA_DIR / "backups"
+    default_project_name: str = "HP Sprocket Sense"
+    default_project_app_package: str = "com.caglobal.hp.sprocket"
+    default_appium_url: str = "http://127.0.0.1:4723"
+    ios_appium_url: str = "http://127.0.0.1:4723"
+    android_system_port_base: int = 8200
+    ios_wda_local_port_base: int = 8100
+    session_startup_timeout_s: int = 120
+    command_timeout_s: int = 60
+    recovery_attempts: int = 2
+    # Figma personal access token — never commit; never log. Env: FIGMA_ACCESS_TOKEN
+    figma_access_token: str | None = None
+    # Session signing — required outside local; env: AUTH_SECRET_KEY
+    auth_secret_key: str = ""
+    # Optional LOCAL-ONLY bootstrap (never enable in production). Env: LOCAL_AUTH_BOOTSTRAP=1
+    local_auth_bootstrap: bool = False
+    bootstrap_admin_email: str | None = None
+    bootstrap_admin_password: str | None = None
+    # Optional headless worker self-registration (env: WORKER_REGISTRATION_SECRET). Never log.
+    worker_registration_secret: str | None = None
+    worker_heartbeat_stale_seconds: int = 90
+
+    class Config:
+        env_file = str(DATA_DIR / "config" / ".env")
+        extra = "ignore"
+
+    @model_validator(mode="after")
+    def _resolve_database_url(self) -> Self:
+        if os.environ.get("DATABASE_URL"):
+            return self
+        if self.portal_db_path is not None:
+            p = Path(self.portal_db_path)
+            if not p.is_absolute():
+                p = (ROOT_DIR / p).resolve()
+            object.__setattr__(self, "database_url", f"sqlite:///{p.as_posix()}")
+        return self
+
+    @model_validator(mode="after")
+    def _resolve_auth_secret(self) -> Self:
+        if self.auth_secret_key:
+            return self
+        if self.app_env == "local":
+            object.__setattr__(self, "auth_secret_key", "local-dev-only-set-AUTH_SECRET_KEY")
+            return self
+        raise ValueError("AUTH_SECRET_KEY must be set when APP_ENV is not local")
+
+
+settings = Settings()
+
+
+def ensure_directories() -> None:
+    for path in (
+        settings.artifacts_dir,
+        settings.scripts_dir,
+        settings.reports_dir,
+        settings.apps_dir,
+        settings.imports_dir,
+        settings.config_dir,
+        settings.backups_dir,
+    ):
+        path.mkdir(parents=True, exist_ok=True)

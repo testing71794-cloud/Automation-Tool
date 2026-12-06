@@ -1,0 +1,30 @@
+# Local secrets / fixtures — never commit
+data/config/.env
+data/config/auth_fixtures.local.json
+data/config/*.local.json
+data/config/*.local.env
+docker/.env
+*.local.json
+
+# Python / node
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+.pytest_cache/
+
+# Runtime dumps (optional large)
+data/suite_build/automation_cache/screens/*/screenshot.png
+data/artifacts/exec_failures/
+
+# Runtime data, logs, env files, and build output
+data/
+logs/
+.env
+.env*
+dist/
+
+# Temp verification scripts and dumps
+tmp_*
+tmp-*.json
+tmp_els.txt

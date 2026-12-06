@@ -1,0 +1,13 @@
+---
+description: Intelligent Mobile Automation Portal — core guardrails
+alwaysApply: true
+---
+
+# Portal core guardrails
+
+- **Protect execution engine** — extend only; no rewrite of `executor.py`, `automation/session.py`, `automation/nav.py`, or device lock/preflight in `devices.py`.
+- **Preserve data** — never wipe `data/portal.db` or delete `data/suite_build/` without explicit user request. Keep `data/backups/`; restore only when user asks.
+- **Extend, don't rebuild** — additive APIs, UI, `migrations.py`; one portal at `:5173`.
+- **Honest metrics** — no fabricated coverage/pass rates; empty DB → zero denominators, not suite_build cache masquerading as project data.
+- **Phase gate** — docs Phases 1–2 OK anytime; implementation **Phase 3+** only with explicit user instruction (scoped siblings excepted). See `docs/PHASE_PLAN.md` (§29).
+- **Min tokens** — one-pass targeted grep/read; avoid full-repo rescans and unnecessary subagents.

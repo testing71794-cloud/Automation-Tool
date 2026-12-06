@@ -1,0 +1,58 @@
+# Local multi-service shape (API + optional worker placeholder). No secrets in this file.
+# Copy docker/env.example → docker/.env and set AUTH_SECRET_KEY before APP_ENV≠local.
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: map-portal-api:local
+    ports:
+      - "${PORTAL_HOST_PORT:-8000}:8000"
+    env_file:
+      - path: docker/.env
+        required: false
+      - path: data/config/.env
+        required: false
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      HOST: 0.0.0.0
+      PORT: 8000
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+
+  # Placeholder until a headless worker agent process ships; enable with: docker compose --profile worker up
+  worker:
+    profiles: ["worker"]
+    image: alpine:3.20
+    depends_on:
+      api:
+        condition: service_healthy
+    env_file:
+      - path: docker/.env
+        required: false
+      - path: data/config/.env
+        required: false
+    environment:
+      PORTAL_API_BASE: http://api:8000/api
+    command:
+      - /bin/sh
+      - -c
+      - |
+        echo "Worker placeholder — register via $$PORTAL_API_BASE/workers/* (see docs/WORKER_GUIDE.md)"
+        echo "Sleeping; replace this service with a real worker container when ready."
+        sleep infinity
+    restart: unless-stopped

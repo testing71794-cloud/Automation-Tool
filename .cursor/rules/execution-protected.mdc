@@ -1,0 +1,11 @@
+---
+description: Protected Appium execution + navigation modules
+globs: backend/app/services/executor.py,backend/app/automation/**,backend/app/services/devices.py
+alwaysApply: false
+---
+
+# Protected execution surface
+
+- Treat as **production-critical**: session lifecycle, DFD navigation (`nav.py`), pytest worker (`executor.py`), reports finalize-before-quit.
+- Allowed: bugfixes with evidence, logging, non-breaking hooks. Not allowed: architectural rewrite, removing recovery paths, or changing pass/fail semantics.
+- New features integrate via existing APIs (`/execution/*`, locators, scripts) — not duplicate runners.

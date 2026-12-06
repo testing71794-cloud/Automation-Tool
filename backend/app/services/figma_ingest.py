@@ -1,0 +1,426 @@
+"""Deterministic Figma export → Screens/Elements ingest (no paid AI)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import DATA_DIR
+from app.models import Element, FigmaVersion, Screen
+
+DEFAULT_FIGMA_EXPORT = Path(
+    r"C:\Users\HP\Downloads\HP_Sprocket_Sense_Figma_all_Export_2026-12-03.json"
+)
+SUITE_BUILD_DIR = DATA_DIR / "suite_build"
+COVERAGE_LEDGER = SUITE_BUILD_DIR / "coverage_ledger.json"
+FIGMA_SCREENS_SUMMARY = SUITE_BUILD_DIR / "figma_screens_summary.json"
+
+_SCREEN_CODE_RE = re.compile(r"^([A-Z]{2}_\d{2}[A-Z](?:\.\d+)?)")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _json_dumps(value: Any) -> str | None:
+    if value is None:
+        return None
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def resolve_export_path(path: str | Path | None = None) -> tuple[Path, str]:
+    """Return (path, source_kind). Prefer explicit path, then Downloads export, then suite_build."""
+    if path:
+        candidate = Path(path)
+        if not candidate.is_file():
+            raise FileNotFoundError(f"Figma export not found: {candidate}")
+        return candidate, "explicit"
+
+    if DEFAULT_FIGMA_EXPORT.is_file():
+        return DEFAULT_FIGMA_EXPORT, "downloads_export"
+
+    if FIGMA_SCREENS_SUMMARY.is_file():
+        return FIGMA_SCREENS_SUMMARY, "suite_build_summary"
+
+    if COVERAGE_LEDGER.is_file():
+        return COVERAGE_LEDGER, "coverage_ledger"
+
+    raise FileNotFoundError(
+        "No Figma export found. Expected Downloads JSON, figma_screens_summary.json, "
+        "or coverage_ledger.json under data/suite_build."
+    )
+
+
+def _extract_screen_code(name: str | None, screen_id: str, used: set[str]) -> str:
+    base = None
+    if name:
+        compact = name.replace(" ", "_")
+        match = _SCREEN_CODE_RE.match(compact)
+        if match:
+            base = match.group(1)
+        else:
+            token = name.split(" ")[0].strip()
+            if token:
+                base = token[:120]
+    if not base:
+        base = screen_id[:120]
+    code = base
+    if code in used:
+        suffix = screen_id[-8:] if len(screen_id) >= 8 else screen_id
+        code = f"{base}__{suffix}"
+    used.add(code)
+    return code
+
+
+def _archive_export(project_slug: str, source: Path, source_hash: str) -> Path:
+    dest_dir = DATA_DIR / "figma" / project_slug
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{source.stem}.{source_hash[:12]}{source.suffix or '.json'}"
+    if not dest.exists():
+        shutil.copy2(source, dest)
+    return dest
+
+
+def _load_screens_from_export(data: dict[str, Any] | list[Any], source_kind: str) -> list[dict[str, Any]]:
+    if source_kind == "coverage_ledger":
+        assert isinstance(data, dict)
+        rows = data.get("figma_screens") or []
+        elements = data.get("figma_elements") or []
+        by_screen: dict[str, list[dict[str, Any]]] = {}
+        for el in elements:
+            sname = el.get("screen_name") or ""
+            by_screen.setdefault(sname, []).append(
+                {
+                    "id": el.get("component_node") or el.get("key"),
+                    "name": el.get("element_name"),
+                    "type": el.get("element_type"),
+                    "expectedBehavior": el.get("expected_copy") or el.get("expected_state"),
+                    "visible": True,
+                }
+            )
+        screens: list[dict[str, Any]] = []
+        for row in rows:
+            name = row.get("name")
+            screens.append(
+                {
+                    "id": row.get("screen_id") or row.get("key"),
+                    "name": name,
+                    "originalName": name,
+                    "code": row.get("node"),
+                    "rawFigmaNodeId": row.get("node"),
+                    "figmaNodeId": row.get("node"),
+                    "screenCodePrefix": None,
+                    "fileKey": None,
+                    "components": by_screen.get(name or "", []),
+                    "bounds": None,
+                }
+            )
+        return screens
+
+    if isinstance(data, list):
+        return [
+            {
+                **row,
+                "components": row.get("components") or [],
+                "rawFigmaNodeId": row.get("rawFigmaNodeId") or row.get("code") or row.get("figmaNodeId"),
+            }
+            for row in data
+            if isinstance(row, dict)
+        ]
+
+    analysis = data.get("analysis") if isinstance(data, dict) else None
+    if isinstance(analysis, dict) and isinstance(analysis.get("screens"), list):
+        return list(analysis["screens"])
+    if isinstance(data, dict) and isinstance(data.get("screens"), list):
+        return list(data["screens"])
+    raise ValueError("Unsupported Figma JSON shape: no analysis.screens")
+
+
+def _file_keys_from_payload(data: Any, screens: list[dict[str, Any]]) -> str:
+    keys: list[str] = []
+    if isinstance(data, dict):
+        for node in data.get("figmaNodes") or []:
+            fk = node.get("fileKey")
+            if fk and fk not in keys:
+                keys.append(str(fk))
+    for sc in screens:
+        fk = sc.get("fileKey") or sc.get("figmaFileKey")
+        if fk and str(fk) not in keys:
+            keys.append(str(fk))
+    return ",".join(keys) if keys else "unknown"
+
+
+def _version_id_from_payload(data: Any, source: Path) -> str:
+    if isinstance(data, dict):
+        exported = data.get("exportedAt")
+        if exported:
+            return str(exported)
+        nodes = data.get("figmaNodes") or []
+        versions = [str(n.get("versionNumber")) for n in nodes if n.get("versionNumber") is not None]
+        if versions:
+            return "v:" + ",".join(sorted(set(versions)))
+    return source.stem
+
+
+def _design_node_id(screen: dict[str, Any]) -> str:
+    """Stable unique node id for upsert: export screen id, else raw/code."""
+    for key in ("id", "screen_id"):
+        val = screen.get(key)
+        if val:
+            return str(val).strip()
+    for key in ("rawFigmaNodeId", "code", "node", "figmaNodeId"):
+        val = screen.get(key)
+        if val:
+            return str(val).strip()
+    return hashlib.sha1(json.dumps(screen, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
+
+
+def ingest_figma_export(
+    db: Session,
+    project_id: int,
+    *,
+    project_slug: str = "hp-sprocket-sense",
+    path: str | Path | None = None,
+    seed_nav_flows: bool = True,
+) -> dict[str, Any]:
+    source, source_kind = resolve_export_path(path)
+    source_hash = _sha256_file(source)
+    data = json.loads(source.read_text(encoding="utf-8"))
+    screens_payload = _load_screens_from_export(data, source_kind)
+    archived = _archive_export(project_slug, source, source_hash)
+
+    file_key = _file_keys_from_payload(data, screens_payload)
+    version_id = _version_id_from_payload(data, source)
+
+    existing_version = db.scalar(
+        select(FigmaVersion).where(
+            FigmaVersion.project_id == project_id,
+            FigmaVersion.file_key == file_key,
+            FigmaVersion.source_hash == source_hash,
+        )
+    )
+    if existing_version:
+        version = existing_version
+        version.export_path = str(archived)
+        version.fetched_at = datetime.now(timezone.utc)
+        version.version_id = version_id
+        version.notes = f"re-ingest:{source_kind}"
+    else:
+        version = FigmaVersion(
+            project_id=project_id,
+            file_key=file_key,
+            version_id=version_id,
+            fetched_at=datetime.now(timezone.utc),
+            source_hash=source_hash,
+            export_path=str(archived),
+            notes=f"ingest:{source_kind}",
+        )
+        db.add(version)
+        db.flush()
+
+    existing_by_node = {
+        row.figma_node_id: row
+        for row in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
+    }
+    used_codes = {row.screen_code for row in existing_by_node.values()}
+
+    screens_upserted = 0
+    elements_upserted = 0
+
+    for sc in screens_payload:
+        node_id = _design_node_id(sc)
+        name = sc.get("name") or sc.get("originalName") or sc.get("displayScreenName")
+        raw_node = sc.get("rawFigmaNodeId") or sc.get("code") or sc.get("node") or sc.get("figmaNodeId")
+        fingerprint_obj = {
+            "design_id": sc.get("id") or sc.get("screen_id"),
+            "raw_node": raw_node,
+            "file_key": sc.get("fileKey") or sc.get("figmaFileKey"),
+            "classification": sc.get("classification"),
+            "module": sc.get("module") or sc.get("figma_module"),
+        }
+
+        existing = existing_by_node.get(node_id)
+        if existing:
+            screen_code = existing.screen_code
+        else:
+            preferred = sc.get("screenCodePrefix")
+            # Temporarily free nothing — generate unique code
+            screen_code = _extract_screen_code(
+                preferred or (name if isinstance(name, str) else None),
+                node_id,
+                used_codes,
+            )
+            # If code collides with another row's code under different node, extractor already disambiguated.
+
+        bounds = sc.get("bounds")
+        if existing:
+            existing.figma_version_id = version.id
+            existing.name = name
+            existing.fingerprint = _json_dumps(fingerprint_obj)
+            screen = existing
+        else:
+            screen = Screen(
+                project_id=project_id,
+                figma_version_id=version.id,
+                screen_code=screen_code,
+                figma_node_id=node_id,
+                name=name,
+                fingerprint=_json_dumps(fingerprint_obj),
+            )
+            db.add(screen)
+            db.flush()
+            existing_by_node[node_id] = screen
+        screens_upserted += 1
+
+        components = sc.get("components") or []
+        if not components and source_kind == "suite_build_summary":
+            continue
+
+        seen_keys: set[str] = set()
+        for idx, comp in enumerate(components):
+            if not isinstance(comp, dict):
+                continue
+            element_key = str(
+                comp.get("locatorId") or comp.get("id") or comp.get("key") or f"el-{idx}"
+            )
+            if element_key in seen_keys:
+                element_key = f"{element_key}#{idx}"
+            seen_keys.add(element_key)
+            expected = (
+                comp.get("expectedBehavior")
+                or comp.get("expected_copy")
+                or comp.get("validationRules")
+                or comp.get("expected_state")
+            )
+            el_existing = db.scalar(
+                select(Element).where(
+                    Element.project_id == project_id,
+                    Element.screen_id == screen.id,
+                    Element.element_key == element_key,
+                )
+            )
+            el_payload = {
+                "figma_component_node": str(comp.get("id") or comp.get("component_node") or "") or None,
+                "name": comp.get("name") or comp.get("element_name"),
+                "type": comp.get("type") or comp.get("element_type"),
+                "expected_copy": expected,
+                "bounds": _json_dumps(comp.get("bounds") if comp.get("bounds") is not None else bounds),
+            }
+            if el_existing:
+                for key, value in el_payload.items():
+                    setattr(el_existing, key, value)
+            else:
+                db.add(
+                    Element(
+                        project_id=project_id,
+                        screen_id=screen.id,
+                        element_key=element_key,
+                        **el_payload,
+                    )
+                )
+            elements_upserted += 1
+
+    db.commit()
+    db.refresh(version)
+
+    nav_result: dict[str, Any] | None = None
+    if seed_nav_flows:
+        from app.services.nav_flows import seed_nav_flows_from_dfd_map, seed_nav_flows_from_figma_export
+
+        if isinstance(data, dict) and (data.get("applicationFlow") or {}).get("connections"):
+            nav_result = seed_nav_flows_from_figma_export(db, project_id, data)
+        if not nav_result or int(nav_result.get("upserted") or 0) == 0:
+            nav_result = seed_nav_flows_from_dfd_map(db, project_id)
+
+    from app.services.locator_discovery import sync_figma_extracted_locators
+
+    locator_sync = sync_figma_extracted_locators(db, project_id, platform="android")
+    db.commit()
+
+    return {
+        "project_id": project_id,
+        "source_path": str(source),
+        "source_kind": source_kind,
+        "archived_path": str(archived),
+        "source_hash": source_hash,
+        "figma_version_id": version.id,
+        "file_key": file_key,
+        "version_id": version_id,
+        "screens_upserted": screens_upserted,
+        "elements_upserted": elements_upserted,
+        "nav_flows": nav_result,
+        "locators": locator_sync,
+        "message": (
+            f"Ingested {screens_upserted} screens / {elements_upserted} elements from {source_kind}; "
+            f"locators figma_extracted unique={locator_sync.get('unique_values', 0)}"
+        ),
+    }
+
+
+def list_figma_versions(db: Session, project_id: int) -> list[FigmaVersion]:
+    return list(
+        db.scalars(
+            select(FigmaVersion)
+            .where(FigmaVersion.project_id == project_id)
+            .order_by(FigmaVersion.fetched_at.desc())
+        ).all()
+    )
+
+
+def create_figma_version(
+    db: Session,
+    project_id: int,
+    *,
+    file_key: str,
+    source_hash: str | None = None,
+    version_id: str | None = None,
+    export_path: str | None = None,
+    notes: str | None = None,
+) -> FigmaVersion:
+    digest = source_hash or _sha256_text(f"{file_key}:{version_id}:{export_path}:{notes}")
+    existing = db.scalar(
+        select(FigmaVersion).where(
+            FigmaVersion.project_id == project_id,
+            FigmaVersion.file_key == file_key,
+            FigmaVersion.source_hash == digest,
+        )
+    )
+    if existing:
+        if version_id:
+            existing.version_id = version_id
+        if export_path:
+            existing.export_path = export_path
+        if notes:
+            existing.notes = notes
+        existing.fetched_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(existing)
+        return existing
+    row = FigmaVersion(
+        project_id=project_id,
+        file_key=file_key,
+        version_id=version_id,
+        source_hash=digest,
+        export_path=export_path,
+        notes=notes,
+        fetched_at=datetime.now(timezone.utc),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row

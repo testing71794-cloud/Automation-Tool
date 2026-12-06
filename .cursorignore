@@ -1,0 +1,37 @@
+﻿# Python
+**/.venv/
+**/venv/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+
+# Node
+**/node_modules/
+**/dist/
+**/.vite/
+
+# Mobile binaries
+**/*.apk
+**/*.ipa
+**/*.aab
+
+# Secrets and local config
+**/.env
+**/.env.*
+data/config/.env
+**/*credentials*
+**/*secret*
+**/*.pem
+**/*.key
+
+# Large backups and DB copies
+data/backups/*.db
+data/backups/**/*.db
+
+# Logs and bulky runtime output
+logs/
+**/*.log
+data/artifacts/**/*.png
+data/artifacts/**/*.jpg
+data/artifacts/**/*.webp
+data/artifacts/**/screenshots/

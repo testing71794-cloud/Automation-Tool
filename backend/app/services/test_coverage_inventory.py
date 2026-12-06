@@ -1,0 +1,533 @@
+"""Deterministic Master Spec coverage inventory (screens, nav, elements, requirements)."""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import Element, NavFlow, RequirementMapping, Screen, TestCase
+from app.services.nav_flows import action_label_from_steps_json
+
+_DECORATIVE = frozenset(
+    {"icon", "image", "container", "page_indicator", "vector", "rectangle", "ellipse", "line", "other", "frame", "group", "shape"}
+)
+_ACTIONABLE_TYPES = frozenset(
+    {"button", "input", "control", "toggle", "link", "dropdown", "navigation", "modal", "text", "label", "heading", "validation", "component"}
+)
+
+
+def _loads(raw: str | None) -> Any:
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+
+
+def _norm_title(title: str | None) -> str:
+    return re.sub(r"\s+", " ", (title or "").strip().lower())
+
+
+def _screen_prefix(screen: Screen) -> str:
+    code = (screen.screen_code or "").strip().upper()
+    return code.split("_", 1)[0] if code else ""
+
+
+def _is_decorative(el: Element) -> bool:
+    et = (el.type or "").strip().lower()
+    return et in _DECORATIVE
+
+
+def _is_actionable(el: Element) -> bool:
+    if _is_decorative(el):
+        return False
+    et = (el.type or "").strip().lower()
+    if et in _ACTIONABLE_TYPES:
+        return True
+    return bool((el.name or el.element_key or "").strip())
+
+
+def _hardware_blocked_hint(screen: Screen, elements: list[Element]) -> str | None:
+    blob = " | ".join(
+        [screen.name or "", screen.screen_code or ""]
+        + [f"{el.name} {el.type}" for el in elements]
+    )
+    if re.search(r"\b(printer|firmware|bluetooth\s*pair)\b", blob, re.IGNORECASE):
+        return "Hardware-dependent screen; navigation may be blocked without device fixture."
+    return None
+
+
+def _flatten_nav_steps(steps_payload: Any, *, max_items: int = 24) -> list[str]:
+    out: list[str] = []
+
+    def add(item: Any) -> None:
+        if len(out) >= max_items or item is None:
+            return
+        if isinstance(item, str):
+            t = item.strip()
+            if t:
+                out.append(t)
+        elif isinstance(item, list):
+            for child in item:
+                add(child)
+        elif isinstance(item, dict):
+            for key in ("order", "path", "steps", "success", "valid", "home_tabs"):
+                if key in item:
+                    add(item[key])
+            for key, value in item.items():
+                if key in {"order", "path", "steps", "success", "valid", "home_tabs", "case_ids"}:
+                    continue
+                if isinstance(value, str) and value.strip() and key in {"action", "entry", "tile", "dismiss_label", "hook", "screen"}:
+                    out.append(f"{key}: {value.strip()}")
+
+    add(steps_payload)
+    seen: set[str] = set()
+    unique: list[str] = []
+    for line in out:
+        k = line.lower()
+        if k not in seen:
+            seen.add(k)
+            unique.append(line)
+    return unique
+
+CATEGORIES = ("navigation", "functional", "ui", "additional")
+
+_GESTURE_RE = re.compile(r"\b(swipe|gesture|drag|long\s*press)\b", re.IGNORECASE)
+_OVERLAY_RE = re.compile(r"\b(overlay|dialog|modal|dismiss|popup|alert)\b", re.IGNORECASE)
+
+
+def _requirements_for_screen(db: Session, project_id: int, screen: Screen) -> list[RequirementMapping]:
+    code = (screen.screen_code or "").strip()
+    name = (screen.name or "").strip()
+    rows = list(
+        db.scalars(select(RequirementMapping).where(RequirementMapping.project_id == project_id)).all()
+    )
+    out: list[RequirementMapping] = []
+    for row in rows:
+        blob = " ".join(
+            filter(None, [row.screen, row.figma_node, row.title, row.description, row.rule_details])
+        )
+        if code and code in blob:
+            out.append(row)
+        elif name and len(name) > 4 and name in blob:
+            out.append(row)
+    return out
+
+
+def _graph_edges(flows: list[NavFlow]) -> list[dict[str, Any]]:
+    edges: list[dict[str, Any]] = []
+    for flow in flows:
+        if flow.from_screen_id is None or flow.to_screen_id is None:
+            continue
+        edges.append(
+            {
+                "flow_id": flow.id,
+                "flow_key": flow.flow_key,
+                "from_screen_id": flow.from_screen_id,
+                "to_screen_id": flow.to_screen_id,
+                "action": action_label_from_steps_json(flow.steps_json),
+            }
+        )
+    return edges
+
+
+def _roots(edges: list[dict[str, Any]]) -> set[int]:
+    to_ids = {e["to_screen_id"] for e in edges}
+    from_ids = {e["from_screen_id"] for e in edges}
+    roots = from_ids - to_ids
+    return roots if roots else from_ids
+
+
+def _shortest_path(
+    edges: list[dict[str, Any]], *, roots: set[int], target_id: int
+) -> list[dict[str, Any]] | None:
+    adj: dict[int, list[dict[str, Any]]] = {}
+    for e in edges:
+        adj.setdefault(e["from_screen_id"], []).append(e)
+    from collections import deque
+
+    queue: deque[tuple[int, list[dict[str, Any]]]] = deque((r, []) for r in sorted(roots))
+    visited: set[int] = set()
+    while queue:
+        node, path = queue.popleft()
+        if node in visited:
+            continue
+        visited.add(node)
+        if node == target_id:
+            return path
+        for e in adj.get(node, []):
+            nxt = e["to_screen_id"]
+            if nxt in visited:
+                continue
+            queue.append((nxt, [*path, e]))
+    return None
+
+
+def resolve_launch_journey(
+    screen: Screen,
+    flows: list[NavFlow],
+    screen_by_id: dict[int, Screen],
+) -> tuple[list[str], list[dict[str, Any]], str | None]:
+    """Launch→target journey from nav_flows / graph only (never invent edges)."""
+    landing = [f for f in flows if f.to_screen_id == screen.id]
+    landing.sort(key=lambda f: (f.flow_key or ""))
+    for flow in landing:
+        payload = _loads(flow.steps_json)
+        lines = _flatten_nav_steps(payload)
+        if lines:
+            structured = [
+                {
+                    "kind": "nav",
+                    "text": line,
+                    "flow_id": flow.id,
+                    "flow_key": flow.flow_key,
+                    "source": f"nav_flow:{flow.id}:steps_json",
+                }
+                for line in lines
+            ]
+            human = ["Launch app", *lines]
+            clarify = None
+            blob = json.dumps(payload) if payload is not None else ""
+            if not any(screen.screen_code and screen.screen_code.lower() in line.lower() for line in lines):
+                clarify = "Journey path from DFD steps does not explicitly name target screen code."
+            return human, structured, clarify
+
+    edges = _graph_edges(flows)
+    path_edges = _shortest_path(edges, roots=_roots(edges), target_id=screen.id)
+    if path_edges:
+        human: list[str] = ["Launch app"]
+        structured = []
+        for e in path_edges:
+            src = screen_by_id.get(e["from_screen_id"])
+            dst = screen_by_id.get(e["to_screen_id"])
+            label = e.get("action") or f"Navigate {src.screen_code if src else e['from_screen_id']} → {dst.screen_code if dst else e['to_screen_id']}"
+            human.append(label)
+            structured.append(
+                {
+                    "kind": "nav",
+                    "text": label,
+                    "from_screen_id": e["from_screen_id"],
+                    "to_screen_id": e["to_screen_id"],
+                    "flow_id": e["flow_id"],
+                    "flow_key": e["flow_key"],
+                    "source": f"nav_flow:{e['flow_id']}:edge",
+                }
+            )
+        return human, structured, None
+
+    return [], [], "No launch→target path in nav_flows graph or DFD steps for this screen."
+
+
+def _category_from_case(row: TestCase) -> str | None:
+    td = _loads(row.test_data)
+    if isinstance(td, dict) and td.get("category") in CATEGORIES:
+        return str(td["category"])
+    title = _norm_title(row.title)
+    if title.startswith("navigate to") or title.startswith("verify navigation"):
+        return "navigation"
+    if title.startswith("verify ui presentation"):
+        return "ui"
+    if title.startswith("verify interactive elements") or title.startswith("verify all documented elements"):
+        return "functional"
+    return None
+
+
+def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) -> set[str]:
+    covered: set[str] = set()
+    rows = db.scalars(
+        select(TestCase).where(TestCase.project_id == project_id, TestCase.screen_id.in_(screen_ids))
+    ).all()
+    for row in rows:
+        sid = row.screen_id
+        if sid is None:
+            continue
+        cat = _category_from_case(row)
+        if cat:
+            covered.add(f"{cat}:{sid}")
+        td = _loads(row.test_data)
+        if isinstance(td, dict):
+            for iid in td.get("inventory_item_ids") or []:
+                covered.add(str(iid))
+    return covered
+
+
+def build_coverage_inventory(
+    db: Session,
+    project_id: int,
+    *,
+    screen_ids: list[int],
+) -> dict[str, Any]:
+    if not screen_ids:
+        return {
+            "selected_screen_ids": [],
+            "screens": [],
+            "items": [],
+            "metrics": {c: {"total": 0, "covered": 0, "pct": 0.0} for c in CATEGORIES},
+        }
+
+    screens = list(
+        db.scalars(select(Screen).where(Screen.project_id == project_id, Screen.id.in_(screen_ids))).all()
+    )
+    screens.sort(key=lambda s: (s.screen_code or "", s.id))
+    screen_set = {s.id for s in screens}
+    flows = list(
+        db.scalars(select(NavFlow).where(NavFlow.project_id == project_id).order_by(NavFlow.flow_key)).all()
+    )
+    all_screen_ids = screen_set | {f.from_screen_id for f in flows if f.from_screen_id} | {
+        f.to_screen_id for f in flows if f.to_screen_id
+    }
+    screen_by_id = {
+        int(s.id): s
+        for s in db.scalars(select(Screen).where(Screen.project_id == project_id, Screen.id.in_(all_screen_ids))).all()
+    }
+    edges = _graph_edges(flows)
+    already_covered = covered_inventory_ids(db, project_id, screen_set)
+
+    elements_by_screen: dict[int, list[Element]] = {s.id: [] for s in screens}
+    for el in db.scalars(
+        select(Element).where(Element.project_id == project_id, Element.screen_id.in_(screen_ids))
+    ).all():
+        elements_by_screen.setdefault(el.screen_id, []).append(el)
+
+    items: list[dict[str, Any]] = []
+    for screen in screens:
+        elements = elements_by_screen.get(screen.id, [])
+        actionable = [e for e in elements if _is_actionable(e)]
+        blocked = _hardware_blocked_hint(screen, actionable)
+        journey_human, journey_struct, clarify = resolve_launch_journey(screen, flows, screen_by_id)
+
+        items.append(
+            {
+                "item_id": f"navigation:{screen.id}:journey",
+                "screen_id": screen.id,
+                "screen_code": screen.screen_code,
+                "category": "navigation",
+                "kind": "launch_journey",
+                "positive_applicable": True,
+                "negative_applicable": False,
+                "boundary_applicable": False,
+                "status": "covered" if f"navigation:{screen.id}" in already_covered else "pending",
+                "blocked": blocked,
+                "clarification_required": clarify,
+                "evidence": {"steps": journey_human, "structured": journey_struct},
+            }
+        )
+
+        for e in edges:
+            if e["to_screen_id"] == screen.id:
+                items.append(
+                    {
+                        "item_id": f"navigation:{screen.id}:incoming:{e['flow_id']}",
+                        "screen_id": screen.id,
+                        "category": "navigation",
+                        "kind": "incoming_transition",
+                        "from_screen_id": e["from_screen_id"],
+                        "flow_key": e["flow_key"],
+                        "action": e.get("action"),
+                        "status": "pending",
+                    }
+                )
+            if e["from_screen_id"] == screen.id:
+                items.append(
+                    {
+                        "item_id": f"navigation:{screen.id}:outgoing:{e['flow_id']}",
+                        "screen_id": screen.id,
+                        "category": "navigation",
+                        "kind": "outgoing_transition",
+                        "to_screen_id": e["to_screen_id"],
+                        "flow_key": e["flow_key"],
+                        "action": e.get("action"),
+                        "status": "pending",
+                    }
+                )
+
+        steps_blob = json.dumps([f.steps_json for f in flows if f.to_screen_id == screen.id])
+        if _GESTURE_RE.search(steps_blob):
+            items.append(
+                {
+                    "item_id": f"navigation:{screen.id}:gesture",
+                    "screen_id": screen.id,
+                    "category": "navigation",
+                    "kind": "gesture_transition",
+                    "status": "pending",
+                    "evidence": "steps_json mentions gesture/swipe",
+                }
+            )
+        if _OVERLAY_RE.search(steps_blob) or any(
+            (el.type or "").lower() in {"modal", "dialog"} for el in elements
+        ):
+            items.append(
+                {
+                    "item_id": f"navigation:{screen.id}:overlay",
+                    "screen_id": screen.id,
+                    "category": "navigation",
+                    "kind": "overlay_or_dialog",
+                    "status": "pending",
+                }
+            )
+
+        for req in _requirements_for_screen(db, project_id, screen):
+            items.append(
+                {
+                    "item_id": f"functional:{screen.id}:req:{req.requirement_code}",
+                    "screen_id": screen.id,
+                    "category": "functional",
+                    "kind": "requirement",
+                    "requirement_code": req.requirement_code,
+                    "title": req.title,
+                    "rule_details": req.rule_details,
+                    "positive_applicable": True,
+                    "negative_applicable": bool(req.rule_details and "invalid" in (req.rule_details or "").lower()),
+                    "boundary_applicable": bool(req.rule_details and "bound" in (req.rule_details or "").lower()),
+                    "status": "pending",
+                }
+            )
+
+        for el in actionable:
+            et = (el.type or "").lower()
+            items.append(
+                {
+                    "item_id": f"functional:{screen.id}:el:{el.id}",
+                    "screen_id": screen.id,
+                    "category": "functional",
+                    "kind": "interactive_element",
+                    "element_id": el.id,
+                    "element_key": el.element_key,
+                    "element_type": el.type,
+                    "name": el.name,
+                    "positive_applicable": True,
+                    "negative_applicable": et == "input" or et == "validation",
+                    "boundary_applicable": et == "input",
+                    "status": "pending",
+                    "blocked": blocked,
+                }
+            )
+
+        for el in elements:
+            if _is_decorative(el) and not (el.name or el.expected_copy):
+                continue
+            verifiable = (el.type or "").lower() in _ACTIONABLE_TYPES or bool(el.element_key)
+            items.append(
+                {
+                    "item_id": f"ui:{screen.id}:el:{el.id}",
+                    "screen_id": screen.id,
+                    "category": "ui",
+                    "kind": "visible_element",
+                    "element_id": el.id,
+                    "element_key": el.element_key,
+                    "verification": "appium" if verifiable and not _is_decorative(el) else "visual_check",
+                    "clarification_required": None
+                    if verifiable
+                    else "No actionable locator fields — visual/manual check only.",
+                    "status": "pending",
+                }
+            )
+
+        # Additional coverage inventory (pos/neg/boundary/edge/interruption/permission/platform)
+        screen_blob = " ".join(
+            filter(None, [screen.name, screen.screen_code, *(el.name or "" for el in elements)])
+        ).lower()
+        additional_kinds = [
+            ("positive", True, True),
+            ("negative", True, "error" in screen_blob or "invalid" in screen_blob or any(
+                (el.element_key or "").endswith(("_input", "_checkbox")) for el in actionable
+            )),
+            ("boundary", True, any((el.element_key or "").endswith("_input") for el in actionable)),
+            ("edge", True, "state/" in (screen.name or "").lower()),
+            ("interruption", True, True),
+            ("permission", True, "permission" in screen_blob),
+            ("platform", True, True),
+        ]
+        for kind, _always, applicable in additional_kinds:
+            if not applicable:
+                continue
+            items.append(
+                {
+                    "item_id": f"additional:{screen.id}:{kind}",
+                    "screen_id": screen.id,
+                    "screen_code": screen.screen_code,
+                    "category": "additional",
+                    "kind": kind,
+                    "status": "covered" if f"additional:{screen.id}" in already_covered else "pending",
+                    "blocked": blocked,
+                }
+            )
+
+    # Mark covered items from existing cases
+    for item in items:
+        base = f"{item['category']}:{item['screen_id']}"
+        if base in already_covered:
+            item["status"] = "covered"
+        elif item["item_id"].startswith(base):
+            pass
+
+    metrics: dict[str, dict[str, Any]] = {}
+    for cat in CATEGORIES:
+        cat_items = [i for i in items if i["category"] == cat]
+        total = len(cat_items)
+        covered = sum(1 for i in cat_items if i.get("status") == "covered")
+        metrics[cat] = {
+            "total": total,
+            "covered": covered,
+            "pct": round(100.0 * covered / total, 1) if total else 0.0,
+        }
+
+    return {
+        "selected_screen_ids": screen_ids,
+        "screens": [
+            {
+                "screen_id": s.id,
+                "screen_code": s.screen_code,
+                "name": s.name,
+                "prefix": _screen_prefix(s),
+                "element_count": len(elements_by_screen.get(s.id, [])),
+                "actionable_count": sum(1 for e in elements_by_screen.get(s.id, []) if _is_actionable(e)),
+            }
+            for s in screens
+        ],
+        "items": items,
+        "metrics": metrics,
+    }
+
+
+def build_coverage_report(
+    inventory: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    *,
+    duplicate_titles: list[str] | None = None,
+) -> dict[str, Any]:
+    proposed_ids = {c.get("inventory_item_id") for c in candidates}
+    covered: list[str] = []
+    uncovered: list[str] = []
+    blocked: list[str] = []
+    unsupported: list[str] = []
+    clarification_required: list[str] = []
+    duplicates: list[str] = list(duplicate_titles or [])
+
+    for item in inventory.get("items") or []:
+        iid = item["item_id"]
+        if item.get("status") == "covered" or iid in proposed_ids:
+            covered.append(iid)
+            continue
+        if item.get("blocked"):
+            blocked.append(iid)
+        elif item.get("clarification_required"):
+            clarification_required.append(iid)
+        elif item.get("verification") == "visual_check":
+            clarification_required.append(iid)
+        else:
+            uncovered.append(iid)
+
+    return {
+        "covered": covered,
+        "uncovered": uncovered,
+        "duplicates": duplicates,
+        "unsupported": unsupported,
+        "blocked": blocked,
+        "clarification_required": clarification_required,
+        "metrics": inventory.get("metrics") or {},
+    }

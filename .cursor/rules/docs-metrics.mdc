@@ -1,0 +1,11 @@
+---
+description: Evidence and reporting honesty
+alwaysApply: true
+---
+
+# Metrics and evidence
+
+- Dashboard and reports must cite SQLite (or explicit run artifacts) for numerators/denominators.
+- Do not claim 100% coverage, full suite pass, or device execution without `run_id`, logs, or report files.
+- Mock/API/UI smoke ≠ physical Android/iOS pass — label each validation tier in docs and commit messages.
+- Update `docs/VALIDATION_RESULTS.md` only from real runs.

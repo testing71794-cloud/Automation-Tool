@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+from datetime import datetime, timezone
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.models import Element, Execution, GeneratedScript, Locator, NavFlow, Project, Screen, TestCase
+from app.schemas import DashboardStats, ExecutionOut, LastRunStats
+from app.services.devices import list_android_devices, list_ios_devices_via_host
+
+_MANUAL_TAG_RE = re.compile(
+    r"(?:^|[\s|,;|/_\-])manual(?:[\s\-_]*(?:qa|hardware|e2e|only))?(?:$|[\s|,;|/_\-])",
+    re.IGNORECASE,
+)
+
+
+def _is_manual_only(tag: str | None, readiness: str | None) -> bool:
+    """True when suite marks the case as manual-only (not Appium-eligible)."""
+    for raw in (tag, readiness):
+        text = (raw or "").strip()
+        if not text:
+            continue
+        # Tokenize so readiness pipes like "smoke|locators_present" are checked per segment.
+        for part in re.split(r"[|,;/]+", text):
+            piece = part.strip()
+            if not piece:
+                continue
+            if _MANUAL_TAG_RE.search(f" {piece} "):
+                return True
+    return False
+
+
+def _pct(num: int, den: int) -> float:
+    return round((num / den) * 100, 2) if den else 0.0
+
+
+def build_dashboard(db: Session, project: Project, platform: str = "android") -> DashboardStats:
+    pid = project.id
+    in_project = TestCase.project_id == pid
+    total_cases = db.scalar(select(func.count()).select_from(TestCase).where(in_project)) or 0
+
+    # Automation-eligible: exclude explicit Manual* tags/readiness.
+    tag_rows = db.execute(
+        select(TestCase.automation_tag, TestCase.automation_readiness).where(in_project)
+    ).all()
+    automation_eligible = sum(1 for tag, readiness in tag_rows if not _is_manual_only(tag, readiness))
+
+    automated = (
+        db.scalar(
+            select(func.count()).select_from(TestCase).where(in_project, TestCase.has_script.is_(True))
+        )
+        or 0
+    )
+
+    scripts_generated = (
+        db.scalar(
+            select(func.count(func.distinct(GeneratedScript.case_id))).where(
+                GeneratedScript.project_id == pid,
+                GeneratedScript.platform == platform,
+            )
+        )
+        or 0
+    )
+    scripts_syntax_valid = (
+        db.scalar(
+            select(func.count(func.distinct(GeneratedScript.case_id))).where(
+                GeneratedScript.project_id == pid,
+                GeneratedScript.platform == platform,
+                GeneratedScript.syntax_valid.is_(True),
+            )
+        )
+        or 0
+    )
+
+    cases_with_locators = (
+        db.scalar(
+            select(func.count(func.distinct(Locator.case_id))).where(
+                Locator.project_id == pid,
+                Locator.case_id.is_not(None),
+                Locator.case_id != "",
+            )
+        )
+        or 0
+    )
+    locators_verified_cases = (
+        db.scalar(
+            select(func.count(func.distinct(Locator.case_id))).where(
+                Locator.project_id == pid,
+                Locator.verification_status == "verified",
+                Locator.case_id.is_not(None),
+                Locator.case_id != "",
+            )
+        )
+        or 0
+    )
+
+    figma_screens = db.scalar(select(func.count()).select_from(Screen).where(Screen.project_id == pid)) or 0
+    figma_elements = (
+        db.scalar(select(func.count()).select_from(Element).where(Element.project_id == pid)) or 0
+    )
+    nav_flows = db.scalar(select(func.count()).select_from(NavFlow).where(NavFlow.project_id == pid)) or 0
+
+    status_col = TestCase.android_status if platform == "android" else TestCase.ios_status
+    counts = dict(
+        db.execute(select(status_col, func.count()).where(in_project).group_by(status_col)).all()
+    )
+    pending = int(counts.get("pending", 0))
+    passed = int(counts.get("passed", 0))
+    failed = int(counts.get("failed", 0))
+    blocked = int(counts.get("blocked", 0))
+    skipped = int(counts.get("skipped", 0)) + int(counts.get("error", 0))
+
+    executed = passed + failed + blocked + skipped
+    # coverage_pct = script generation among eligible only (NOT verified automation).
+    coverage_pct = _pct(scripts_generated, automation_eligible or total_cases)
+    pass_rate_pct = _pct(passed, executed)
+
+    last_exec = db.scalar(
+        select(Execution)
+        .where(Execution.project_id == pid)
+        .order_by(Execution.created_at.desc())
+        .limit(1)
+    )
+    if last_exec:
+        last_run = LastRunStats(
+            run_id=last_exec.run_id,
+            status=last_exec.status,
+            platform=last_exec.platform,
+            passed=int(last_exec.passed or 0),
+            failed=int(last_exec.failed or 0),
+            blocked=int(last_exec.blocked or 0),
+            skipped=int(last_exec.skipped or 0),
+            infra=int(last_exec.error_infra or 0),
+            total=int(last_exec.total or 0),
+            created_at=last_exec.created_at,
+        )
+        last_run_den = (
+            last_run.passed + last_run.failed + last_run.blocked + last_run.skipped + last_run.infra
+        )
+        last_run_pass_pct = _pct(last_run.passed, last_run_den)
+    else:
+        last_run = LastRunStats()
+        last_run_pass_pct = 0.0
+
+    ratios = {
+        "script_generation_pct": coverage_pct,
+        "syntax_valid_pct": _pct(scripts_syntax_valid, scripts_generated),
+        "locator_mapped_pct": _pct(cases_with_locators, total_cases),
+        "locators_verified_pct": _pct(locators_verified_cases, total_cases),
+        "verified_of_mapped_pct": _pct(locators_verified_cases, cases_with_locators),
+        "suite_pass_rate_pct": pass_rate_pct,
+        "last_run_pass_pct": last_run_pass_pct,
+        # Explicitly NOT equal to has_script / scripts_generated:
+        "runtime_passed_pct": _pct(passed, total_cases),
+    }
+
+    meta = {
+        "definitions": {
+            "total_cases": "Count of test_cases for the project.",
+            "automation_eligible": (
+                "Cases whose automation_tag/readiness is not Manual / Manual-QA / "
+                "Manual-Hardware / Manual-E2E."
+            ),
+            "scripts_generated": (
+                f"Distinct case_ids in generated_scripts for platform={platform}. "
+                "Not runtime-verified."
+            ),
+            "scripts_syntax_valid": (
+                f"Distinct case_ids in generated_scripts with syntax_valid=True "
+                f"for platform={platform}."
+            ),
+            "cases_with_locators": "Distinct case_ids that have any locator row.",
+            "locators_verified_cases": (
+                "Distinct case_ids with ≥1 locator marked verification_status=verified. "
+                "Not the same as has_script or android_status=passed."
+            ),
+            "figma_screens": "Count of screens rows.",
+            "figma_elements": "Count of elements rows.",
+            "nav_flows": "Count of nav_flows rows.",
+            "last_run": "Most recent executions row counts (passed/failed/blocked/skipped/infra).",
+            "automated": "Legacy: test_cases.has_script=True count. Do not treat as runtime-verified.",
+            "passed": f"Suite-wide {platform}_status == passed (cumulative), not last-run only.",
+            "coverage_pct": "Alias of ratios.script_generation_pct — not verified automation coverage.",
+        },
+        "denominators": {
+            "script_generation_pct": "automation_eligible (fallback total_cases if eligible=0)",
+            "syntax_valid_pct": "scripts_generated",
+            "locator_mapped_pct": "total_cases",
+            "locators_verified_pct": "total_cases",
+            "verified_of_mapped_pct": "cases_with_locators",
+            "suite_pass_rate_pct": "passed+failed+blocked+skipped (excludes pending)",
+            "last_run_pass_pct": "last_run passed+failed+blocked+skipped+infra",
+            "runtime_passed_pct": "total_cases",
+            "coverage_pct": "same as script_generation_pct",
+            "pass_rate_pct": "same as suite_pass_rate_pct",
+        },
+        "warnings": [
+            "Do not treat scripts_generated or has_script as runtime-verified.",
+            "Do not treat suite-wide passed as locator-verified automation.",
+            "coverage_pct is script generation only — not overall automation coverage.",
+        ],
+    }
+
+    module_rows = db.execute(
+        select(TestCase.module, status_col, func.count())
+        .where(in_project)
+        .group_by(TestCase.module, status_col)
+    ).all()
+    module_map: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for module, status, count in module_rows:
+        key = module or "Unassigned"
+        module_map[key][status or "pending"] += count
+    module_results = [
+        {"module": module, "counts": dict(counts_)}
+        for module, counts_ in sorted(module_map.items(), key=lambda x: x[0])
+    ]
+
+    recent = list(
+        db.scalars(
+            select(Execution)
+            .where(Execution.project_id == pid)
+            .order_by(Execution.created_at.desc())
+            .limit(10)
+        ).all()
+    )
+    trends = [
+        {
+            "run_id": e.run_id,
+            "platform": e.platform,
+            "passed": e.passed,
+            "failed": e.failed,
+            "blocked": e.blocked,
+            "skipped": e.skipped,
+            "infra": e.error_infra,
+            "created_at": e.created_at.isoformat() if e.created_at else None,
+            "status": e.status,
+        }
+        for e in reversed(recent)
+    ]
+
+    locator_rows = db.execute(
+        select(Locator.verification_status, func.count())
+        .where(Locator.project_id == pid)
+        .group_by(Locator.verification_status)
+    ).all()
+    locator_summary = {status or "unknown": count for status, count in locator_rows}
+
+    devices = list_android_devices() + list_ios_devices_via_host()
+    return DashboardStats(
+        project_id=pid,
+        project_name=project.name,
+        total=total_cases,
+        automated=automated,
+        pending=pending,
+        passed=passed,
+        failed=failed,
+        blocked=blocked,
+        skipped=skipped,
+        coverage_pct=coverage_pct,
+        pass_rate_pct=pass_rate_pct,
+        total_cases=total_cases,
+        automation_eligible=automation_eligible,
+        scripts_generated=int(scripts_generated),
+        scripts_syntax_valid=int(scripts_syntax_valid),
+        locators_verified_cases=int(locators_verified_cases),
+        cases_with_locators=int(cases_with_locators),
+        figma_screens=int(figma_screens),
+        figma_elements=int(figma_elements),
+        nav_flows=int(nav_flows),
+        last_run=last_run,
+        ratios=ratios,
+        meta=meta,
+        connected_devices=[d.model_dump() for d in devices],
+        recent_executions=[ExecutionOut.model_validate(e) for e in recent],
+        module_results=module_results,
+        trends=trends,
+        locator_summary=locator_summary,
+        last_updated=datetime.now(timezone.utc),
+    )
