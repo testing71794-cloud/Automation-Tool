@@ -10,6 +10,7 @@ import {
   type ScreenPreview,
   type ScreenRow,
   type TestCaseGenerateResult,
+  withProject,
 } from '@/lib/api'
 import { useProject } from '@/lib/project'
 import { Button } from '@/components/ui/button'
@@ -53,6 +54,44 @@ function formatCountdown(secondsRemaining: number | null | undefined, expired?: 
   return `${mins}m remaining`
 }
 
+const COVERAGE_DIMENSIONS = ['navigation', 'functional', 'ui', 'element', 'requirement'] as const
+type CoverageDimension = (typeof COVERAGE_DIMENSIONS)[number]
+const DIMENSION_LABEL: Record<CoverageDimension, string> = {
+  navigation: 'Navigation',
+  functional: 'Functional',
+  ui: 'UI',
+  element: 'Element',
+  requirement: 'Requirement',
+}
+
+type ConvertJob = {
+  status: 'running' | 'cancelled' | 'completed' | 'failed'
+  screenIds: number[]
+  doneIds: number[]
+  inserted: number
+  candidates: number
+  insertedCaseIds: string[]
+  log: { screen_id: number; inserted: number; candidates: number; message: string }[]
+  error?: string
+  startedAt: string
+  finishedAt?: string
+}
+
+function screenModule(row: ScreenRow): string {
+  const code = (row.screen_code || '').trim().toUpperCase()
+  return code ? code.split('_', 1)[0] : '—'
+}
+
+function downloadJson(filename: string, data: unknown) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 export function FigmaFlowPage() {
   const { project } = useProject()
   const [versions, setVersions] = useState<FigmaVersion[]>([])
@@ -81,7 +120,11 @@ export function FigmaFlowPage() {
   const [preview, setPreview] = useState<Record<string, unknown> | null>(null)
   const [checkedScreenIds, setCheckedScreenIds] = useState<Set<number>>(() => new Set())
   const [convertPreview, setConvertPreview] = useState<TestCaseGenerateResult | null>(null)
-  const [coverageFocus, setCoverageFocus] = useState<'navigation' | 'functional' | 'ui' | null>(null)
+  const [coverageFocus, setCoverageFocus] = useState<CoverageDimension | null>(null)
+  const [coverageStateFilter, setCoverageStateFilter] = useState<'all' | 'covered' | 'unresolved'>('all')
+  const [moduleFilter, setModuleFilter] = useState('')
+  const [convertJob, setConvertJob] = useState<ConvertJob | null>(null)
+  const cancelConvertRef = useRef(false)
   const [nowTick, setNowTick] = useState(() => Date.now())
   const pollRef = useRef<number | null>(null)
 
@@ -408,50 +451,122 @@ export function FigmaFlowPage() {
     }
   }
 
-  const onConvertInsert = async () => {
-    const ids = [...checkedScreenIds]
-    if (!ids.length) return
-    if (!window.confirm(`Insert generated cases for ${ids.length} screen(s)? (additive only)`)) return
-    setBusy('convert-insert')
+  const refreshCoverage = async (ids: number[]) => {
+    const result = await api.generateTestCases({
+      dry_run: true,
+      screen_ids: ids,
+      categories: ['navigation', 'functional', 'ui', 'additional'],
+    })
+    setConvertPreview(result)
+  }
+
+  const runConvertJob = async (job: ConvertJob, fixGapsOnly: boolean) => {
+    cancelConvertRef.current = false
+    setBusy(fixGapsOnly ? 'fix-gaps' : 'convert-insert')
+    let current: ConvertJob = { ...job, status: 'running', error: undefined }
+    setConvertJob(current)
     try {
-      const result = await api.generateTestCases({
-        dry_run: false,
-        screen_ids: ids,
-        categories: ['navigation', 'functional', 'ui', 'additional'],
-      })
-      setConvertPreview(result)
-      setMessage(String(result.message || `Inserted ${result.inserted ?? 0} case(s)`))
+      for (const sid of current.screenIds) {
+        if (current.doneIds.includes(sid)) continue
+        if (cancelConvertRef.current) {
+          current = { ...current, status: 'cancelled', finishedAt: new Date().toISOString() }
+          setConvertJob(current)
+          setMessage(`Conversion cancelled after ${current.doneIds.length}/${current.screenIds.length} screen(s). Resume continues remaining.`)
+          return
+        }
+        const result = await api.generateTestCases({
+          dry_run: false,
+          screen_ids: [sid],
+          fix_gaps_only: fixGapsOnly,
+          categories: ['navigation', 'functional', 'ui', 'additional'],
+        })
+        current = {
+          ...current,
+          doneIds: [...current.doneIds, sid],
+          inserted: current.inserted + (result.inserted ?? 0),
+          candidates: current.candidates + (result.candidate_count ?? 0),
+          insertedCaseIds: [...current.insertedCaseIds, ...(result.inserted_case_ids ?? [])],
+          log: [
+            ...current.log,
+            { screen_id: sid, inserted: result.inserted ?? 0, candidates: result.candidate_count ?? 0, message: result.message },
+          ],
+        }
+        setConvertJob(current)
+      }
+      current = { ...current, status: 'completed', finishedAt: new Date().toISOString() }
+      setConvertJob(current)
+      setMessage(`${fixGapsOnly ? 'Fix coverage gaps' : 'Convert'} complete · inserted ${current.inserted} case(s) across ${current.screenIds.length} screen(s)`)
+      await refreshCoverage(current.screenIds)
     } catch (e: unknown) {
+      current = { ...current, status: 'failed', error: errText(e), finishedAt: new Date().toISOString() }
+      setConvertJob(current)
       setMessage(errText(e))
     } finally {
       setBusy(null)
     }
   }
 
-  const onFixGaps = async () => {
+  const fixGapsJobRef = useRef(false)
+
+  const startConvert = (fixGapsOnly: boolean) => {
     const ids = [...checkedScreenIds]
     if (!ids.length) {
-      setMessage('Select screens before fixing coverage gaps.')
+      setMessage(fixGapsOnly ? 'Select screens before fixing coverage gaps.' : 'Select one or more screens to convert.')
       return
     }
-    setBusy('fix-gaps')
-    try {
-      const result = await api.generateTestCases({
-        dry_run: false,
-        screen_ids: ids,
-        fix_gaps_only: true,
-        categories: ['navigation', 'functional', 'ui', 'additional'],
-      })
-      setConvertPreview(result)
-      setMessage(String(result.message || `Fix gaps: inserted ${result.inserted ?? 0}`))
-    } catch (e: unknown) {
-      setMessage(errText(e))
-    } finally {
-      setBusy(null)
-    }
+    const verb = fixGapsOnly ? 'Generate only missing cases' : 'Insert generated cases'
+    if (!window.confirm(`${verb} for ${ids.length} screen(s)? (additive only)`)) return
+    fixGapsJobRef.current = fixGapsOnly
+    void runConvertJob(
+      { status: 'running', screenIds: ids, doneIds: [], inserted: 0, candidates: 0, insertedCaseIds: [], log: [], startedAt: new Date().toISOString() },
+      fixGapsOnly,
+    )
   }
 
-  const coverageMetrics = convertPreview?.coverage_report?.metrics
+  const onConvertInsert = () => startConvert(false)
+  const onFixGaps = () => startConvert(true)
+  const onCancelConvert = () => {
+    cancelConvertRef.current = true
+  }
+  const onResumeConvert = () => {
+    if (convertJob) void runConvertJob(convertJob, fixGapsJobRef.current)
+  }
+  const onDownloadConvertReport = () => {
+    if (!convertJob) return
+    downloadJson(`generation-report-${convertJob.startedAt.replace(/[:.]/g, '-')}.json`, {
+      project_id: project?.id,
+      project_name: project?.name,
+      mode: fixGapsJobRef.current ? 'fix_gaps_only' : 'convert',
+      ...convertJob,
+      coverage_report: convertPreview?.coverage_report ?? null,
+    })
+  }
+
+  const dimensionMetrics = convertPreview?.coverage_report?.dimension_metrics
+  const dimensionItems = coverageFocus ? convertPreview?.coverage_report?.dimension_items?.[coverageFocus] ?? [] : []
+  const focusedItems = dimensionItems.filter((it) =>
+    coverageStateFilter === 'all'
+      ? true
+      : coverageStateFilter === 'covered'
+        ? it.state === 'covered'
+        : it.state !== 'covered',
+  )
+
+  const modules = useMemo(() => [...new Set(screens.map(screenModule))].sort(), [screens])
+  const visibleScreens = useMemo(
+    () => (moduleFilter ? screens.filter((s) => screenModule(s) === moduleFilter) : screens),
+    [screens, moduleFilter],
+  )
+  const selectedRows = useMemo(() => screens.filter((s) => checkedScreenIds.has(s.id)), [screens, checkedScreenIds])
+  const selectedElementCount = selectedRows.reduce((n, s) => n + (s.element_count ?? 0), 0)
+  const selectedLocatorCount = selectedRows.reduce((n, s) => n + (s.locator_count ?? 0), 0)
+  const selectAllVisible = () =>
+    setCheckedScreenIds((prev) => {
+      const next = new Set(prev)
+      for (const s of visibleScreens) next.add(s.id)
+      return next
+    })
+  const clearSelection = () => setCheckedScreenIds(new Set())
 
   const pollJob = (jobId: string) => {
     stopPoll()
@@ -854,57 +969,139 @@ export function FigmaFlowPage() {
           </div>
           <div className="flex flex-wrap gap-2">
             <Button variant="secondary" onClick={onConvertPreview} disabled={!!busy}>
-              {busy === 'convert-preview' ? 'Previewing…' : 'Preview convert'}
+              {busy === 'convert-preview' ? 'Previewing…' : 'Preview coverage'}
             </Button>
             <Button onClick={onConvertInsert} disabled={!!busy || checkedScreenIds.size === 0}>
-              {busy === 'convert-insert' ? 'Inserting…' : 'Convert (insert)'}
+              {busy === 'convert-insert' ? 'Converting…' : 'Convert Selected Screens to Test Cases'}
             </Button>
             <Button variant="secondary" onClick={onFixGaps} disabled={!!busy || checkedScreenIds.size === 0}>
-              {busy === 'fix-gaps' ? 'Fixing…' : 'Fix gaps'}
+              {busy === 'fix-gaps' ? 'Fixing…' : 'Fix Coverage Gaps'}
             </Button>
           </div>
         </div>
         <div className="px-4 py-3 text-sm flex flex-wrap gap-3 items-center">
-          <span className="text-muted">{checkedScreenIds.size} screen(s) selected</span>
-          {(['navigation', 'functional', 'ui'] as const).map((key) => {
-            const m = coverageMetrics?.[key]
-            const label = key === 'navigation' ? 'N' : key === 'functional' ? 'F' : 'UI'
-            return (
-              <button
-                key={key}
-                type="button"
-                className={cn(
-                  'rounded-md border px-2 py-1 text-xs tabular-nums',
-                  coverageFocus === key ? 'border-accent bg-accent/10' : 'border-border text-muted',
-                )}
-                disabled={!m}
-                onClick={() => setCoverageFocus((f) => (f === key ? null : key))}
-              >
-                {label}: {m ? `${m.covered}/${m.total} (${m.pct}%)` : '—'}
-              </button>
-            )
-          })}
+          <span className="text-muted tabular-nums">
+            Selected: {checkedScreenIds.size} screen(s) · {selectedElementCount} element(s) · {selectedLocatorCount} locator(s)
+          </span>
+        </div>
+        {convertJob && (
+          <div className="border-t border-border px-4 py-3 text-sm space-y-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <Badge className="bg-slate-100 text-navy-900 dark:bg-slate-800 dark:text-slate-100">{convertJob.status}</Badge>
+              <span className="tabular-nums text-muted">
+                {convertJob.doneIds.length}/{convertJob.screenIds.length} screen(s) · inserted {convertJob.inserted} ·
+                candidates {convertJob.candidates}
+              </span>
+              {convertJob.status === 'running' ? (
+                <Button size="sm" variant="secondary" onClick={onCancelConvert}>
+                  Cancel
+                </Button>
+              ) : null}
+              {(convertJob.status === 'cancelled' || convertJob.status === 'failed') &&
+              convertJob.doneIds.length < convertJob.screenIds.length ? (
+                <Button size="sm" onClick={onResumeConvert} disabled={!!busy}>
+                  Resume
+                </Button>
+              ) : null}
+              <Button size="sm" variant="secondary" onClick={onDownloadConvertReport} disabled={convertJob.status === 'running'}>
+                Download generation report (JSON)
+              </Button>
+              <a className="text-xs text-accent underline" href={withProject('/api/reports/generation/download')}>
+                Project generation report (Excel)
+              </a>
+            </div>
+            <div className="h-2 w-full rounded bg-slate-100 dark:bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-accent transition-all"
+                style={{
+                  width: `${convertJob.screenIds.length ? (100 * convertJob.doneIds.length) / convertJob.screenIds.length : 0}%`,
+                }}
+              />
+            </div>
+            {convertJob.error ? <div className="text-xs text-fail">Error: {convertJob.error}</div> : null}
+          </div>
+        )}
+        <div className="border-t border-border px-4 py-3 text-sm space-y-2">
+          <div className="text-xs text-muted">
+            Coverage inventory (deterministic, from SQLite). Covered = existing test cases; proposed = dry-run candidates
+            not yet inserted. Percentages are floored — never 100% while items remain unresolved.
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {COVERAGE_DIMENSIONS.map((key) => {
+              const m = dimensionMetrics?.[key]
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  className={cn(
+                    'rounded-md border px-2 py-1 text-xs tabular-nums',
+                    coverageFocus === key ? 'border-accent bg-accent/10' : 'border-border text-muted',
+                  )}
+                  disabled={!m}
+                  onClick={() => setCoverageFocus((f) => (f === key ? null : key))}
+                >
+                  {DIMENSION_LABEL[key]}:{' '}
+                  {m ? `${m.covered}/${m.total} (${m.pct}%) · +${m.proposed} proposed · ${m.unresolved} unresolved` : '—'}
+                </button>
+              )
+            })}
+          </div>
         </div>
         {coverageFocus && convertPreview?.coverage_report && (
-          <div className="border-t border-border px-4 py-3 text-xs text-muted max-h-32 overflow-auto font-mono">
-            {JSON.stringify(
-              {
-                focus: coverageFocus,
-                uncovered: (convertPreview.coverage_report.uncovered || []).filter((id) =>
-                  id.startsWith(`${coverageFocus}:`),
-                ),
-                clarification: convertPreview.coverage_report.clarification_required?.filter((id) =>
-                  id.startsWith(`${coverageFocus}:`),
-                ),
-              },
-              null,
-              2,
-            )}
+          <div className="border-t border-border px-4 py-3 text-xs space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium">{DIMENSION_LABEL[coverageFocus]} items</span>
+              {(['all', 'covered', 'unresolved'] as const).map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  className={cn(
+                    'rounded border px-2 py-0.5',
+                    coverageStateFilter === f ? 'border-accent bg-accent/10' : 'border-border text-muted',
+                  )}
+                  onClick={() => setCoverageStateFilter(f)}
+                >
+                  {f}
+                </button>
+              ))}
+            </div>
+            <ul className="max-h-48 overflow-auto space-y-1">
+              {focusedItems.length === 0 ? (
+                <li className="text-muted">No items.</li>
+              ) : (
+                focusedItems.map((it) => (
+                  <li key={`${coverageFocus}-${it.item_id}`} className="flex gap-2">
+                    <Badge
+                      className={cn(
+                        it.state === 'covered'
+                          ? 'bg-pass/10 text-pass'
+                          : it.state === 'proposed'
+                            ? 'bg-accent/10 text-accent'
+                            : 'bg-fail/10 text-fail',
+                      )}
+                    >
+                      {it.state}
+                    </Badge>
+                    <button
+                      type="button"
+                      className="text-left hover:underline"
+                      onClick={() => {
+                        const row = it.screen_id != null ? screenById.get(it.screen_id) : undefined
+                        if (row) void openScreen(row)
+                      }}
+                    >
+                      {screenLabel(it.screen_id)} · {it.label}
+                    </button>
+                    <span className="ml-auto font-mono text-muted">{it.item_id}</span>
+                  </li>
+                ))
+              )}
+            </ul>
           </div>
         )}
         {convertPreview && (
           <div className="border-t border-border px-4 py-3 text-xs text-muted">
-            Preview {convertPreview.candidate_count} candidate(s) · inserted {convertPreview.inserted}
+            Last result: {convertPreview.candidate_count} candidate(s) · inserted {convertPreview.inserted}
           </div>
         )}
       </section>
@@ -919,13 +1116,34 @@ export function FigmaFlowPage() {
                 {search ? ` matching “${search}”` : ''}
               </p>
             </div>
-            <Input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search code, name, node…"
-              className="max-w-xs h-9"
-              aria-label="Filter screens"
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search code, name, node…"
+                className="max-w-xs h-9"
+                aria-label="Filter screens"
+              />
+              <select
+                className="h-9 rounded-md border border-border bg-surface px-2 text-sm"
+                value={moduleFilter}
+                onChange={(e) => setModuleFilter(e.target.value)}
+                aria-label="Filter by module"
+              >
+                <option value="">All modules</option>
+                {modules.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+              <Button size="sm" variant="secondary" onClick={selectAllVisible} disabled={!visibleScreens.length}>
+                Select All
+              </Button>
+              <Button size="sm" variant="secondary" onClick={clearSelection} disabled={checkedScreenIds.size === 0}>
+                Clear Selection
+              </Button>
+            </div>
           </div>
           {screens.length === 0 ? (
             <div className="px-4 py-8 text-sm text-muted">
@@ -941,10 +1159,11 @@ export function FigmaFlowPage() {
                     <th className="px-4 py-2 font-medium">Node id</th>
                     <th className="px-4 py-2 font-medium">Code</th>
                     <th className="px-4 py-2 font-medium text-right">Elements</th>
+                    <th className="px-4 py-2 font-medium text-right">Locators</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {screens.map((row) => (
+                  {visibleScreens.map((row) => (
                     <tr
                       key={row.id}
                       onClick={() => openScreen(row)}
@@ -965,6 +1184,7 @@ export function FigmaFlowPage() {
                       <td className="px-4 py-2 font-mono text-xs text-muted">{row.figma_node_id || '—'}</td>
                       <td className="px-4 py-2 text-muted">{row.screen_code}</td>
                       <td className="px-4 py-2 text-right tabular-nums">{row.element_count ?? 0}</td>
+                      <td className="px-4 py-2 text-right tabular-nums">{row.locator_count ?? 0}</td>
                     </tr>
                   ))}
                 </tbody>

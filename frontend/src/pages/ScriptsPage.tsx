@@ -15,6 +15,7 @@ export function ScriptsPage() {
   const [module, setModule] = useState('02 Onboarding')
   const [message, setMessage] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [validation, setValidation] = useState<any | null>(null)
 
   const load = async () => {
     const rows = await api.scripts({ platform: 'android' })
@@ -64,22 +65,48 @@ export function ScriptsPage() {
     }
   }
 
-  const validateSelected = () => {
+  const validateAll = async () => {
+    setBusy(true)
+    try {
+      const report = await api.scriptValidation({ platform: 'android' })
+      setValidation(report)
+      const counts = Object.entries(report.by_readiness || {})
+        .map(([k, v]) => `${k} ${v}`)
+        .join(' · ')
+      setMessage(`Static validation of ${report.total} script(s) · ${counts} · ${report.with_issues} with issues (no device run)`)
+      await load()
+    } catch (e: any) {
+      setMessage(String(e.message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const validateSelected = async () => {
     if (!selected) {
-      setMessage('Select a script to validate.')
+      setMessage('Select a script to view validation issues.')
       return
     }
-    const issues: string[] = []
-    if (!selected.syntax_valid) issues.push(selected.syntax_message || 'Syntax invalid')
-    const readiness = selected.readiness_status || 'Draft'
-    if (readiness === 'Blocked') issues.push('Readiness Blocked — missing verified locators or syntax')
-    if (readiness === 'Draft') issues.push('Draft only — Figma-extracted locators are not Appium-verified; execution blocked')
-    setMessage(
-      issues.length
-        ? `Validation issues: ${issues.join('; ')}`
-        : `Validation OK — ${readiness}`,
-    )
+    try {
+      const report = await api.scriptValidation({ ids: [selected.id] })
+      const item = report.items?.[0]
+      setValidation(report)
+      setMessage(
+        item?.issues?.length
+          ? `${selected.case_id} · ${item.readiness_status} · issues: ${item.issues.join('; ')}`
+          : `${selected.case_id} · Validation OK — ${item?.readiness_status ?? selected.readiness_status}`,
+      )
+    } catch (e: any) {
+      setMessage(String(e.message || e))
+    }
   }
+
+  const viewScript = (s: any) => {
+    setSelected(s)
+    setContent(s.content || '')
+  }
+
+  const issuesById = new Map<number, string[]>((validation?.items || []).map((i: any) => [i.script_id, i.issues]))
 
   const save = async () => {
     if (!selected) return
@@ -106,7 +133,7 @@ export function ScriptsPage() {
           <Input value={caseIds} onChange={(e) => setCaseIds(e.target.value)} />
           <div className="flex flex-wrap gap-2">
             <Button disabled={busy} onClick={() => generate('selected')}>Generate Selected</Button>
-            <Button variant="secondary" disabled={busy} onClick={validateSelected}>Validate</Button>
+            <Button variant="secondary" disabled={busy} onClick={validateAll}>Validate</Button>
             <Button variant="secondary" disabled={busy} onClick={() => generate('invalid')}>Regenerate Invalid</Button>
           </div>
         </div>
@@ -122,6 +149,15 @@ export function ScriptsPage() {
         </div>
       </div>
 
+      <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
+        <span>
+          Statuses: Draft (unverified locators) · Blocked (syntax or no locator) · Ready for Execution (syntax + verified/imported locators) ·
+          Runtime Verified (only from a passed device run in SQLite)
+        </span>
+        <a className="text-accent underline" href={withProject('/api/scripts/export/zip?platform=android')}>Download all (ZIP)</a>
+        <a className="text-accent underline" href={withProject('/api/reports/scripts/download?platform=android')}>Validation report (CSV)</a>
+      </div>
+
       <div className="grid lg:grid-cols-2 gap-4">
         <div className="rounded-xl border border-border bg-surface overflow-auto max-h-[70vh]">
           <table className="w-full text-sm">
@@ -131,6 +167,8 @@ export function ScriptsPage() {
                 <th>Kind</th>
                 <th>Syntax</th>
                 <th>Readiness</th>
+                <th>Issues</th>
+                <th></th>
               </tr>
             </thead>
             <tbody>
@@ -138,15 +176,16 @@ export function ScriptsPage() {
                 <tr
                   key={s.id}
                   className="border-b border-border/70 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900/40"
-                  onClick={() => {
-                    setSelected(s)
-                    setContent(s.content || '')
-                  }}
+                  onClick={() => viewScript(s)}
                 >
                   <td className="p-3 font-medium">{s.case_id}</td>
                   <td>{s.script_kind}</td>
                   <td><Badge className={statusBadge(s.syntax_valid ? 'passed' : 'failed')}>{s.syntax_valid ? 'valid' : 'invalid'}</Badge></td>
                   <td><Badge className={statusBadge(s.readiness_status === 'Ready for Execution' || s.readiness_status === 'Runtime Verified' ? 'passed' : 'blocked')}>{s.readiness_status || 'Draft'}</Badge></td>
+                  <td className="text-xs text-muted tabular-nums">{issuesById.has(s.id) ? issuesById.get(s.id)!.length : '—'}</td>
+                  <td className="pr-2">
+                    <Button size="sm" variant="secondary" onClick={(e) => { e.stopPropagation(); viewScript(s) }}>View Script</Button>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -158,7 +197,7 @@ export function ScriptsPage() {
             <div className="font-semibold">{selected ? selected.case_id : 'Script preview'}</div>
             <div className="flex gap-2">
               {selected && (
-                <a className="text-sm text-accent underline" href={withProject(`/api/scripts/${selected.id}/download`)}>Download</a>
+                <a className="text-sm text-accent underline" href={withProject(`/api/scripts/${selected.id}/download`)}>Download .py</a>
               )}
               <Button size="sm" variant="secondary" disabled={!selected} onClick={validateSelected}>View Validation Issues</Button>
               <Button size="sm" disabled={!selected} onClick={save}>Save edits</Button>

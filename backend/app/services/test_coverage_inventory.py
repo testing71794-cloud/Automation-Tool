@@ -473,7 +473,7 @@ def build_coverage_inventory(
         metrics[cat] = {
             "total": total,
             "covered": covered,
-            "pct": round(100.0 * covered / total, 1) if total else 0.0,
+            "pct": _floor_pct(covered, total),
         }
 
     return {
@@ -522,6 +522,12 @@ def build_coverage_report(
         else:
             uncovered.append(iid)
 
+    dimension_metrics, dimension_items = _dimension_breakdown(
+        inventory.get("items") or [],
+        proposed_ids=proposed_ids,
+        blocked=set(blocked),
+        clarification=set(clarification_required),
+    )
     return {
         "covered": covered,
         "uncovered": uncovered,
@@ -530,4 +536,79 @@ def build_coverage_report(
         "blocked": blocked,
         "clarification_required": clarification_required,
         "metrics": inventory.get("metrics") or {},
+        "dimension_metrics": dimension_metrics,
+        "dimension_items": dimension_items,
     }
+
+
+DIMENSIONS = ("navigation", "functional", "ui", "element", "requirement")
+
+
+def _item_dimensions(item: dict[str, Any]) -> list[str]:
+    dims: list[str] = []
+    cat = item.get("category")
+    if cat in ("navigation", "functional", "ui"):
+        dims.append(cat)
+    if item.get("element_id") is not None:
+        dims.append("element")
+    if item.get("kind") == "requirement":
+        dims.append("requirement")
+    return dims
+
+
+def _item_label(item: dict[str, Any]) -> str:
+    for key in ("title", "requirement_code", "name", "element_key", "flow_key"):
+        if item.get(key):
+            return f"{item.get('kind') or ''}: {item[key]}".strip(": ")
+    return str(item.get("kind") or item["item_id"])
+
+
+def _floor_pct(num: int, den: int) -> float:
+    if not den:
+        return 0.0
+    return int(1000 * num / den) / 10.0
+
+
+def _dimension_breakdown(
+    items: list[dict[str, Any]],
+    *,
+    proposed_ids: set[Any],
+    blocked: set[str],
+    clarification: set[str],
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Per-dimension counts; pct is floored so unresolved items never round up to 100%."""
+    metrics: dict[str, dict[str, Any]] = {}
+    per_dim: dict[str, list[dict[str, Any]]] = {d: [] for d in DIMENSIONS}
+    for item in items:
+        iid = item["item_id"]
+        if item.get("status") == "covered":
+            state = "covered"
+        elif iid in proposed_ids:
+            state = "proposed"
+        elif iid in blocked:
+            state = "blocked"
+        elif iid in clarification:
+            state = "clarification_required"
+        else:
+            state = "uncovered"
+        row = {
+            "item_id": iid,
+            "screen_id": item.get("screen_id"),
+            "label": _item_label(item),
+            "state": state,
+        }
+        for dim in _item_dimensions(item):
+            per_dim[dim].append(row)
+    for dim, rows in per_dim.items():
+        total = len(rows)
+        covered = sum(1 for r in rows if r["state"] == "covered")
+        proposed = sum(1 for r in rows if r["state"] == "proposed")
+        metrics[dim] = {
+            "total": total,
+            "covered": covered,
+            "proposed": proposed,
+            "unresolved": total - covered - proposed,
+            "pct": _floor_pct(covered, total),
+            "pct_with_proposed": _floor_pct(covered + proposed, total),
+        }
+    return metrics, per_dim

@@ -111,6 +111,8 @@ class TestCaseCoverageReport(BaseModel):
     blocked: list[str] = Field(default_factory=list)
     clarification_required: list[str] = Field(default_factory=list)
     metrics: dict[str, Any] = Field(default_factory=dict)
+    dimension_metrics: dict[str, Any] = Field(default_factory=dict)
+    dimension_items: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
 
 
 class TestCaseGenerateCandidate(BaseModel):
@@ -218,6 +220,7 @@ class LocatorCreate(BaseModel):
     observed_content: str | None = None
     notes: str | None = None
     verification_status: str = "unverified"
+    screen_id: int | None = None
 
 
 class LocatorUpdate(BaseModel):
@@ -227,6 +230,11 @@ class LocatorUpdate(BaseModel):
     verification_status: str | None = None
     case_id: str | None = None
     element_key: str | None = None
+    screen_id: int | None = None
+
+
+class LocatorImportRequest(BaseModel):
+    items: list[LocatorCreate] = Field(default_factory=list)
 
 
 class LocatorRecoverySuggestRequest(BaseModel):
@@ -628,6 +636,7 @@ class ScreenOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     element_count: int | None = None
+    locator_count: int | None = None
 
     class Config:
         from_attributes = True

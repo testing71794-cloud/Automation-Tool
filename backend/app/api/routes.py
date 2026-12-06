@@ -51,6 +51,7 @@ from app.schemas import (
     KnowledgeRecordUpdate,
     LocatorCreate,
     LocatorDiscoverRequest,
+    LocatorImportRequest,
     LocatorOut,
     LocatorRecoverySuggestRequest,
     LocatorRecoverySuggestResponse,
@@ -88,6 +89,14 @@ from app.services.deployment_gates import build_deployment_gates, record_gate_ap
 from app.services.readiness import build_readiness_gates
 from app.services.requirement_matrix import build_requirement_matrix, write_requirement_matrix_workbook
 from app.services.script_readiness import compute_script_readiness
+from app.services.portal_reports import (
+    LOCATOR_STATUS_LABELS,
+    coverage_report,
+    locator_report,
+    script_validation_report,
+    write_csv,
+    write_scripts_zip,
+)
 from app.services.traceability import build_traceability_matrix, write_traceability_workbook
 from app.services.devices import (
     dependency_health,
@@ -359,6 +368,82 @@ def download_generation_report(
     return FileResponse(out, filename=f"{project.slug}-generation-report.xlsx")
 
 
+@router.get("/reports/coverage")
+def get_coverage_report(
+    screen_ids: str | None = Query(None, description="Comma-separated screen ids; omit for all screens"),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return coverage_report(db, project.id, _parse_ids(screen_ids) or None)
+
+
+@router.get("/reports/coverage/download")
+def download_coverage_report(
+    project: Project = Depends(current_project), db: Session = Depends(get_db)
+) -> FileResponse:
+    report = coverage_report(db, project.id)
+    rows = [
+        [dim, r["item_id"], r["screen_id"], r["label"], r["state"]]
+        for dim, items in report["dimension_items"].items()
+        for r in items
+    ]
+    out = write_csv(
+        DATA_DIR / "artifacts" / f"coverage_report_p{project.id}.csv",
+        ["dimension", "item_id", "screen_id", "label", "state"],
+        rows,
+    )
+    return FileResponse(out, filename=f"{project.slug}-coverage-report.csv")
+
+
+@router.get("/reports/locators")
+def get_locator_report(project: Project = Depends(current_project), db: Session = Depends(get_db)) -> dict[str, Any]:
+    return locator_report(db, project.id)
+
+
+@router.get("/reports/locators/download")
+def download_locator_report(
+    project: Project = Depends(current_project), db: Session = Depends(get_db)
+) -> FileResponse:
+    rows = [
+        [
+            r.id, r.case_id, r.element_key, r.platform, r.strategy, r.value, r.screen_id,
+            r.verification_status, LOCATOR_STATUS_LABELS.get(r.verification_status, r.verification_status),
+            r.last_verified_at.isoformat() if r.last_verified_at else "",
+        ]
+        for r in db.scalars(select(Locator).where(Locator.project_id == project.id).order_by(Locator.id)).all()
+    ]
+    out = write_csv(
+        DATA_DIR / "artifacts" / f"locator_report_p{project.id}.csv",
+        ["id", "case_id", "element_key", "platform", "strategy", "value", "screen_id", "status", "status_label", "last_verified_at"],
+        rows,
+    )
+    return FileResponse(out, filename=f"{project.slug}-locator-report.csv")
+
+
+@router.get("/reports/scripts")
+def get_script_report(
+    platform: str | None = None, project: Project = Depends(current_project), db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    return script_validation_report(db, project.id, platform=platform)
+
+
+@router.get("/reports/scripts/download")
+def download_script_report(
+    platform: str | None = None, project: Project = Depends(current_project), db: Session = Depends(get_db)
+) -> FileResponse:
+    report = script_validation_report(db, project.id, platform=platform)
+    rows = [
+        [i["script_id"], i["case_id"], i["platform"], i["syntax_valid"], i["readiness_status"], " | ".join(i["issues"])]
+        for i in report["items"]
+    ]
+    out = write_csv(
+        DATA_DIR / "artifacts" / f"script_validation_p{project.id}.csv",
+        ["script_id", "case_id", "platform", "syntax_valid", "readiness_status", "issues"],
+        rows,
+    )
+    return FileResponse(out, filename=f"{project.slug}-script-validation.csv")
+
+
 @router.get("/test-cases", response_model=dict[str, Any])
 def list_test_cases(
     q: str | None = None,
@@ -550,10 +635,44 @@ def list_locators(
     }
 
 
+def _reject_manual_runtime_verified(status: str | None) -> None:
+    if status and status.strip().lower() == "verified":
+        raise HTTPException(
+            400,
+            "verification_status 'verified' (Runtime Verified) is set only by device verification, not manual edit/import",
+        )
+
+
+@router.post("/locators/import")
+def import_locators(
+    payload: LocatorImportRequest, project: Project = Depends(current_project), db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    """Additive bulk import (JSON rows). Existing case/element/platform rows are skipped, never overwritten."""
+    inserted = 0
+    skipped: list[str] = []
+    errors: list[str] = []
+    for item in payload.items:
+        key = f"{item.case_id or '-'}:{item.element_key}:{item.platform}"
+        if (item.verification_status or "").strip().lower() == "verified":
+            errors.append(f"{key}: 'verified' not allowed on import")
+            continue
+        try:
+            with db.begin_nested():
+                db.add(Locator(**item.model_dump(), project_id=project.id, source="manual_import"))
+            inserted += 1
+        except IntegrityError:
+            skipped.append(key)
+    db.commit()
+    if inserted:
+        invalidate_dashboard_cache(project.id)
+    return {"inserted": inserted, "skipped_existing": skipped, "errors": errors}
+
+
 @router.post("/locators", response_model=LocatorOut)
 def create_locator(
     payload: LocatorCreate, project: Project = Depends(current_project), db: Session = Depends(get_db)
 ) -> Locator:
+    _reject_manual_runtime_verified(payload.verification_status)
     row = Locator(**payload.model_dump(), project_id=project.id, source="manual")
     db.add(row)
     try:
@@ -574,6 +693,7 @@ def update_locator(
     db: Session = Depends(get_db),
 ) -> Locator:
     row = _scoped_locator(db, project, locator_id)
+    _reject_manual_runtime_verified(payload.verification_status)
     for key, value in payload.model_dump(exclude_unset=True).items():
         setattr(row, key, value)
     db.commit()
@@ -772,6 +892,41 @@ def list_scripts(
             content = None
         result.append(_script_out(db, row, content=content))
     return result
+
+
+def _parse_ids(raw: str | None) -> list[int]:
+    return [int(x) for x in (raw or "").split(",") if x.strip().isdigit()]
+
+
+@router.get("/scripts/validation")
+def scripts_validation(
+    platform: str | None = None,
+    ids: str | None = Query(None, description="Comma-separated script ids"),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Static validation only (syntax + locator readiness). No device execution."""
+    return script_validation_report(db, project.id, platform=platform, script_ids=_parse_ids(ids) or None)
+
+
+@router.get("/scripts/export/zip")
+def scripts_zip(
+    platform: str | None = None,
+    ids: str | None = Query(None, description="Comma-separated script ids; omit for all"),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    query = select(GeneratedScript).where(GeneratedScript.project_id == project.id)
+    if platform:
+        query = query.where(GeneratedScript.platform == platform)
+    id_list = _parse_ids(ids)
+    if id_list:
+        query = query.where(GeneratedScript.id.in_(id_list))
+    rows = list(db.scalars(query).all())
+    out, added = write_scripts_zip(rows, DATA_DIR / "artifacts" / f"scripts_p{project.id}.zip")
+    if not added:
+        raise HTTPException(404, "No script files found for export")
+    return FileResponse(out, filename=f"{project.slug}-scripts.zip", media_type="application/zip")
 
 
 @router.get("/scripts/{script_id}", response_model=ScriptOut)
@@ -1401,6 +1556,14 @@ def get_screens(
                 select(func.count())
                 .select_from(Element)
                 .where(Element.project_id == project.id, Element.screen_id == row.id)
+            )
+            or 0
+        )
+        out.locator_count = (
+            db.scalar(
+                select(func.count())
+                .select_from(Locator)
+                .where(Locator.project_id == project.id, Locator.screen_id == row.id)
             )
             or 0
         )

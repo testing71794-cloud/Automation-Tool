@@ -6,6 +6,102 @@ import { Badge } from '@/components/ui/badge'
 import { statusBadge } from '@/lib/utils'
 import { useProject } from '@/lib/project'
 
+function ReportCard({ title, href, rows, note }: { title: string; href: string; rows: [string, unknown][]; note?: string }) {
+  return (
+    <div className="rounded-xl border border-border bg-surface p-4 space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <div className="font-semibold text-sm">{title}</div>
+        <a className="text-xs text-accent underline" href={withProject(href)}>Download</a>
+      </div>
+      <dl className="text-xs space-y-1">
+        {rows.map(([k, v]) => (
+          <div key={k} className="flex justify-between gap-2">
+            <dt className="text-muted">{k}</dt>
+            <dd className="tabular-nums font-medium">{v == null ? '—' : String(v)}</dd>
+          </div>
+        ))}
+      </dl>
+      {note ? <div className="text-[11px] text-muted">{note}</div> : null}
+    </div>
+  )
+}
+
+function PortalReports({ projectId, runCount }: { projectId?: number; runCount: number }) {
+  const [gen, setGen] = useState<any>(null)
+  const [cov, setCov] = useState<any>(null)
+  const [loc, setLoc] = useState<any>(null)
+  const [scr, setScr] = useState<any>(null)
+  const [err, setErr] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!projectId) return
+    setErr(null)
+    Promise.all([api.generationReport(), api.coverageReport(), api.locatorReport(), api.scriptReport()])
+      .then(([g, c, l, s]) => {
+        setGen(g)
+        setCov(c)
+        setLoc(l)
+        setScr(s)
+      })
+      .catch((e) => setErr(String(e.message || e)))
+  }, [projectId])
+
+  const dim = (k: string) => {
+    const m = cov?.dimension_metrics?.[k]
+    return m ? `${m.covered}/${m.total} (${m.pct}%)` : '—'
+  }
+  const genSummary = { source: gen?.source, ...(gen?.coverage?.after ?? {}) }
+
+  return (
+    <div className="space-y-2">
+      {err && <div className="text-sm text-fail">{err}</div>}
+      <div className="grid md:grid-cols-2 xl:grid-cols-5 gap-3">
+        <ReportCard
+          title="Generation report"
+          href="/api/reports/generation/download"
+          rows={Object.entries(genSummary).slice(0, 6) as [string, unknown][]}
+          note="From orchestration jobs + test_cases (SQLite)."
+        />
+        <ReportCard
+          title="Coverage report"
+          href="/api/reports/coverage/download"
+          rows={[
+            ['Screens', cov?.screen_count],
+            ['Navigation', dim('navigation')],
+            ['Functional', dim('functional')],
+            ['UI', dim('ui')],
+            ['Element', dim('element')],
+            ['Requirement', dim('requirement')],
+            ['Unresolved items', cov?.unresolved_total],
+          ]}
+          note={cov && !cov.fully_covered ? 'Not fully covered — unresolved items remain.' : undefined}
+        />
+        <ReportCard
+          title="Locator verification"
+          href="/api/reports/locators/download"
+          rows={[
+            ['Total', loc?.total],
+            ...(Object.entries(loc?.by_status_label ?? {}) as [string, unknown][]),
+            ['Screen-mapped', loc?.screen_mapped],
+          ]}
+        />
+        <ReportCard
+          title="Script validation"
+          href="/api/reports/scripts/download"
+          rows={[['Total', scr?.total], ...(Object.entries(scr?.by_readiness ?? {}) as [string, unknown][]), ['With issues', scr?.with_issues]]}
+          note="Static validation only; Runtime Verified requires a passed device run."
+        />
+        <div className="rounded-xl border border-border bg-surface p-4 space-y-2">
+          <div className="font-semibold text-sm">Device execution</div>
+          <div className="text-xs text-muted">
+            {runCount} run(s) in SQLite. Per-run Excel / HTML / JUnit downloads are below.
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 export function ReportsPage() {
   const { project } = useProject()
   const [params] = useSearchParams()
@@ -69,6 +165,8 @@ export function ReportsPage() {
           Execution history for <span className="font-semibold">{project?.name}</span>, mapped to original case IDs with Excel, HTML and JUnit downloads
         </p>
       </div>
+
+      <PortalReports projectId={project?.id} runCount={runs.length} />
 
       <div className="grid lg:grid-cols-3 gap-4">
         <div className="rounded-xl border border-border bg-surface overflow-auto max-h-[75vh]">

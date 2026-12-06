@@ -24,7 +24,9 @@ Figma ingest → screens/elements → figma_extracted locators (repo sync)
             → executions → reports
 ```
 
-Locator statuses: `figma_extracted` / `verified` / `unverified` / `missing` / `duplicate` / `stale` — Figma IDs are never Appium-verified. Knowledge records sit beside this chain — inform, do not replace runtime evidence.
+Locator statuses: `figma_extracted` / `verified` / `unverified` / `missing` / `duplicate` / `stale` — Figma IDs are never Appium-verified. `verified` (UI label "Runtime Verified") is set only by `POST /api/locators/verify` on a device; manual create/edit/import rejects it. Knowledge records sit beside this chain — inform, do not replace runtime evidence.
+
+**Non-device reports** (`services/portal_reports.py`, SQLite only, zero AI): coverage dimensions (Navigation / Functional / UI / Element / Requirement, floored pct) built on `test_coverage_inventory.py`; locator status report; static script validation (syntax + readiness ladder) and scripts ZIP export. Convert Selected runs client-side per-screen batches over `POST /api/test-cases/generate` (progress / cancel / resume).
 
 ## Protected core
 

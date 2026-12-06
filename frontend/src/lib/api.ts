@@ -118,6 +118,24 @@ export type TestCaseCoverageReport = {
   blocked: string[]
   clarification_required: string[]
   metrics?: Record<string, { total: number; covered: number; pct: number }>
+  dimension_metrics?: Record<string, CoverageDimensionMetric>
+  dimension_items?: Record<string, CoverageDimensionItem[]>
+}
+
+export type CoverageDimensionMetric = {
+  total: number
+  covered: number
+  proposed: number
+  unresolved: number
+  pct: number
+  pct_with_proposed: number
+}
+
+export type CoverageDimensionItem = {
+  item_id: string
+  screen_id: number | null
+  label: string
+  state: 'covered' | 'proposed' | 'uncovered' | 'blocked' | 'clarification_required' | string
 }
 
 export type TestCaseGenerateCandidate = {
@@ -311,6 +329,7 @@ export type ScreenRow = {
   created_at: string
   updated_at: string
   element_count?: number | null
+  locator_count?: number | null
 }
 
 export type ScreenElement = {
@@ -584,6 +603,22 @@ export const api = {
   },
   updateScript: (id: number, content: string) =>
     request(`/api/scripts/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) }),
+  scriptValidation: (params: { platform?: string; ids?: number[] } = {}) => {
+    const q = new URLSearchParams()
+    if (params.platform) q.set('platform', params.platform)
+    if (params.ids?.length) q.set('ids', params.ids.join(','))
+    return request<any>(`/api/scripts/validation?${q}`)
+  },
+  importLocators: (items: any[]) =>
+    request<{ inserted: number; skipped_existing: string[]; errors: string[] }>('/api/locators/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items }),
+    }),
+  coverageReport: () => request<any>('/api/reports/coverage'),
+  locatorReport: () => request<any>('/api/reports/locators'),
+  scriptReport: () => request<any>('/api/reports/scripts'),
+  generationReport: () => request<any>('/api/reports/generation'),
   devices: (platform = 'android', appPackage?: string) =>
     request<any[]>(`/api/devices?platform=${platform}${appPackage ? `&app_package=${encodeURIComponent(appPackage)}` : ''}`),
   preflight: (body: any) =>

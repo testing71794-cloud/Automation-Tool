@@ -58,5 +58,26 @@
     {"spec_section": "31", "requirement": "Deployment gates", "implementation": "services/deployment_gates.py", "test": "test_acceptance_platform.py", "evidence": "GET /api/deployment/gates", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
     {"spec_section": "32", "requirement": "Requirement completeness matrix", "implementation": "services/requirement_matrix.py", "test": "test_acceptance_platform.py", "evidence": "GET /api/requirements/matrix", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
     {"spec_section": "33", "requirement": "Final deliverables package", "implementation": "docs/*, data/artifacts", "test": "matrix + acceptance gates", "evidence": "docs/FINAL_IMPLEMENTATION_REPORT.md", "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"}
-  ]
+  ],
+  "non_device_workflow_evidence": {
+    "recorded_at": "2026-12-06",
+    "tier": "API/UI + pytest + frontend build (no device, no live Figma call)",
+    "items": {
+      "figma_flow_selection_convert": "implemented: select all/clear/search/module filter, selected screen/element/locator counts, per-screen convert with progress/cancel/resume, JSON + Excel generation report",
+      "coverage_dimensions": "implemented: navigation/functional/ui/element/requirement, floored pct; Moments nav 0/14, functional 25/25, ui 112/112, element 137/137, requirement 0/0; 14 unresolved",
+      "scripts": "implemented: validate (static), view, issues, .py + ZIP; Moments 42 Draft, 0 Runtime Verified",
+      "locators": "implemented: JSON import, edit, status labels, screen mapping; Moments 112 figma_extracted, 0 verified",
+      "reports": "implemented: generation/coverage/locator/script-validation + execution (0 runs in SQLite)",
+      "figma_live": "rate-limited until 2026-12-10T08:07:57Z; cache: 14 screens, 31 tids, 0 REST reactions (32 = 26 doc-map links + 6 tid button triggers, derived)"
+    },
+    "pytest": "32 passed (11 focused files)",
+    "frontend": "tsc --noEmit OK; npm run build OK",
+    "health": "/api/health 200; :5173 200",
+    "device_pending": [
+      "runtime locator verification",
+      "script Runtime Verified",
+      "Automation Execution run",
+      "device execution reports"
+    ]
+  }
 }
