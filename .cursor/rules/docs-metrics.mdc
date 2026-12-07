@@ -1,5 +1,5 @@
 ---
-description: Evidence and reporting honesty
+description: Evidence, reporting honesty, and checkpoint handover protocol (synced with .agents/rules/docs-metrics.md)
 alwaysApply: true
 ---
 
@@ -7,5 +7,6 @@ alwaysApply: true
 
 - Dashboard and reports must cite SQLite (or explicit run artifacts) for numerators/denominators.
 - Do not claim 100% coverage, full suite pass, or device execution without `run_id`, logs, or report files.
-- Mock/API/UI smoke ≠ physical Android/iOS pass — label each validation tier in docs and commit messages.
+- Mock/API/UI smoke ≠ physical Android/iOS pass — separate **implementation / development-verified status** from **live-validation status** in docs and commit messages.
 - Update `docs/VALIDATION_RESULTS.md` only from real runs.
+- After each validated module, update `docs/HANDOVER.md`, `docs/CHECKPOINT.md`, `docs/IMPLEMENTATION_STATUS.md`, and `docs/REQUIREMENT_MATRIX.json` with completed work, changed files, pending tasks, blockers, and validation evidence, then release/update `docs/DEV_LOCK.json`.

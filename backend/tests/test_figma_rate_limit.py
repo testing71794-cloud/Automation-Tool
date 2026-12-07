@@ -70,13 +70,17 @@ def test_shallow_frame_id_list() -> None:
                 "children": [
                     {"type": "FRAME", "id": "2:2", "name": "Screen/Onboarding"},
                     {"type": "FRAME", "id": "6:2", "name": "Navigation Map — Android"},
-                    {"type": "FRAME", "id": "9:9", "name": "Random"},
+                    {"type": "FRAME", "id": "9:9", "name": "Checkout"},
+                    {"type": "FRAME", "id": "10:1", "name": "Cover"},
+                    {"type": "FRAME", "id": "10:2", "name": "Style Guide"},
                 ],
             }
         ]
     }
     ids = list_required_top_level_frame_ids(doc)
-    assert ids == ["2:2", "6:2"]
+    # Parser v2 extracts all testable app screens (not restricted to Screen/State prefix)
+    # plus documentation maps, while excluding non-screen frames like Cover / Style Guide.
+    assert ids == ["2:2", "6:2", "9:9"]
 
 
 def test_rate_limit_block_until_mock_db() -> None:

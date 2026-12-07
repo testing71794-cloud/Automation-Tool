@@ -33,6 +33,21 @@ class ProjectCreate(BaseModel):
     activate: bool = False
 
 
+class ProjectUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    app_package: str | None = None
+    bundle_id: str | None = None
+    figma_file_url: str | None = None
+    figma_file_key: str | None = None
+    archived: bool | None = None
+
+
+class ClearModuleDataRequest(BaseModel):
+    module: str
+    confirm: str
+
+
 class TestCaseOut(BaseModel):
     id: int
     project_id: int
@@ -59,6 +74,9 @@ class TestCaseOut(BaseModel):
     android_status: str
     ios_status: str
     has_script: bool
+    approval_status: str | None = "draft"
+    approved_by: str | None = None
+    approved_at: datetime | None = None
     last_android_run_at: datetime | None = None
     last_ios_run_at: datetime | None = None
     created_at: datetime
@@ -81,6 +99,13 @@ class TestCaseUpdate(BaseModel):
     automation_tag: str | None = None
     automation_readiness: str | None = None
     scope: str | None = None
+
+
+class TestCaseApproveRequest(BaseModel):
+    case_ids: list[str] = Field(default_factory=list)
+    approve_all_drafts: bool = False
+    status: str = "approved"
+    admin_override_nav_path: bool = False
 
 
 class TestCaseGenerateRequest(BaseModel):
@@ -197,6 +222,12 @@ class LocatorOut(BaseModel):
     last_verified_at: datetime | None = None
     notes: str | None = None
     source: str
+    figma_file_key: str | None = None
+    figma_version_id: int | None = None
+    figma_screen_node_id: str | None = None
+    figma_element_node_id: str | None = None
+    figma_element_name: str | None = None
+    provenance_status: str | None = None
 
     class Config:
         from_attributes = True
@@ -237,6 +268,26 @@ class LocatorImportRequest(BaseModel):
     items: list[LocatorCreate] = Field(default_factory=list)
 
 
+class LocatorConflictResolveRequest(BaseModel):
+    keep_locator_id: int
+    deprecate_locator_ids: list[int] = Field(default_factory=list)
+    strategy: str | None = None
+    value: str | None = None
+    notes: str | None = None
+
+
+class LocatorBulkVerifyRequest(BaseModel):
+    locator_ids: list[int] = Field(default_factory=list)
+    platform: str = "android"
+    device_udid: str | None = None
+    appium_url: str | None = None
+    app_package: str | None = None
+    app_activity: str | None = None
+    bundle_id: str | None = None
+    dry_run: bool = True
+    authorize_device: bool = False
+
+
 class LocatorRecoverySuggestRequest(BaseModel):
     hierarchy_xml: str
     stale_strategy: str
@@ -273,6 +324,7 @@ class ScriptOut(BaseModel):
     content_hash: str
     syntax_valid: bool
     syntax_message: str | None = None
+    semantic_json: str | None = None
     generated_at: datetime
     updated_at: datetime
     content: str | None = None
@@ -308,6 +360,26 @@ class ExecutionStartRequest(BaseModel):
     bundle_id: str | None = None
 
 
+class ScriptAdapterStartRequest(BaseModel):
+    platform: str = "android"
+    case_ids: list[str] = Field(default_factory=list)
+    script_ids: list[int] = Field(default_factory=list)
+    device_udid: str | None = None
+    appium_url: str | None = None
+    app_package: str | None = None
+    app_activity: str | None = None
+    app_build_path: str | None = None
+    bundle_id: str | None = None
+    allow_draft: bool = False
+    authorize_device: bool = False
+
+
+class ExecutionRetryRequest(BaseModel):
+    statuses: list[str] = Field(default_factory=lambda: ["failed", "blocked", "error"])
+    authorize_device: bool = False
+    allow_draft: bool = False
+
+
 class ExecutionOut(BaseModel):
     id: int
     project_id: int
@@ -332,6 +404,9 @@ class ExecutionOut(BaseModel):
     report_excel: str | None = None
     report_html: str | None = None
     report_junit: str | None = None
+    app_build_path: str | None = None
+    execution_mode: str | None = "protected_engine"
+    retry_of_run_id: str | None = None
     created_at: datetime
 
     class Config:
@@ -488,6 +563,7 @@ class HierarchyCaptureRequest(BaseModel):
     app_activity: str | None = None
     bundle_id: str | None = None
     app_path: str | None = None
+    authorize_device: bool = False
 
 
 class VerifyLocatorRequest(BaseModel):
@@ -525,6 +601,7 @@ class FigmaVersionCreate(BaseModel):
 class FigmaIngestRequest(BaseModel):
     path: str | None = None
     seed_nav_flows: bool = True
+    allow_global_legacy: bool = False
 
 
 class FigmaIngestResult(BaseModel):
@@ -718,12 +795,46 @@ class NavFlowGraphEdge(BaseModel):
         default=None,
         description="From steps_json when present; never inferred beyond stored JSON.",
     )
+    evidence: str | None = None
+    confidence: str | None = None
+    trigger_locator: str | None = None
+    path_name: str | None = None
+    path_index: int | None = None
 
 
 class NavFlowGraphOut(BaseModel):
     project_id: int
     nodes: list[NavFlowGraphNode] = Field(default_factory=list)
     edges: list[NavFlowGraphEdge] = Field(default_factory=list)
+    unresolved_connections: list[dict[str, Any]] = Field(default_factory=list)
+    clarification_required: bool = False
+    summary: dict[str, Any] = Field(default_factory=dict)
+
+
+class WorkflowJobStartRequest(BaseModel):
+    stages: list[str] = Field(default_factory=list)
+    job_type: str = "end_to_end"
+    idempotency_key: str | None = None
+    context: dict[str, Any] = Field(default_factory=dict)
+
+
+class WorkflowJobResumeRequest(BaseModel):
+    context_updates: dict[str, Any] = Field(default_factory=dict)
+
+
+class WorkflowGateApproveRequest(BaseModel):
+    approve_draft_cases: bool = False
+    authorize_device: bool = False
+    device_udid: str | None = None
+    app_build_path: str | None = None
+    resume: bool = True
+
+
+class NavFlowClarifyRequest(BaseModel):
+    flow_id: int
+    to_screen_id: int
+    from_screen_id: int | None = None
+    trigger_locator: str | None = None
 
 
 class KnowledgeRecordOut(BaseModel):
@@ -802,6 +913,13 @@ class UserCreate(BaseModel):
     platform_role_slug: str | None = None
 
 
+class UserUpdate(BaseModel):
+    display_name: str | None = None
+    is_active: bool | None = None
+    platform_role_slug: str | None = None
+    new_password: str | None = None
+
+
 class AuthSessionOut(BaseModel):
     user: UserOut
     role_slug: str | None = None
@@ -820,6 +938,10 @@ class ProjectMembershipOut(BaseModel):
 
 class ProjectMembershipCreate(BaseModel):
     user_email: str
+    role_slug: str
+
+
+class ProjectMembershipUpdate(BaseModel):
     role_slug: str
 
 

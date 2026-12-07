@@ -53,7 +53,17 @@ def ensure_baseline_file() -> Path:
 def verify_protected_engine() -> dict[str, Any]:
     ensure_baseline_file()
     recorded = json.loads(baseline_path().read_text(encoding="utf-8"))
-    recorded_by_name = {entry["path"].split("/")[-1]: entry for entry in recorded.get("files", [])}
+    raw_files = recorded.get("files", [])
+    recorded_by_name: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_files, dict):
+        for key, entry in raw_files.items():
+            if isinstance(entry, dict):
+                name = str(entry.get("path") or key).split("/")[-1]
+                recorded_by_name[name] = entry
+    elif isinstance(raw_files, list):
+        for entry in raw_files:
+            if isinstance(entry, dict) and entry.get("path"):
+                recorded_by_name[str(entry["path"]).split("/")[-1]] = entry
     mismatches: list[str] = []
     missing: list[str] = []
     current_files: list[dict[str, Any]] = []
@@ -67,7 +77,12 @@ def verify_protected_engine() -> dict[str, Any]:
         if not baseline:
             mismatches.append(f"{label}: not present in baseline")
             continue
-        if baseline.get("sha256") != current["sha256"] or baseline.get("size_bytes") != current["size_bytes"]:
+        sha_mismatch = baseline.get("sha256") != current["sha256"]
+        size_mismatch = (
+            baseline.get("size_bytes") is not None
+            and baseline.get("size_bytes") != current["size_bytes"]
+        )
+        if sha_mismatch or size_mismatch:
             mismatches.append(f"{label}: hash or size differs from baseline")
     ok = not mismatches and not missing
     return {

@@ -123,7 +123,9 @@ def test_convert_selected_dry_run_and_mapping() -> None:
     assert "functional" in cats
     assert payload["coverage_report"]["metrics"]["navigation"]["total"] >= 1
     nav_case = next(c for c in payload["candidates"] if c["category"] == "navigation")
-    assert nav_case["navigation_steps"][0].lower().startswith("launch")
+    assert nav_case["navigation_steps"][0].lower().startswith("initialize clean app state")
+    assert nav_case["navigation_steps"][1].lower().startswith("launch")
+    assert not any("rate app" in step.lower() or "home shell" in step.lower() for step in nav_case["navigation_steps"])
     assert any("SP_01" in step or "Continue" in step or "HM_01" in step for step in nav_case["navigation_steps"])
 
     with SessionLocal() as db:

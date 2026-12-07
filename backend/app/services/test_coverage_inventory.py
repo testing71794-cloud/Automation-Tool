@@ -15,7 +15,25 @@ _DECORATIVE = frozenset(
     {"icon", "image", "container", "page_indicator", "vector", "rectangle", "ellipse", "line", "other", "frame", "group", "shape"}
 )
 _ACTIONABLE_TYPES = frozenset(
-    {"button", "input", "control", "toggle", "link", "dropdown", "navigation", "modal", "text", "label", "heading", "validation", "component"}
+    {
+        "button",
+        "input",
+        "control",
+        "toggle",
+        "checkbox",
+        "link",
+        "tab",
+        "dropdown",
+        "list_item",
+        "gesture_region",
+        "navigation",
+        "modal",
+        "text",
+        "label",
+        "heading",
+        "validation",
+        "component",
+    }
 )
 
 
@@ -118,18 +136,31 @@ def _requirements_for_screen(db: Session, project_id: int, screen: Screen) -> li
     return out
 
 
+def _is_superseded_flow(flow: NavFlow) -> bool:
+    payload = _loads(flow.steps_json)
+    return isinstance(payload, dict) and bool(payload.get("superseded_by"))
+
+
 def _graph_edges(flows: list[NavFlow]) -> list[dict[str, Any]]:
     edges: list[dict[str, Any]] = []
     for flow in flows:
+        if _is_superseded_flow(flow):
+            continue
         if flow.from_screen_id is None or flow.to_screen_id is None:
             continue
+        payload = _loads(flow.steps_json)
+        trigger = payload.get("trigger") if isinstance(payload, dict) and isinstance(payload.get("trigger"), dict) else {}
         edges.append(
             {
                 "flow_id": flow.id,
                 "flow_key": flow.flow_key,
                 "from_screen_id": flow.from_screen_id,
                 "to_screen_id": flow.to_screen_id,
-                "action": action_label_from_steps_json(flow.steps_json),
+                "action": action_label_from_steps_json(flow.steps_json)
+                or trigger.get("label")
+                or trigger.get("locatorId"),
+                "trigger_locator": trigger.get("locatorId"),
+                "evidence": payload.get("evidence") if isinstance(payload, dict) else None,
             }
         )
     return edges
@@ -173,7 +204,33 @@ def resolve_launch_journey(
     screen_by_id: dict[int, Screen],
 ) -> tuple[list[str], list[dict[str, Any]], str | None]:
     """Launch→target journey from nav_flows / graph only (never invent edges)."""
-    landing = [f for f in flows if f.to_screen_id == screen.id]
+    active_flows = [f for f in flows if not _is_superseded_flow(f)]
+    edges = _graph_edges(active_flows)
+    path_edges = _shortest_path(edges, roots=_roots(edges), target_id=screen.id)
+    if path_edges:
+        human: list[str] = ["Launch app"]
+        structured: list[dict[str, Any]] = []
+        for e in path_edges:
+            src = screen_by_id.get(e["from_screen_id"])
+            dst = screen_by_id.get(e["to_screen_id"])
+            label = e.get("action") or f"Navigate {src.screen_code if src else e['from_screen_id']} → {dst.screen_code if dst else e['to_screen_id']}"
+            human.append(label)
+            structured.append(
+                {
+                    "kind": "nav",
+                    "text": label,
+                    "from_screen_id": e["from_screen_id"],
+                    "to_screen_id": e["to_screen_id"],
+                    "flow_id": e["flow_id"],
+                    "flow_key": e["flow_key"],
+                    "trigger_locator": e.get("trigger_locator"),
+                    "evidence": e.get("evidence"),
+                    "source": f"nav_flow:{e['flow_id']}:edge",
+                }
+            )
+        return human, structured, None
+
+    landing = [f for f in active_flows if f.to_screen_id == screen.id]
     landing.sort(key=lambda f: (f.flow_key or ""))
     for flow in landing:
         payload = _loads(flow.steps_json)
@@ -191,33 +248,17 @@ def resolve_launch_journey(
             ]
             human = ["Launch app", *lines]
             clarify = None
-            blob = json.dumps(payload) if payload is not None else ""
             if not any(screen.screen_code and screen.screen_code.lower() in line.lower() for line in lines):
                 clarify = "Journey path from DFD steps does not explicitly name target screen code."
             return human, structured, clarify
 
-    edges = _graph_edges(flows)
-    path_edges = _shortest_path(edges, roots=_roots(edges), target_id=screen.id)
-    if path_edges:
-        human: list[str] = ["Launch app"]
-        structured = []
-        for e in path_edges:
-            src = screen_by_id.get(e["from_screen_id"])
-            dst = screen_by_id.get(e["to_screen_id"])
-            label = e.get("action") or f"Navigate {src.screen_code if src else e['from_screen_id']} → {dst.screen_code if dst else e['to_screen_id']}"
-            human.append(label)
-            structured.append(
-                {
-                    "kind": "nav",
-                    "text": label,
-                    "from_screen_id": e["from_screen_id"],
-                    "to_screen_id": e["to_screen_id"],
-                    "flow_id": e["flow_id"],
-                    "flow_key": e["flow_key"],
-                    "source": f"nav_flow:{e['flow_id']}:edge",
-                }
-            )
-        return human, structured, None
+    # Root screens in a resolved graph are entry screens reachable directly on launch.
+    if screen.id in _roots(edges):
+        return (
+            ["Launch app", f"Confirm entry screen '{screen.name or screen.screen_code}' is displayed"],
+            [{"kind": "nav", "text": f"Entry screen {screen.screen_code}", "source": "nav_flow:root"}],
+            None,
+        )
 
     return [], [], "No launch→target path in nav_flows graph or DFD steps for this screen."
 
@@ -237,6 +278,7 @@ def _category_from_case(row: TestCase) -> str | None:
 
 
 def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) -> set[str]:
+    """Return exact covered inventory_item_ids from existing test cases (element & path level)."""
     covered: set[str] = set()
     rows = db.scalars(
         select(TestCase).where(TestCase.project_id == project_id, TestCase.screen_id.in_(screen_ids))
@@ -245,13 +287,23 @@ def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) ->
         sid = row.screen_id
         if sid is None:
             continue
-        cat = _category_from_case(row)
-        if cat:
-            covered.add(f"{cat}:{sid}")
         td = _loads(row.test_data)
-        if isinstance(td, dict):
-            for iid in td.get("inventory_item_ids") or []:
+        explicit_ids = (td.get("inventory_item_ids") or []) if isinstance(td, dict) else []
+        explicit_single = td.get("inventory_item_id") if isinstance(td, dict) else None
+        if explicit_ids or explicit_single:
+            if explicit_single:
+                covered.add(str(explicit_single))
+            for iid in explicit_ids:
                 covered.add(str(iid))
+            cat = _category_from_case(row)
+            if cat:
+                covered.add(f"{cat}:{sid}")
+        else:
+            # Legacy imported cases without structured inventory_item_ids
+            cat = _category_from_case(row)
+            if cat:
+                covered.add(f"{cat}:{sid}")
+                covered.add(f"legacy:{cat}:{sid}")
     return covered
 
 
@@ -457,13 +509,12 @@ def build_coverage_inventory(
                 }
             )
 
-    # Mark covered items from existing cases
+    # Mark covered items from existing cases (strict element/path match; legacy fallback only for non-structured imports)
     for item in items:
-        base = f"{item['category']}:{item['screen_id']}"
-        if base in already_covered:
+        iid = item["item_id"]
+        legacy_key = f"legacy:{item['category']}:{item['screen_id']}"
+        if iid in already_covered or legacy_key in already_covered:
             item["status"] = "covered"
-        elif item["item_id"].startswith(base):
-            pass
 
     metrics: dict[str, dict[str, Any]] = {}
     for cat in CATEGORIES:
@@ -500,7 +551,12 @@ def build_coverage_report(
     *,
     duplicate_titles: list[str] | None = None,
 ) -> dict[str, Any]:
-    proposed_ids = {c.get("inventory_item_id") for c in candidates}
+    proposed_ids: set[str] = set()
+    for c in candidates:
+        if c.get("inventory_item_id"):
+            proposed_ids.add(str(c["inventory_item_id"]))
+        for iid in c.get("inventory_item_ids") or []:
+            proposed_ids.add(str(iid))
     covered: list[str] = []
     uncovered: list[str] = []
     blocked: list[str] = []

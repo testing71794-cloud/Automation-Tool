@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from enum import Enum
+import json
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -112,20 +113,50 @@ def _runtime_verified(db: Session, project_id: int, case_id: str, platform: str)
     return row is not None
 
 
+def _semantic_blocked(script: GeneratedScript) -> bool:
+    raw = getattr(script, "semantic_json", None)
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+        return isinstance(data, dict) and bool(data.get("blocked"))
+    except json.JSONDecodeError:
+        return False
+
+
 def compute_script_readiness(
     db: Session, script: GeneratedScript
 ) -> ScriptReadinessStatus:
+    from app.services.figma_locator_sync import validate_script_figma_provenance
+
+    provenance_issues = validate_script_figma_provenance(db, script)
+    if provenance_issues:
+        return ScriptReadinessStatus.BLOCKED
+
+    from app.services.navigation_completeness import STATUS_COMPLETE, nav_path_status_for_case
+
+    nav_gate = nav_path_status_for_case(db, script.project_id, script.case_id, platform=script.platform)
+    if nav_gate["status"] != STATUS_COMPLETE:
+        return ScriptReadinessStatus.BLOCKED
+    try:
+        sem = json.loads(script.semantic_json or "{}")
+    except json.JSONDecodeError:
+        sem = {}
+    if not isinstance(sem, dict) or (sem.get("nav_path") or {}).get("status") != STATUS_COMPLETE:
+        # Script predates the corrected path; regenerate before it can be execution-ready.
+        return ScriptReadinessStatus.BLOCKED
+
     if _runtime_verified(db, script.project_id, script.case_id, script.platform):
         return ScriptReadinessStatus.RUNTIME_VERIFIED
+
+    if not script.syntax_valid or _semantic_blocked(script):
+        return ScriptReadinessStatus.BLOCKED
 
     loc_ok, loc_na = _locator_requirement_met(
         db, script.project_id, script.case_id, script.platform
     )
     if script.syntax_valid and (loc_ok or loc_na):
         return ScriptReadinessStatus.READY_FOR_EXECUTION
-
-    if not script.syntax_valid:
-        return ScriptReadinessStatus.BLOCKED
 
     # Syntax OK but only Figma-extracted / unverified locators → Draft (not execution-ready).
     if _has_figma_or_unverified_locators(db, script.project_id, script.case_id, script.platform):

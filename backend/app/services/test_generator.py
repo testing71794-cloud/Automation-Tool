@@ -48,37 +48,10 @@ _PRIORITY_PREFIX_ORDER: tuple[str, ...] = (
     "ED",
 )
 
-_PREFIX_NAV_HINTS: dict[str, list[str]] = {
-    "ON": [
-        "Open app (cold start)",
-        "Pass splash / loader if shown",
-        "Continue on onboarding carousel or entry affordance",
-    ],
-    "LG": [
-        "Open app",
-        "Dismiss Rate App popup if shown (No Thanks)",
-        "Tap Sign In / Login from onboarding or account entry",
-    ],
-    "SU": [
-        "Open app",
-        "Dismiss Rate App popup if shown (No Thanks)",
-        "Tap Sign Up / Create account from onboarding entry",
-    ],
-    "HM": [
-        "Open app",
-        "Dismiss Rate App popup if shown (No Thanks)",
-        "Land on Home shell (bottom tab bar — Home selected)",
-    ],
-    "CR": [
-        "Open app",
-        "Dismiss Rate App popup if shown (No Thanks)",
-        "Tap Home tab then Create tab",
-    ],
-    "SP": [
-        "Open app (cold start)",
-        "Wait for splash branding / loader to finish",
-    ],
-}
+_NAV_PATH_START_STEPS = (
+    "Initialize clean app state (clean_run_start: terminate the app and clear app data)",
+    "Launch the application",
+)
 
 # Figma decorative / non-actionable element types (skip for automation drafts).
 DECORATIVE_TYPES = frozenset(
@@ -105,8 +78,12 @@ ACTIONABLE_TYPES = frozenset(
         "input",
         "control",
         "toggle",
+        "checkbox",
         "link",
+        "tab",
         "dropdown",
+        "list_item",
+        "gesture_region",
         "navigation",
         "modal",
         "text",
@@ -175,17 +152,42 @@ def _screen_priority_rank(screen: Screen) -> tuple[int, str, int]:
 
 
 def _fallback_nav_lines(screen: Screen) -> list[str]:
-    target = screen.name or screen.screen_code
-    prefix = _screen_prefix(screen)
-    hints = _PREFIX_NAV_HINTS.get(prefix)
-    if hints:
-        return [*hints, f"Open screen {screen.screen_code} — {target}"]
-    return [
-        "Launch app",
-        "Dismiss Rate App popup if shown (No Thanks)",
-        f"From Home shell, open module family '{prefix or 'app'}'",
-        f"Open screen {screen.screen_code} — {target}",
-    ]
+    """Start of every NAV-PATH-001 path; intermediate screens are filled by _apply_nav_path_templates."""
+    return list(_NAV_PATH_START_STEPS)
+
+
+def _apply_nav_path_templates(db: Session, project_id: int, candidates: list[dict[str, Any]]) -> None:
+    """NAV-PATH-001: replace candidate navigation with the confirmed launch-to-target path (or a blocked marker)."""
+    from app.services.navigation_completeness import build_nav_path_context, resolve_screen_nav_path
+
+    if not candidates:
+        return
+    ctx = build_nav_path_context(db, project_id)
+    cache: dict[Any, dict[str, Any]] = {}
+    for cand in candidates:
+        sid = cand.get("screen_id")
+        if sid not in cache:
+            cache[sid] = resolve_screen_nav_path(ctx, sid)
+        info = cache[sid]
+        meta = cand.setdefault("metadata", {})
+        meta["nav_path_rule"] = "NAV-PATH-001"
+        meta["nav_path_status"] = info["status"]
+        if info["status"] == "resolved":
+            cand["navigation_steps"] = [s["text"] for s in info["steps"]]
+            cand["navigation_path"] = info["steps"]
+            cand["expected_navigation"] = [s["expected"] for s in info["steps"]]
+            cand["navigation_steps_structured"] = []
+            continue
+        refs = ", ".join(f"QA-{c:04d}" for c in info["blocking_clarification_ids"])
+        meta["nav_path_blocking_clarification_ids"] = info["blocking_clarification_ids"]
+        cand["navigation_steps"] = [
+            *_NAV_PATH_START_STEPS,
+            f"BLOCKED — launch-to-target navigation for '{cand.get('target_screen')}' "
+            f"({cand.get('screen_code')}) is pending QA clarification"
+            + (f" ({refs})" if refs else "")
+            + "; intermediate steps are not assumed",
+        ]
+        cand["navigation_steps_structured"] = []
 
 
 def _automation_feasible_label(
@@ -219,6 +221,8 @@ def _test_data_for_insert(candidate: dict[str, Any]) -> str:
         "locator_refs": candidate.get("locator_refs") or [],
         "metadata": candidate.get("metadata") or {},
     }
+    if candidate.get("navigation_path"):
+        structured["navigation_path"] = candidate["navigation_path"]
     case_specific = candidate.get("case_specific_test_data")
     if case_specific:
         structured["case_specific_data"] = case_specific
@@ -509,7 +513,7 @@ def build_candidate_for_screen(
     if not nav_lines:
         nav_lines = _fallback_nav_lines(screen)
     else:
-        nav_lines = ["Launch app", "Dismiss Rate App popup if shown (No Thanks)", *nav_lines]
+        nav_lines = [*_NAV_PATH_START_STEPS, *nav_lines]
 
     exec_lines: list[str] = [
         f"Confirm screen '{target}' ({screen.screen_code}) is displayed",
@@ -537,8 +541,7 @@ def build_candidate_for_screen(
 
     title = f"Verify interactive elements on {target}"
     preconditions = (
-        f"App installed; project scoped session available; user can reach '{target}'. "
-        "Rate App popup dismissed when it appears."
+        f"App installed; project scoped session available; user can reach '{target}'."
     )
     if blocked:
         preconditions += f" Hardware note: {blocked}"
@@ -657,9 +660,7 @@ def build_navigation_candidate(
     nav_lines, nav_struct, clarify = resolve_launch_journey(screen, flows, screen_by_id)
     if not nav_lines and not nav_struct:
         return None
-    nav_lines = nav_lines or ["Launch app"]
-    if "Dismiss Rate App popup" not in " ".join(nav_lines):
-        nav_lines = ["Launch app", "Dismiss Rate App popup if shown (No Thanks)", *nav_lines[1:]]
+    nav_lines = [*_NAV_PATH_START_STEPS, *(nav_lines or [])[1:]]
     exec_lines = [
         f"Confirm arrival on '{target}' ({screen.screen_code})",
         "Verify back navigation returns to the prior screen in the journey when applicable",
@@ -672,11 +673,21 @@ def build_navigation_candidate(
         readiness = "draft|hardware_blocked"
     actionable = ctx["actionable"]
     locator_keys = list(dict.fromkeys(_locator_key_for(el) for el in actionable[:40]))
+    inv_ids = [f"navigation:{screen.id}:journey"]
+    for f in flows:
+        payload = _loads(f.steps_json)
+        if isinstance(payload, dict) and payload.get("superseded_by"):
+            continue
+        if f.from_screen_id is not None and f.to_screen_id is not None:
+            if f.to_screen_id == screen.id:
+                inv_ids.append(f"navigation:{screen.id}:incoming:{f.id}")
+            if f.from_screen_id == screen.id:
+                inv_ids.append(f"navigation:{screen.id}:outgoing:{f.id}")
     return {
         "case_id": case_id,
         "category": "navigation",
         "inventory_item_id": f"navigation:{screen.id}:journey",
-        "inventory_item_ids": [f"navigation:{screen.id}:journey"],
+        "inventory_item_ids": inv_ids,
         "module": ctx["module"],
         "flow_id": ctx["flow_id"],
         "flow_sequence": flow_sequence,
@@ -734,18 +745,21 @@ def build_functional_candidate(
     ranked = sorted(
         actionable,
         key=lambda el: (
-            0 if (el.type or "").lower() in {"button", "input", "toggle", "link", "dropdown"} else 1,
+            0
+            if (el.type or "").lower()
+            in {"button", "input", "toggle", "checkbox", "link", "tab", "dropdown", "list_item", "gesture_region"}
+            else 1,
             (el.name or el.element_key or ""),
         ),
-    )[:25]
-    locator_keys = list(dict.fromkeys(_locator_key_for(el) for el in ranked[:40]))
+    )
+    locator_keys = list(dict.fromkeys(_locator_key_for(el) for el in ranked))
     missing = [k for k in locator_keys if k not in verified_keys]
     target = ctx["target_screen"]
     nav_lines, nav_struct, _ = resolve_launch_journey(screen, flows, screen_by_id)
     if not nav_lines:
         nav_lines = _fallback_nav_lines(screen)
     else:
-        nav_lines = ["Launch app", "Dismiss Rate App popup if shown (No Thanks)", *nav_lines[1:]]
+        nav_lines = [*_NAV_PATH_START_STEPS, *nav_lines[1:]]
     exec_lines: list[str] = [f"Confirm screen '{target}' is displayed"]
     expected: list[str] = [f"Target screen '{target}' is visible and interactive"]
     actions: list[dict[str, Any]] = []
@@ -755,24 +769,45 @@ def build_functional_candidate(
         label = (el.name or el.element_key or "element").strip()
         et = (el.type or "element").strip().lower()
         key = _locator_key_for(el)
-        if et in {"button", "toggle", "link", "navigation", "dropdown"}:
-            exec_lines.append(f"Tap '{label}' ({et}) and verify UI response without leaving scope unexpectedly")
+        if et in {"button", "link", "tab", "navigation", "list_item"}:
+            exec_lines.append(f"Tap '{label}' ({et}) and verify UI response")
             expected.append(f"'{label}' interaction behaves as documented")
             actions.append({"kind": "tap", "element_key": el.element_key, "locator_key": key})
             assertions.append({"kind": "enabled", "locator_key": key})
+        elif et in {"toggle", "checkbox"}:
+            exec_lines.append(f"Toggle '{label}' ({et}) and verify state change")
+            expected.append(f"'{label}' toggles state as documented")
+            actions.append({"kind": "toggle", "element_key": el.element_key, "locator_key": key})
+            assertions.append({"kind": "enabled", "locator_key": key})
+        elif et == "dropdown":
+            exec_lines.append(f"Open dropdown '{label}' and select an option")
+            expected.append(f"Dropdown '{label}' displays selectable options")
+            actions.append({"kind": "select", "element_key": el.element_key, "locator_key": key})
+            assertions.append({"kind": "enabled", "locator_key": key})
+        elif et == "gesture_region":
+            exec_lines.append(f"Swipe on '{label}' gesture region")
+            expected.append(f"Gesture on '{label}' responds as documented")
+            actions.append({"kind": "swipe", "element_key": el.element_key, "locator_key": key, "direction": "left"})
+            assertions.append({"kind": "visible", "locator_key": key})
         elif et == "input":
             exec_lines.append(f"Enter sample text into '{label}' and verify acceptance")
             expected.append(f"Input '{label}' accepts entry")
-            actions.append({"kind": "type", "element_key": el.element_key, "locator_key": key, "sample": "<valid_sample>"})
+            actions.append({"kind": "type", "element_key": el.element_key, "locator_key": key, "sample": "automation@test.example"})
             assertions.append({"kind": "editable", "locator_key": key})
-            test_data = test_data or {"valid_sample": "automation@test.example", "invalid_sample": ""}
+            test_data = test_data or {"valid_sample": "automation@test.example", "invalid_sample": "", "boundary_max": "a" * 255}
         elif et == "validation":
             exec_lines.append(f"Trigger validation on '{label}' with invalid input when applicable")
             assertions.append({"kind": "validation_message", "locator_key": key})
         else:
-            exec_lines.append(f"Assert '{label}' ({et}) is visible")
-            expected.append(f"'{label}' is visible")
-            assertions.append({"kind": "visible", "locator_key": key})
+            copy = (el.expected_copy or "").strip()
+            if copy:
+                exec_lines.append(f"Assert '{label}' displays expected text '{copy}'")
+                expected.append(f"'{label}' displays '{copy}'")
+                assertions.append({"kind": "text", "locator_key": key, "expected_copy": copy})
+            else:
+                exec_lines.append(f"Assert '{label}' ({et}) is visible")
+                expected.append(f"'{label}' is visible")
+                assertions.append({"kind": "visible", "locator_key": key})
     blocked = ctx["blocked_reason"]
     readiness = "draft|hardware_blocked" if blocked else ("draft|needs_locators" if missing else "draft|locators_verified")
     return {
@@ -837,13 +872,13 @@ def build_ui_candidate(
     if not nav_lines:
         nav_lines = _fallback_nav_lines(screen)
     else:
-        nav_lines = ["Launch app", "Dismiss Rate App popup if shown (No Thanks)", *nav_lines[1:]]
+        nav_lines = [*_NAV_PATH_START_STEPS, *nav_lines[1:]]
     target = ctx["target_screen"]
     exec_lines = [f"Confirm screen '{target}' layout is displayed"]
     expected = [f"Documented UI elements on '{target}' match design evidence"]
     assertions: list[dict[str, Any]] = []
     clarify_parts: list[str] = []
-    for el in visible[:30]:
+    for el in visible:
         label = (el.name or el.element_key or "element").strip()
         et = (el.type or "element").strip().lower()
         key = _locator_key_for(el)
@@ -854,22 +889,22 @@ def build_ui_candidate(
             assertions.append({"kind": "visible", "locator_key": key, "method": "appium"})
         elif copy:
             exec_lines.append(f"[Appium/manual] Assert text '{copy}' for '{label}' when locators verified")
-            assertions.append({"kind": "text", "expected_copy": copy, "method": "appium_or_manual"})
+            assertions.append({"kind": "text", "locator_key": key, "expected_copy": copy, "method": "appium_or_manual"})
         else:
             exec_lines.append(f"[Visual/manual] Verify '{label}' ({et}) appearance")
-            assertions.append({"kind": "visual_check", "element_key": el.element_key, "method": "visual"})
+            assertions.append({"kind": "visual_check", "element_key": el.element_key, "locator_key": key, "method": "visual"})
             clarify_parts.append(label)
     clarify = None
     if clarify_parts:
         clarify = f"Visual/manual checks for: {', '.join(clarify_parts[:8])}"
     locator_keys = list(
-        dict.fromkeys(_locator_key_for(el) for el in visible[:30] if _is_actionable(el))
+        dict.fromkeys(_locator_key_for(el) for el in visible if _is_actionable(el))
     )
     return {
         "case_id": case_id,
         "category": "ui",
         "inventory_item_id": f"ui:{screen.id}",
-        "inventory_item_ids": [f"ui:{screen.id}:el:{el.id}" for el in visible[:30]],
+        "inventory_item_ids": [f"ui:{screen.id}:el:{el.id}" for el in visible],
         "module": ctx["module"],
         "flow_id": ctx["flow_id"],
         "flow_sequence": flow_sequence,
@@ -937,10 +972,21 @@ def build_additional_candidate(
     if not nav_lines:
         nav_lines = _fallback_nav_lines(screen)
     else:
-        nav_lines = ["Launch app", "Dismiss Rate App popup if shown (No Thanks)", *nav_lines[1:]]
+        nav_lines = [*_NAV_PATH_START_STEPS, *nav_lines[1:]]
     target = ctx["target_screen"]
     blob = " ".join(filter(None, [screen.name, screen.screen_code])).lower()
-    inputs = [el for el in actionable if (el.element_key or "").endswith("_input")]
+    inputs = [
+        el
+        for el in actionable
+        if (el.type or "").lower() == "input" or (el.element_key or "").endswith("_input")
+    ]
+    submit_btns = [
+        el
+        for el in actionable
+        if (el.type or "").lower() in {"button", "link"}
+        and any(tok in (el.element_key or el.name or "").lower() for tok in ("submit", "login", "signup", "continue", "next", "save", "pay", "btn"))
+    ]
+    error_els = [el for el in elements if "error" in (el.element_key or el.name or "").lower()]
     scenarios: list[tuple[str, str, list[str], list[str]]] = [
         (
             "positive",
@@ -953,9 +999,12 @@ def build_additional_candidate(
             f"Additional negative / invalid path on {target}",
             [
                 f"Attempt invalid or empty input on '{target}' where inputs exist",
-                "Confirm error/empty-state messaging when design documents it",
+                "Verify expected error message is displayed",
+                f"Confirm destination screen remains '{target}' and no unintended navigation occurs (Approved Knowledge Base Rule)",
             ],
-            ["Invalid path surfaces documented error or blocks progress"],
+            [
+                f"Expected error message is shown and destination remains on '{target}' with no unintended navigation (Approved Knowledge Base Rule)"
+            ],
         ),
         (
             "boundary",
@@ -1014,13 +1063,40 @@ def build_additional_candidate(
     expected = [f"Additional coverage scenarios exercised for '{target}'"]
     inventory_ids = []
     kinds_hit = []
+    structured_actions: list[dict[str, Any]] = []
+    structured_assertions: list[dict[str, Any]] = [{"kind": "screen_visible", "screen_code": screen.screen_code}]
     for kind, _title, exec_extra, expected_extra in applicable:
         kinds_hit.append(kind)
         inventory_ids.append(f"additional:{screen.id}:{kind}")
         exec_lines.extend(exec_extra)
         expected.extend(expected_extra)
+        if kind == "positive":
+            for inp in inputs[:3]:
+                structured_actions.append({"kind": "type", "locator_key": _locator_key_for(inp), "sample": "valid.user@example.com"})
+            if submit_btns:
+                structured_actions.append({"kind": "tap", "locator_key": _locator_key_for(submit_btns[0])})
+                structured_assertions.append({"kind": "enabled", "locator_key": _locator_key_for(submit_btns[0])})
+        elif kind == "negative":
+            for inp in inputs[:3]:
+                structured_actions.append({"kind": "type", "locator_key": _locator_key_for(inp), "sample": ""})
+            if submit_btns:
+                structured_actions.append({"kind": "tap", "locator_key": _locator_key_for(submit_btns[0])})
+            for err in error_els[:2]:
+                structured_assertions.append({"kind": "error_visible", "locator_key": _locator_key_for(err)})
+            structured_assertions.append(
+                {
+                    "kind": "no_unintended_navigation",
+                    "screen_code": screen.screen_code,
+                    "screen_name": target,
+                    "resolution_source": "Approved Knowledge Base Rule",
+                }
+            )
+        elif kind == "boundary":
+            for inp in inputs[:2]:
+                structured_actions.append({"kind": "type", "locator_key": _locator_key_for(inp), "sample": "x" * 255, "boundary": "max_length"})
+                structured_assertions.append({"kind": "editable", "locator_key": _locator_key_for(inp)})
 
-    locator_keys = list(dict.fromkeys(_locator_key_for(el) for el in actionable[:40]))
+    locator_keys = list(dict.fromkeys(_locator_key_for(el) for el in actionable))
     return {
         "case_id": case_id,
         "category": "additional",
@@ -1039,8 +1115,8 @@ def build_additional_candidate(
         "execution_steps": exec_lines,
         "expected_results": expected,
         "expected_screens": [screen.screen_code],
-        "actions": [{"kind": "additional", "subkinds": kinds_hit}],
-        "assertions": [{"kind": "screen_visible", "screen_code": screen.screen_code}],
+        "actions": structured_actions or [{"kind": "additional", "subkinds": kinds_hit}],
+        "assertions": structured_assertions,
         "required_locator_keys": locator_keys,
         "locator_refs": _locator_refs_for_elements(actionable[:40], verified_keys),
         "android": True,
@@ -1233,6 +1309,7 @@ def generate_candidates(
         if not actionable and not any(c["screen_id"] == screen.id for c in candidates):
             skipped_decorative += 1
 
+    _apply_nav_path_templates(db, project_id, candidates)
     coverage_report = build_coverage_report(inventory, candidates, duplicate_titles=duplicate_titles)
     return {
         "existing_case_count": existing_count,
@@ -1268,8 +1345,16 @@ def _steps_text(candidate: dict[str, Any]) -> str:
 
 
 def _expected_text(candidate: dict[str, Any]) -> str:
-    results = candidate.get("expected_results") or []
-    return _format_numbered([str(x) for x in results])
+    results = _format_numbered([str(x) for x in (candidate.get("expected_results") or [])])
+    nav = candidate.get("expected_navigation") or []
+    if not nav:
+        return results
+    return (
+        "Navigation path (NAV-PATH-001):\n"
+        + _format_numbered([str(x) for x in nav])
+        + "\n\nTest results:\n"
+        + results
+    )
 
 
 def insert_candidates(
@@ -1340,9 +1425,25 @@ def insert_candidates(
         existing.add(case_id)
         inserted_ids.append(case_id)
 
+    nav_path_result: dict[str, Any] | None = None
     if inserted_ids:
         db.commit()
+        from app.services.navigation_completeness import apply_nav_path_rule
+
+        nav_path_result = apply_nav_path_rule(
+            db,
+            project_id,
+            case_ids=inserted_ids,
+            create_clarifications=False,
+            regenerate_scripts=False,
+            actor="test_generator",
+        )
     return {
+        "nav_path": (
+            {k: nav_path_result[k] for k in ("rule", "after", "corrected_case_ids", "blocked")}
+            if nav_path_result
+            else None
+        ),
         "inserted": len(inserted_ids),
         "skipped_existing": skipped,
         "inserted_case_ids": inserted_ids,
@@ -1405,3 +1506,108 @@ def generate_test_cases(
         f"suite now {result['existing_case_count']} case(s)"
     )
     return result
+
+
+def approve_test_cases(
+    db: Session,
+    project_id: int,
+    *,
+    case_ids: list[str] | None = None,
+    approve_all_drafts: bool = False,
+    status: str = "approved",
+    user_email: str | None = None,
+    admin_override_nav_path: bool = False,
+) -> dict[str, Any]:
+    """Approve/reject/reset test cases for a project without overwriting test content or IDs.
+
+    NAV-PATH-001 strict approval gate: cases whose navigation path is incomplete or blocked by pending
+    QA clarifications are not approved. admin_override_nav_path (platform administrators only, enforced
+    by the API) lets blocked-by-QA cases through with a warning; incomplete cases are never approved.
+    """
+    from datetime import datetime, timezone
+
+    from app.services.navigation_completeness import (
+        STATUS_BLOCKED,
+        STATUS_INCOMPLETE,
+        build_nav_path_context,
+        ensure_launch_screen_clarification,
+        validate_case,
+    )
+
+    normalized = (status or "approved").strip().lower()
+    if normalized not in {"approved", "rejected", "draft"}:
+        raise ValueError("status must be 'approved', 'rejected', or 'draft'")
+
+    stmt = select(TestCase).where(TestCase.project_id == project_id)
+    if approve_all_drafts:
+        stmt = stmt.where((TestCase.approval_status.is_(None)) | (TestCase.approval_status == "draft"))
+    elif case_ids:
+        stmt = stmt.where(TestCase.case_id.in_(case_ids))
+    else:
+        return {"updated": 0, "status": normalized, "case_ids": [], "message": "No test cases selected"}
+
+    rows = list(db.scalars(stmt).all())
+    now = datetime.now(timezone.utc) if normalized == "approved" else None
+    updated_ids: list[str] = []
+    nav_rejected: list[dict[str, Any]] = []
+    nav_warnings: list[dict[str, Any]] = []
+    nav_ctx = build_nav_path_context(db, project_id) if normalized == "approved" and rows else None
+    launch_question = ensure_launch_screen_clarification(db, nav_ctx) if nav_ctx is not None else None
+    for row in rows:
+        if nav_ctx is not None:
+            v = validate_case(nav_ctx, row)
+            if v["status"] == STATUS_INCOMPLETE or (v["status"] == STATUS_BLOCKED and not admin_override_nav_path):
+                refs = ", ".join(f"QA-{c:04d}" for c in v["blocking_clarification_ids"])
+                reasons = list(v["missing"]) or [
+                    (
+                        "Launch screen not confirmed — answer and approve "
+                        f"{refs or 'the launch-screen question'} on the QA Clarifications page"
+                        if g["gap"] == "launch_screen"
+                        else f"Navigation path blocked by pending QA clarification ({g['gap'].replace('_', ' ')})"
+                        + (f": {refs}" if refs else "")
+                    )
+                    for g in v["blocking_gaps"]
+                ]
+                nav_rejected.append(
+                    {
+                        "case_id": row.case_id,
+                        "nav_path_status": v["status"],
+                        "reasons": reasons,
+                        "blocking_clarification_ids": v["blocking_clarification_ids"],
+                    }
+                )
+                continue
+            if v["status"] == STATUS_BLOCKED:
+                nav_warnings.append(
+                    {
+                        "case_id": row.case_id,
+                        "nav_path_status": v["status"],
+                        "reasons": [g["gap"] for g in v["blocking_gaps"]],
+                        "blocking_clarification_ids": v["blocking_clarification_ids"],
+                    }
+                )
+        row.approval_status = normalized
+        row.approved_by = user_email if normalized in {"approved", "rejected"} else None
+        row.approved_at = now
+        updated_ids.append(row.case_id)
+    if updated_ids or launch_question is not None:
+        db.commit()
+    message = f"Updated {len(updated_ids)} test case(s) to '{normalized}'"
+    if nav_rejected:
+        message += (
+            f"; NAV-PATH-001 rejected {len(nav_rejected)} case(s) whose launch-to-target navigation is "
+            "incomplete or blocked by pending QA clarifications"
+        )
+    if nav_warnings:
+        message += (
+            f"; admin override: {len(nav_warnings)} case(s) approved while blocked by QA — still blocked "
+            "from scripts/execution"
+        )
+    return {
+        "updated": len(updated_ids),
+        "status": normalized,
+        "case_ids": updated_ids,
+        "message": message,
+        "nav_path_rejected": nav_rejected,
+        "nav_path_warnings": nav_warnings,
+    }

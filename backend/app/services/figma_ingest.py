@@ -43,13 +43,53 @@ def _json_dumps(value: Any) -> str | None:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def resolve_export_path(path: str | Path | None = None) -> tuple[Path, str]:
-    """Return (path, source_kind). Prefer explicit path, then Downloads export, then suite_build."""
+class GlobalLegacySourceRequired(FileNotFoundError):
+    """No project-scoped source exists; the shared legacy (HP Sprocket) source needs explicit consent."""
+
+    code = "global_legacy_source_requires_confirmation"
+
+
+def _project_archived_export(db: Session, project_id: int) -> Path | None:
+    rows = db.scalars(
+        select(FigmaVersion)
+        .where(FigmaVersion.project_id == project_id, FigmaVersion.export_path.is_not(None))
+        .order_by(FigmaVersion.id.desc())
+    ).all()
+    for fv in rows:
+        p = Path(fv.export_path)
+        if p.is_file() and p.suffix.lower() == ".json":
+            return p
+    return None
+
+
+def resolve_export_path(
+    path: str | Path | None = None,
+    *,
+    db: Session | None = None,
+    project_id: int | None = None,
+    allow_global_legacy: bool | None = None,
+) -> tuple[Path, str]:
+    """Return (path, source_kind).
+
+    Order: explicit path -> the project's own latest archived Figma export -> shared legacy
+    sources (Downloads export / data/suite_build), which are only used with explicit consent when a
+    project is given so one project's Figma data is never ingested into another project silently.
+    """
     if path:
         candidate = Path(path)
         if not candidate.is_file():
             raise FileNotFoundError(f"Figma export not found: {candidate}")
         return candidate, "explicit"
+
+    if db is not None and project_id is not None:
+        archived = _project_archived_export(db, project_id)
+        if archived is not None:
+            return archived, "project_archive"
+        if not allow_global_legacy:
+            raise GlobalLegacySourceRequired(
+                "No Figma export archived for this project. Use Fetch from Figma or Import Figma JSON, "
+                "or confirm loading the shared legacy source (data/suite_build / Downloads export)."
+            )
 
     if DEFAULT_FIGMA_EXPORT.is_file():
         return DEFAULT_FIGMA_EXPORT, "downloads_export"
@@ -197,10 +237,23 @@ def ingest_figma_export(
     project_slug: str = "hp-sprocket-sense",
     path: str | Path | None = None,
     seed_nav_flows: bool = True,
+    allow_global_legacy: bool = False,
 ) -> dict[str, Any]:
-    source, source_kind = resolve_export_path(path)
+    source, source_kind = resolve_export_path(
+        path, db=db, project_id=project_id, allow_global_legacy=allow_global_legacy
+    )
     source_hash = _sha256_file(source)
     data = json.loads(source.read_text(encoding="utf-8"))
+    if (
+        source_kind != "coverage_ledger"
+        and isinstance(data, dict)
+        and (isinstance(data.get("document"), dict) or (data.get("analysis") or {}).get("screens"))
+    ):
+        # Raw REST JSON and flat frame-walk exports list every nested frame as a row; only the
+        # recursive parser applies the top-level screen filter (same path as live fetch).
+        from app.services.figma_api_parse import normalize_any_figma_json
+
+        data = normalize_any_figma_json(data)
     screens_payload = _load_screens_from_export(data, source_kind)
     archived = _archive_export(project_slug, source, source_hash)
 
@@ -241,6 +294,7 @@ def ingest_figma_export(
 
     screens_upserted = 0
     elements_upserted = 0
+    stale_elements: list[dict[str, Any]] = []
 
     for sc in screens_payload:
         node_id = _design_node_id(sc)
@@ -317,7 +371,7 @@ def ingest_figma_export(
             el_payload = {
                 "figma_component_node": str(comp.get("id") or comp.get("component_node") or "") or None,
                 "name": comp.get("name") or comp.get("element_name"),
-                "type": comp.get("type") or comp.get("element_type"),
+                "type": comp.get("role") or comp.get("type") or comp.get("element_type"),
                 "expected_copy": expected,
                 "bounds": _json_dumps(comp.get("bounds") if comp.get("bounds") is not None else bounds),
             }
@@ -335,6 +389,15 @@ def ingest_figma_export(
                 )
             elements_upserted += 1
 
+        if components:
+            for old in db.scalars(
+                select(Element).where(Element.project_id == project_id, Element.screen_id == screen.id)
+            ).all():
+                if old.element_key not in seen_keys:
+                    stale_elements.append(
+                        {"screen_id": screen.id, "screen": screen.name, "element_key": old.element_key}
+                    )
+
     db.commit()
     db.refresh(version)
 
@@ -345,7 +408,7 @@ def ingest_figma_export(
         if isinstance(data, dict) and (data.get("applicationFlow") or {}).get("connections"):
             nav_result = seed_nav_flows_from_figma_export(db, project_id, data)
         if not nav_result or int(nav_result.get("upserted") or 0) == 0:
-            nav_result = seed_nav_flows_from_dfd_map(db, project_id)
+            nav_result = seed_nav_flows_from_dfd_map(db, project_id, allow_global_legacy=allow_global_legacy)
 
     from app.services.locator_discovery import sync_figma_extracted_locators
 
@@ -365,6 +428,9 @@ def ingest_figma_export(
         "elements_upserted": elements_upserted,
         "nav_flows": nav_result,
         "locators": locator_sync,
+        "stale_elements": stale_elements,
+        "id_report": ((data.get("analysis") or {}).get("idReport") if isinstance(data, dict) else None),
+        "parse_summary": ((data.get("applicationFlow") or {}).get("summary") if isinstance(data, dict) else None),
         "message": (
             f"Ingested {screens_upserted} screens / {elements_upserted} elements from {source_kind}; "
             f"locators figma_extracted unique={locator_sync.get('unique_values', 0)}"

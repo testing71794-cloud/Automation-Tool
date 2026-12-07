@@ -1,44 +1,53 @@
 # Checkpoint
 
-**Verified:** 2026-12-05 (Moments Figma resume — locator sync + generation + Draft scripts)
+**Verified:** 2026-12-06 (Mandatory Addendum Complete — Strict Figma-Based Locator Extraction, Provenance & Screen Mapping, Verify-Only Appium, Schema v11)
 
-## Resumed from
+## Summary of State
 
-Prior Master Agent platform checkpoint (2026-12-05) + Moments Figma parse fix (`figma_api_parse.py`: Screen/State only, Navigation Map excluded, deep `tid:`, reactions/connectors).
+- **Live Cursor AI validation (2026-12-06, Cursor):** LIVE verified on Cursor `composer-2.5` — 8 completed + 1 cancelled runs, 54,458 provider-reported tokens (cost not reported), all JSON valid, locator guard passed, nothing auto-approved. DFD vision cross-check 15/15 edges match the approved DFD; QA 15 AI suggestions (all INSUFFICIENT_EVIDENCE, pending); review/script/failure/locator-mismatch live (last three on synthetic fixtures). New: enforced provider timeout, cooperative cancel (API + UI), Improve Test Cases / Suggest Resolution buttons, time/tokens/cost display. Full backend 144/144, tsc + build OK. Not device-validated. Details: `HANDOVER.md`.
 
-## Moments baseline (SQLite `data/portal.db`, project 1)
+- **Cursor AI integration (2026-12-06, Cursor, Schema v13):** Development verified, NOT live validated (no Cursor key; Gemini credits expired). Central `services/ai/` (Cursor primary isolated local agent, Gemini optional fallback, priority helper, input/locator guard, cache, retries, quota model chain, validated schemas, `ai_requests` usage only when reported, encrypted masked admin-only keys, batched cancellable jobs); `/api/ai/*`; Settings → AI Configuration; contextual AI buttons (Accept/Edit/Reject) on Test Cases, Scripts, Reports, Locators, Clarifications, DFD; KB rules for Cursor-primary + priority. Antigravity's ingest project-scoping fix completed + tested. Full backend 132/132, tsc + build OK, backend restarted (health 200, :5173 200), DB v13 migrated with backup. Demo DFD: 15 edges (KB-cached, 0 tokens), 13 match / 2 dfd_only / 0 conflicts, 17 QA open (DFD needs approval). Details: `HANDOVER.md`.
+
+- **DFD + KB + AI-assisted QA (2026-12-06, Cursor, Schema v12):** Development verified. DFD upload/sanitize/version (`data/dfd/<slug>/`), deterministic JSON/draw.io/SVG extraction (Gemini vision for PNG/JPG/PDF, hash-cached), never-silent screen mapping, Figma comparison with QA conflict questions, approval into `approved_dfd` nav flows, resolution priority resolver, versioned KB answers + revalidation, Gemini QA suggestions (batched, cached, never auto-approved), SQLite-only metrics. Cached Figma import root cause fixed (163 flat rows → 14 top-level screens). Gemini NOT configured → live AI not validated (all AI tests mocked). Pytest `test_dfd_kb_ai_qa.py` 20/20 + full backend 111/111; tsc + build OK; backend restarted (health 200, :5173 200). Demo unchanged vs backup. Details: `HANDOVER.md`.
+
+- **Answer/Approve fix + button E2E (2026-12-06, Cursor):** Development verified. Answer: nav-flow propagation errors were swallowed (approved but flow unchanged) → now applied or kept `answered` with a visible reason (+ source-screen picker). Approve: every case rejected for an unconfirmed launch screen with no QA question to answer → launch question auto-created (sync + approve) and cited per rejected case; UI lists reasons. Also fixed nav rebuild 500 on non-Figma archive and Figma page error tone. Pytest 91/91, tsc (app project) + build OK. Throwaway E2E done and cleaned; no device/live Figma. Details: `HANDOVER.md`.
+
+- **P0 (Defect Fixes):** Complete & live verified — HTTP 405 `/locators/capture-hierarchy` fixed (with explicit device auth prompt), project-isolated locator screen counts (14 vs stale 78 fixed), unified connectivity + readable Appium driver status, full Users & Permissions management (`Create User`, search, edit role, deactivate, password reset, `User not found` CTA), and honest pipeline state machine (never claims false end-to-end completion).
+- **P1 (Figma Navigation Extraction & Diagnostics):** Complete — parses Figma REST `interactions` + Plugin `reactions` + `flowStartingPoints` + legacy `transitionNodeID`/`prototypeStartNodeID`, normalizes node IDs, fetches multi-page & cross-node destinations, and exposes Navigation Diagnostics + Approve/Import/CSV Report on `/figma-flow`.
+- **P2 (Mandatory QA Clarifications):** Complete — `qa_clarifications` table (Schema v10), auto-discovery sync (45 live questions discovered for Moments), `/clarifications` page with Answer/Approve/Reopen/Assign/Resolve Selected/Regenerate Impacted/Export CSV.
+- **P3–P8 (Screen UI, Clean-State, Nav-Driven Plan, 10-Sheet Reports & UI Polish):** Complete — `SoftAssertionCollector` in `script_helpers_v2.py`, `clean_state_lifecycle.py`, `execution_plan_builder.py` + `execution_plans` table + `/execution` Preview Execution Plan (11 journeys built for Moments), 4×2 non-truncated `/workflow` grid, compact 12-link sidebar, and 10-sheet Excel execution workbook.
+- **Mandatory Addendum (Strict Figma Locators & Screen Mapping — Schema v11):** Complete & live verified — **"Figma defines. Appium verifies. QA clarifies discrepancies."** Exact Figma TestID/accessibility ID preservation (capitalization, spaces, special characters), full node provenance (`figma_file_key`, `figma_version_id`, `figma_screen_node_id`, `figma_element_node_id`, `figma_element_name`, `provenance_status`), strict Figma-ancestry screen mapping (identical values allowed across different screens; same-screen duplicates flagged + auto QA clarification), Appium verify-only mismatch recorder (never overwrites Figma values or creates production locators), Figma change diff & `stale` detection (`POST /api/locators/sync-figma`, `GET /api/locators/differences`), script provenance enforcement (`validate_script_figma_provenance` in `script_readiness.py`), and upgraded 7-column `LocatorsPage.tsx`.
+- **Permanent KB Error-Navigation Rule (2026-12-06):** Development verified — global KB entry `kb:permanent-rule:error-navigation-same-screen`; `nav_error_kb_rule.py` + hooks (nav resolve, clarification sync, test/script generation, execution plan). Live project 1: 8 clarifications resolved by `Approved Knowledge Base Rule`, 37 pending; 8 same-screen edges; 20 approved cases updated (approval kept, `approval_change_log`); 19 scripts regenerated (AST OK, Draft). Pytest 16/16 focused. Not device-validated.
+- **Clear Demo Data + Module Clear Buttons (2026-12-06):** Development verified — project 1 renamed "Demo" and reset to Figma-only: test_cases/approvals, generated_scripts, qa_clarifications, execution_plans, workflow_jobs → 0; Figma tables, locators (112 figma_authoritative), nav_flows 132, knowledge_records, app_configs, auth kept. Backup `portal.pre-clear-demo-20261206-165710.db` (integrity ok). New `project_data_clear.py` + `POST /api/projects/{id}/clear-module-data` (+ preview), RBAC `projects:clear_data` (admin/qa_lead), 409 on running job; "Clear data" button on 7 module pages. Full backend 86/86, tsc + build OK. Not device-validated.
+- **Moments Navigation DFD (2026-12-06):** Development verified — user-provided DFD recorded as approved navigation source (`knowledge_records` 26); 17 `approved_dfd` edges + 5 existing edges DFD-confirmed; 19 QA closed / 15 pending. Project 1: 30 complete / 0 incomplete / 24 blocked (Login/Sign Up data-entry states); 23 re-approvals; 20 scripts regenerated (8 Draft, 12 Blocked), py_compile OK. Backup `portal.pre-moments-dfd-20261206-165041.db` (integrity ok). Full backend 80/80. Not device-validated; DFD not Figma/device-verified by its author.
+- **NAV-PATH-001 Follow-up (2026-12-06):** Development verified — QA-0046 (launch = Screen/Onboarding) and QA-0045 (swipe left) recorded as user QA answers; derived QA-0006/QA-0015 (doc map + answers, new edge flow 115); other onboarding questions kept pending. Strict approval default (admin-only `admin_override_nav_path`); clean generation templates; `build_nav_flow_graph` list-`path` guard. Project 1: 7 complete (AUTO-UI-0010/0011/0012/0042/0043/0044/0065 → draft for re-approval) / 47 blocked (top: QA-0018/0020/0024/0035). 7 scripts regenerated (5 Draft, 2 Blocked for manual steps), py_compile OK. Backup `portal.pre-nav-path-001-followup-20261206-163341.db` (integrity ok). Full backend 79/79, tsc OK. Not device-validated.
+- **NAV-PATH-001 Self-Contained Navigation Rule (2026-12-06):** Development verified — global KB `kb:permanent-rule:nav-path-001-self-contained-launch-path`; `navigation_completeness.py` validator/corrector + gates at approval, script generation and execution readiness; shared `run_navigation_path` helper. Live project 1 audit: 54 cases → 0 complete / 0 incomplete / 54 blocked-by-QA (launch screen not in Figma → QA-0046 created; 51 also need Onboarding answers QA-0030/0033/0034/0043/0045). No case content changed, 0 re-approvals, 0 scripts regenerated; all 53 scripts Blocked. Backup `portal.pre-nav-path-001-20261206-161539.db` (integrity ok). Not device-validated.
+- **Database & PostgreSQL Readiness:** SQLite Schema **v11** (`26 tables`, `PRAGMA quick_check = ok`, `foreign_keys_ok = true`, backup `portal.pre-workflow-20261206-152653.db`), **118 PostgreSQL DDL statements** verified.
+
+## Moments SQLite Baseline (`data/portal.db`, live verified)
 
 | Metric | Count |
 |--------|------:|
+| schema_version | **13** (2026-12-06: +3 AI tables `ai_settings`/`ai_requests`/`ai_jobs`, `ai_suggestions` rebuilt; `integrity = ok`; v12 added 5 DFD/AI tables; previous v11 baseline below) |
+| projects | **1** (`HP Sprocket Sense`) |
 | screens | **14** |
-| unique tid element_keys | **31** |
-| elements (screen occurrences) | **112** |
-| nav_flows | **50** (32 prototype-class = 26 map links + 6 interactive btn; +18 transition labels) |
-| locators (`figma_extracted`) | **112** (31 unique values; never runtime-verified) |
-| test_cases (AUTO-UI) | **42** |
-| generated_scripts syntax-valid | **42** (readiness **Draft** — execution blocked) |
-| executions | **0** |
+| elements | **112** |
+| nav_flows | **12** resolved / **44** unresolved |
+| qa_clarifications | **45** open (auto-synced) |
+| locators (`figma_extracted`) | **112** (`figma_authoritative`, Node IDs populated; **0** runtime verified, **14/54** cases mapped) |
+| test_cases | **54** (54 approved, 0 draft) |
+| generated_scripts | **50** (50 syntax-OK, 0 ready, 14 blocked) |
+| execution_plans | **1+** (11 dynamic journeys previewed) |
+| executions | **0** (awaiting user device authorization) |
 
-Figma file: `WY9d71ql3NuBFCcrBKkWv1` (Moments — Appium locator contract demo). Live REST may **429**; cache/rebuild ingest OK. Zero AI on Figma fetch/parse/nav/locator extract.
+## Protected Engine Integrity
 
-## Implemented this resume
+`backend/app/services/executor.py`, `backend/app/automation/session.py`, `backend/app/automation/nav.py`, `backend/app/services/devices.py` — **0 lines modified**.
 
-- `sync_figma_extracted_locators` on ingest + discover (exact `tid:` values)
-- Additional coverage category + Convert Selected categories
-- Nav graph `unresolved_connections` clarification UI
-- Script gen journey from Moments tids; multiline oracle syntax fix; readiness Draft/Blocked/Ready for Execution/Runtime Verified
-- Scripts UI: Validate / Regenerate Invalid / readiness column
+## Validation Tier Breakdown
 
-## Protected engine
-
-`executor.py`, `session.py`, `nav.py`, `devices.py` — **not modified**. No engine change requests.
-
-## Blockers
-
-- Live Figma **429** / rate limit (cache OK)
-- No device auth → no Runtime Verified / execution coverage
-- Unresolved nav destinations (doc map / btn prototypes without dest) require human clarification
-
-## Tests
-
-`pytest` focused: `test_figma_locator_sync`, `test_figma_api_parse`, `test_nav_flow_graph`, `test_readiness_platform` — **10 passed**.
+- **Development / Fixture Verified:** **16/16 passed (0 failed)** in latest focused regression suite (`test_strict_figma_locators.py`, `test_final_portal_spec.py`, `test_batch3_locator_management.py`, `test_batch4_scripts_adapter_reports.py`, `test_projects_and_db_health.py`, `test_authz.py`) + **75 total passing backend tests** across all suites + `tsc --noEmit` & `vite build` OK (1.94s) + live browser `/locators` & `/settings` (Schema v11) **8/8 PASS** (0 console errors, 0 HTTP 4xx/5xx, `final_step_101.png`).
+- **Non-Invasive Hardware Check:** `adb devices -l` confirmed `ZA222RFQ75` (`motorola_edge_50_fusion`) attached.
+- **Pending Live Validation (Authorization / External Blocker):**
+  1. Live Figma REST fetch after `2026-12-10T08:07:57Z` (429 Starter tier rate limit; offline JSON import works today).
+  2. Authorized physical Android/iOS device runs (live bulk locator verification -> `Runtime Verified`, live generated script execution -> real device execution reports).

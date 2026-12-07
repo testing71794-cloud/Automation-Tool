@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
+import { BookOpen, RefreshCw, Search } from 'lucide-react'
 import { api, type KnowledgeRecord } from '@/lib/api'
 import { useProject } from '@/lib/project'
 import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
+import { AlertBanner, EmptyState, PageHeader, SectionCard } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
 
 export function KnowledgeBasePage() {
@@ -13,10 +15,11 @@ export function KnowledgeBasePage() {
   const [q, setQ] = useState('')
   const [scope, setScope] = useState('')
   const [selected, setSelected] = useState<KnowledgeRecord | null>(null)
-  const [message, setMessage] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
 
   const load = async () => {
     if (!project?.id) return
+    setError(null)
     const data = await api.knowledge({
       q: q || undefined,
       scope: scope || undefined,
@@ -33,106 +36,122 @@ export function KnowledgeBasePage() {
 
   useEffect(() => {
     if (!project?.id) return
-    load().catch((e) => setMessage(String(e.message || e)))
+    load().catch((e) => setError(String(e.message || e)))
   }, [project?.id, q, scope])
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="font-display text-2xl font-bold text-navy-900 dark:text-white">Knowledge Base</h1>
-          <p className="text-sm text-muted">
-            Curated app, DFD, and locator notes — global docs plus project-scoped entries.
-          </p>
-        </div>
-        <Badge className="border-border">{total} records</Badge>
-      </div>
+    <div className="space-y-6">
+      <PageHeader
+        title="Knowledge Base"
+        subtitle="Curated application behavior, DFD notes, and locator guidelines — global docs plus project-scoped entries."
+        badge={
+          <Badge className="bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+            {total} record(s)
+          </Badge>
+        }
+        actions={
+          <Button variant="secondary" size="sm" onClick={() => load().catch((e) => setError(String(e.message || e)))}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </Button>
+        }
+      />
 
-      {message && <div className="text-sm text-fail">{message}</div>}
+      {error && <AlertBanner tone="error" message={error} />}
 
-      <div className="flex flex-wrap gap-2 items-center">
-        <Input
-          placeholder="Search title, body, category, source…"
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          className="max-w-md"
-        />
-        <select
-          className="h-10 rounded-md border border-border bg-surface px-3 text-sm"
-          value={scope}
-          onChange={(e) => setScope(e.target.value)}
-          aria-label="Scope filter"
-        >
-          <option value="">All visible</option>
-          <option value="global">Global only</option>
-          <option value="project">This project</option>
-        </select>
-        <Button variant="secondary" size="sm" onClick={() => load().catch((e) => setMessage(String(e.message || e)))}>
-          Refresh
-        </Button>
-      </div>
-
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]">
-        <div className="rounded-xl border border-border bg-surface overflow-hidden">
-          <div className="border-b border-border px-3 py-2 text-xs font-medium text-muted uppercase tracking-wide">
-            Records
+      <SectionCard bodyClassName="p-4">
+        <div className="flex flex-wrap gap-2.5 items-center">
+          <div className="relative flex-1 min-w-[240px] max-w-md">
+            <Search className="h-4 w-4 text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Input
+              className="pl-9"
+              placeholder="Search title, body, category, source…"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
           </div>
-          <ul className="max-h-[28rem] overflow-y-auto divide-y divide-border">
-            {items.map((row) => (
-              <li key={row.id}>
-                <button
-                  type="button"
-                  className={cn(
-                    'w-full text-left px-3 py-2.5 hover:bg-muted/40 transition-colors',
-                    selected?.id === row.id && 'bg-accent/10',
-                  )}
-                  onClick={() => setSelected(row)}
-                >
-                  <div className="font-medium text-sm line-clamp-1">{row.title}</div>
-                  <div className="flex flex-wrap gap-1.5 mt-1">
-                    <Badge className="text-[10px] bg-muted/50">
-                      {row.scope}
-                    </Badge>
-                    <Badge className="text-[10px] border-border">
-                      {row.approval_status}
-                    </Badge>
-                    <span className="text-[11px] text-muted line-clamp-1">{row.category}</span>
-                  </div>
-                </button>
-              </li>
-            ))}
-            {!items.length && <li className="px-3 py-8 text-sm text-muted text-center">No records match.</li>}
-          </ul>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={scope}
+            onChange={(e) => setScope(e.target.value)}
+            aria-label="Scope filter"
+          >
+            <option value="">All visible scopes</option>
+            <option value="global">Global only</option>
+            <option value="project">This project only</option>
+          </select>
         </div>
+      </SectionCard>
 
-        <div className="rounded-xl border border-border bg-surface p-4 min-h-[16rem]">
-          {selected ? (
-            <RecordDetail row={selected} />
+      <div className="grid gap-4 lg:grid-cols-12">
+        <SectionCard className="lg:col-span-5" title={`Records (${items.length})`} bodyClassName="p-0">
+          {items.length === 0 ? (
+            <div className="p-6">
+              <EmptyState
+                icon={<BookOpen className="h-7 w-7" />}
+                title="No matching knowledge records"
+                description="Try clearing your search or changing the scope filter."
+              />
+            </div>
           ) : (
-            <div className="text-muted text-sm">Select a record to view details.</div>
+            <ul className="max-h-[34rem] overflow-y-auto divide-y divide-border/70">
+              {items.map((row) => (
+                <li key={row.id}>
+                  <button
+                    type="button"
+                    className={cn(
+                      'w-full text-left px-4 py-3 hover:bg-slate-50/70 dark:hover:bg-slate-900/40 transition',
+                      selected?.id === row.id && 'bg-blue-50/60 dark:bg-blue-950/30 border-l-2 border-l-accent',
+                    )}
+                    onClick={() => setSelected(row)}
+                  >
+                    <div className="font-semibold text-sm text-navy-950 dark:text-white line-clamp-1">{row.title}</div>
+                    <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                      <Badge className="text-[10px] bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                        {row.scope}
+                      </Badge>
+                      <Badge className="text-[10px] bg-blue-50 text-blue-700 dark:bg-blue-950/50 dark:text-blue-200">
+                        {row.approval_status}
+                      </Badge>
+                      <span className="text-[11px] text-muted line-clamp-1">{row.category}</span>
+                    </div>
+                  </button>
+                </li>
+              ))}
+            </ul>
           )}
-        </div>
+        </SectionCard>
+
+        <SectionCard
+          className="lg:col-span-7"
+          title={selected ? selected.title : 'Record Details'}
+          subtitle={
+            selected
+              ? `Source: ${selected.source} · v${selected.version}${selected.evidence_ref ? ` · Evidence: ${selected.evidence_ref}` : ''}`
+              : 'Select a knowledge record from the left list'
+          }
+        >
+          {selected ? (
+            <article className="space-y-4">
+              {selected.summary && (
+                <p className="text-sm text-muted border-l-2 border-accent pl-3 leading-relaxed">{selected.summary}</p>
+              )}
+              <pre className="whitespace-pre-wrap text-sm leading-relaxed font-sans bg-slate-50/80 dark:bg-slate-900/50 border border-border/70 rounded-xl p-4 max-h-[26rem] overflow-y-auto">
+                {selected.body}
+              </pre>
+              <div className="text-xs text-muted">
+                Last updated {new Date(selected.updated_at).toLocaleString()}
+              </div>
+            </article>
+          ) : (
+            <EmptyState
+              icon={<BookOpen className="h-8 w-8" />}
+              title="No record selected"
+              description="Choose an entry on the left to inspect its documentation and evidence."
+            />
+          )}
+        </SectionCard>
       </div>
     </div>
-  )
-}
-
-function RecordDetail({ row }: { row: KnowledgeRecord }) {
-  return (
-    <article className="space-y-3">
-      <div>
-        <h2 className="font-display text-xl font-bold">{row.title}</h2>
-        <div className="flex flex-wrap gap-2 mt-2 text-xs text-muted">
-          <span>Source: {row.source}</span>
-          <span>v{row.version}</span>
-          {row.evidence_ref && <span>Evidence: {row.evidence_ref}</span>}
-        </div>
-      </div>
-      {row.summary && <p className="text-sm text-muted border-l-2 border-accent pl-3">{row.summary}</p>}
-      <pre className="whitespace-pre-wrap text-sm leading-relaxed font-sans bg-muted/20 rounded-lg p-3 max-h-[22rem] overflow-y-auto">
-        {row.body}
-      </pre>
-      <div className="text-xs text-muted">Updated {new Date(row.updated_at).toLocaleString()}</div>
-    </article>
   )
 }

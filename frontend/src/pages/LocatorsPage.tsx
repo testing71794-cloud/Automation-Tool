@@ -1,8 +1,35 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
+import { AiActionButton } from '@/components/AiActionButton'
+import { useNavigate } from 'react-router-dom'
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Crosshair,
+  Download,
+  FileJson,
+  GitCompare,
+  HelpCircle,
+  History,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Smartphone,
+  Sparkles,
+  X,
+} from 'lucide-react'
 import { api, withProject, type LocatorCoverage } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
+import {
+  AlertBanner,
+  EmptyState,
+  KpiCard,
+  PageHeader,
+  SectionCard,
+} from '@/components/ui/card'
 import { statusBadge } from '@/lib/utils'
 import { useProject } from '@/lib/project'
 
@@ -13,8 +40,8 @@ const STATUS_LABELS: Record<string, string> = {
   missing: 'Missing',
   duplicate: 'Duplicate',
   stale: 'Stale',
-  imported: 'Imported (unverified)',
-  discovered: 'Discovered (unverified)',
+  imported: 'Imported (Mapped)',
+  discovered: 'Discovered (Mapped)',
   invalid: 'Invalid',
 }
 const MANUAL_STATUSES = ['figma_extracted', 'unverified', 'missing', 'duplicate', 'stale', 'imported', 'invalid']
@@ -22,62 +49,170 @@ const statusLabel = (s: string) => STATUS_LABELS[s] || s
 
 export function LocatorsPage() {
   const { project } = useProject()
+  const navigate = useNavigate()
   const [items, setItems] = useState<any[]>([])
   const [total, setTotal] = useState(0)
   const [coverage, setCoverage] = useState<LocatorCoverage | null>(null)
   const [platform, setPlatform] = useState('android')
   const [q, setQ] = useState('')
   const [status, setStatus] = useState('')
+  const [screenFilter, setScreenFilter] = useState('')
   const [message, setMessage] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const [hierarchy, setHierarchy] = useState<any>(null)
   const [editing, setEditing] = useState<any | null>(null)
+  const [showAddForm, setShowAddForm] = useState(false)
+  const [showImportForm, setShowImportForm] = useState(false)
   const [importText, setImportText] = useState('')
-  const [form, setForm] = useState({ case_id: '', element_key: '', strategy: 'ACCESSIBILITY_ID', value: '', platform: 'android' })
+  const [form, setForm] = useState({
+    case_id: '',
+    element_key: '',
+    strategy: 'ACCESSIBILITY_ID',
+    value: '',
+    platform: 'android',
+  })
   const [appPackage, setAppPackage] = useState(project?.app_package || 'com.caglobal.hp.sprocket')
+  const [tierSummary, setTierSummary] = useState<any | null>(null)
+  const [missingReport, setMissingReport] = useState<any | null>(null)
+  const [conflictsReport, setConflictsReport] = useState<any | null>(null)
+  const [differencesReport, setDifferencesReport] = useState<any | null>(null)
+  const [figmaSyncReport, setFigmaSyncReport] = useState<any | null>(null)
+  const [evidenceItems, setEvidenceItems] = useState<any[] | null>(null)
+  const [selectedLocatorDetail, setSelectedLocatorDetail] = useState<any | null>(null)
+  const [toolBusy, setToolBusy] = useState(false)
 
   const load = async () => {
     if (!project?.id) return
+    setError(null)
     const data = await api.locators({ platform, q, status, page_size: 200 })
     setItems(data.items)
     setTotal(data.total)
     setCoverage(data.coverage ?? null)
+    setTierSummary(data.tier_summary ?? null)
   }
 
   useEffect(() => {
-    // Wait until project scope is applied (setScopedProject) so the first fetch is not unscoped.
     if (!project?.id) return
-    load().catch((e) => setMessage(String(e.message || e)))
+    load().catch((e) => setError(String(e.message || e)))
   }, [project?.id, platform, q, status])
+
+  const screenOptions = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const row of items) {
+      if (row.screen_id != null) {
+        map.set(String(row.screen_id), row.screen_name || `Screen #${row.screen_id}`)
+      }
+    }
+    return [...map.entries()].sort((a, b) => Number(a[0]) - Number(b[0]))
+  }, [items])
+
+  const runSyncFromFigma = async () => {
+    setToolBusy(true)
+    setMessage(null)
+    setError(null)
+    try {
+      const res = await api.syncFigmaLocators(platform)
+      setFigmaSyncReport(res)
+      setMessage(res.message)
+      await load()
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
+  const runViewDifferences = async () => {
+    setToolBusy(true)
+    setMessage(null)
+    setError(null)
+    try {
+      const res = await api.locatorDifferences(platform)
+      setDifferencesReport(res)
+      setMessage(`Figma vs App differences audit: ${res.total_differences} discrepancy item(s) found.`)
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
+  const runAskQa = async () => {
+    setToolBusy(true)
+    try {
+      await api.syncClarifications()
+      navigate('/clarifications')
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
+  const filteredItems = useMemo(() => {
+    if (!screenFilter) return items
+    if (screenFilter === 'unlinked') return items.filter((r) => r.screen_id == null)
+    return items.filter((r) => String(r.screen_id) === screenFilter)
+  }, [items, screenFilter])
 
   const capture = async () => {
     setMessage(null)
+    setError(null)
+    setToolBusy(true)
     try {
-      const result = (await api.captureHierarchy({ platform, app_package: appPackage })) as any
-      setHierarchy(result)
-      setMessage(`Captured hierarchy from ${result.udid}`)
-    } catch (e: any) {
-      setMessage(String(e.message || e))
+      const probe = (await api.captureHierarchy({
+        platform,
+        app_package: appPackage,
+        authorize_device: false,
+      })) as any
+      if (probe?.authorization_required) {
+        const ok = window.confirm(
+          `${probe.message}\n\nDevice: ${probe.device_label || probe.udid}\nPackage: ${appPackage || 'default'}\n\nProceed to open live Appium session?`,
+        )
+        if (!ok) {
+          setMessage(`Capture Hierarchy cancelled — ${probe.device_label || probe.udid} was not touched.`)
+          return
+        }
+        const result = (await api.captureHierarchy({
+          platform,
+          app_package: appPackage,
+          device_udid: probe.udid,
+          authorize_device: true,
+        })) as any
+        setHierarchy(result)
+        setMessage(`Captured live hierarchy from ${result.udid}.`)
+        return
+      }
+      setHierarchy(probe)
+      setMessage(`Captured hierarchy from ${probe.udid}.`)
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
     }
   }
 
   const verify = async (id: number) => {
+    setError(null)
     try {
       const result = (await api.verifyLocator({ locator_id: id, platform, app_package: appPackage })) as any
-      setMessage(`Locator ${id}: ${result.status}`)
+      setMessage(`Locator #${id}: ${result.status}`)
       await load()
-    } catch (e: any) {
-      setMessage(String(e.message || e))
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
     }
   }
 
   const create = async () => {
+    setError(null)
     try {
-      await api.createLocator(form)
-      setMessage('Locator saved')
+      await api.createLocator({ ...form, platform })
+      setMessage('Locator saved to repository.')
       setForm({ case_id: '', element_key: '', strategy: 'ACCESSIBILITY_ID', value: '', platform })
+      setShowAddForm(false)
       await load()
-    } catch (e: any) {
-      setMessage(String(e.message || e))
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
     }
   }
 
@@ -92,210 +227,752 @@ export function LocatorsPage() {
 
   const saveEdit = async () => {
     if (!editing) return
+    setError(null)
     try {
-      const body: any = { strategy: editing.strategy, value: editing.value, screen_id: editing.screen_id === '' ? null : Number(editing.screen_id) }
+      const body: any = {
+        strategy: editing.strategy,
+        value: editing.value,
+        screen_id: editing.screen_id === '' ? null : Number(editing.screen_id),
+      }
       if (editing.verification_status !== 'verified') body.verification_status = editing.verification_status
       await api.updateLocator(editing.id, body)
-      setMessage(`Locator ${editing.id} updated`)
+      setMessage(`Locator #${editing.id} updated.`)
       setEditing(null)
       await load()
-    } catch (e: any) {
-      setMessage(String(e.message || e))
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
     }
   }
 
   const runImport = async () => {
+    setError(null)
     try {
       const parsed = JSON.parse(importText)
       const rows = Array.isArray(parsed) ? parsed : [parsed]
       const result = await api.importLocators(rows.map((r: any) => ({ platform, ...r })))
       setMessage(
-        `Import: ${result.inserted} inserted · ${result.skipped_existing.length} existing skipped` +
+        `Import complete: ${result.inserted} inserted · ${result.skipped_existing.length} existing skipped` +
           (result.errors.length ? ` · errors: ${result.errors.join('; ')}` : ''),
       )
       setImportText('')
+      setShowImportForm(false)
       await load()
-    } catch (e: any) {
-      setMessage(`Import failed: ${String(e.message || e)}`)
+    } catch (e: unknown) {
+      setError(`Import failed: ${String((e as Error).message || e)}`)
     }
   }
 
-  const summaryCards = coverage
-    ? [
-        { label: 'Total locators', value: coverage.total },
-        { label: 'Verified', value: coverage.verified },
-        { label: 'Discovered', value: coverage.discovered },
-        { label: 'Imported', value: coverage.imported },
-        {
-          label: 'Cases with locators',
-          value: coverage.cases_with_locators,
-          hint: `${coverage.cases_with_locators}/${coverage.total_cases} suite cases mapped`,
-        },
-        {
-          label: 'Pages / screens',
-          value: coverage.total_pages,
-          hint: `${coverage.screens_covered} with locators · ${coverage.cache_screens} discovered · ${coverage.suite_screens} suite names`,
-        },
-      ]
-    : [
-        { label: 'Total locators', value: total },
-        { label: 'Verified', value: '—' },
-        { label: 'Discovered', value: '—' },
-        { label: 'Imported', value: '—' },
-        { label: 'Cases with locators', value: '—' },
-        { label: 'Pages / screens', value: '—' },
-      ]
+  const runDiscoverMissing = async () => {
+    setToolBusy(true)
+    setMessage(null)
+    setError(null)
+    try {
+      const res = await api.missingLocators(platform)
+      setMissingReport(res)
+      setMessage(
+        `Missing locator scan: ${res.missing_element_count} element(s), ${res.missing_case_key_count} case key(s)`,
+      )
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
+  const runCheckConflicts = async () => {
+    setToolBusy(true)
+    setMessage(null)
+    setError(null)
+    try {
+      const res = await api.locatorConflicts(platform)
+      setConflictsReport(res)
+      setMessage(`Conflict scan: ${res.conflict_count} conflict(s) detected.`)
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
+  const resolveConflictGroup = async (group: any) => {
+    const locs = group.locators || []
+    if (locs.length < 1) return
+    const keeper =
+      locs.find((l: any) => l.tier === 'runtime_verified') ||
+      locs.find((l: any) => l.tier === 'mapped') ||
+      locs[0]
+    const deprecateIds = locs.filter((l: any) => l.id !== keeper.id).map((l: any) => l.id)
+    setToolBusy(true)
+    setError(null)
+    try {
+      const res = await api.resolveLocatorConflict({
+        keep_locator_id: keeper.id,
+        deprecate_locator_ids: deprecateIds,
+        notes: 'Resolved from portal UI',
+      })
+      setMessage(res.message)
+      await load()
+      await runCheckConflicts()
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
+  const runBulkVerifyReadiness = async () => {
+    setToolBusy(true)
+    setMessage(null)
+    setError(null)
+    try {
+      const res = await api.bulkVerifyLocators({ platform, dry_run: true, authorize_device: false })
+      setMessage(res.message)
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
+  const openEvidence = async (locatorId?: number) => {
+    setToolBusy(true)
+    setError(null)
+    try {
+      const res = await api.locatorEvidence(locatorId)
+      setEvidenceItems(res.items || [])
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
+  const tiers = tierSummary?.tiers || {}
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap justify-between gap-3">
-        <div>
-          <h1 className="font-display text-xl font-bold">Locator Repository</h1>
-          <p className="text-sm text-muted">
-            {coverage?.total ?? total} locators in <span className="font-semibold">{project?.name}</span>
-            {coverage ? (
-              <>
-                {' '}
-                · {coverage.total_pages} pages/screens · {coverage.cases_with_locators}/{coverage.total_cases} cases mapped
-              </>
-            ) : (
-              <> · Android/iOS stored separately · never fabricated at runtime</>
-            )}
-          </p>
-        </div>
-        <div className="flex gap-2 items-center">
-          <Input className="w-56" value={appPackage} onChange={(e) => setAppPackage(e.target.value)} placeholder="app package / bundle" />
-          <Button onClick={capture}>Capture Device Hierarchy</Button>
-        </div>
+    <div className="space-y-6">
+      <PageHeader
+        title="Locator Repository"
+        subtitle={
+          <>
+            Strict Figma-based locator source of truth for{' '}
+            <span className="font-semibold text-navy-950 dark:text-white">{project?.name}</span> ·{' '}
+            <strong>Figma defines. Appium verifies. QA clarifies discrepancies.</strong>
+          </>
+        }
+        actions={
+          <>
+            <ClearModuleDataButton module="locators" />
+            <Button size="sm" variant="accent" disabled={toolBusy} onClick={runSyncFromFigma}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              Fetch / Refresh Figma Locators
+            </Button>
+            <Button size="sm" variant="secondary" disabled={toolBusy} onClick={runViewDifferences}>
+              <GitCompare className="h-3.5 w-3.5" />
+              Figma vs App Differences
+            </Button>
+            <Button size="sm" variant="secondary" disabled={toolBusy} onClick={runDiscoverMissing}>
+              <Sparkles className="h-3.5 w-3.5" />
+              View Missing
+            </Button>
+            <Button size="sm" variant="secondary" disabled={toolBusy} onClick={runCheckConflicts}>
+              <ShieldAlert className="h-3.5 w-3.5" />
+              Check Duplicates
+            </Button>
+            <Button size="sm" variant="secondary" disabled={toolBusy} onClick={runAskQa}>
+              <HelpCircle className="h-3.5 w-3.5" />
+              Ask QA
+            </Button>
+            <Button size="sm" variant="secondary" disabled={toolBusy} onClick={() => openEvidence()}>
+              <History className="h-3.5 w-3.5" />
+              Evidence ({tierSummary?.evidence_count ?? 0})
+            </Button>
+            <Button size="sm" variant="secondary" disabled={toolBusy} onClick={capture}>
+              <Smartphone className="h-3.5 w-3.5" />
+              Diagnostic Hierarchy
+            </Button>
+          </>
+        }
+      />
+
+      {error && <AlertBanner tone="error" message={error} />}
+      {message && <AlertBanner tone="info" message={message} />}
+
+      {/* Honest Verification Tier KPIs */}
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+        <KpiCard
+          label="Total Locators"
+          value={coverage?.total ?? total}
+          hint={`${coverage?.total_pages ?? 0} screens tracked`}
+          icon={<Crosshair className="h-4 w-4" />}
+          onClick={() => setStatus('')}
+          active={status === ''}
+        />
+        <KpiCard
+          label="Runtime Verified"
+          value={tiers.runtime_verified ?? coverage?.verified ?? 0}
+          hint="Device-verified evidence"
+          tone="pass"
+          onClick={() => setStatus(status === 'verified' ? '' : 'verified')}
+          active={status === 'verified'}
+        />
+        <KpiCard
+          label="Mapped / Imported"
+          value={tiers.mapped ?? (coverage ? coverage.imported + coverage.discovered : 0)}
+          hint="Curated, pending device check"
+          tone="accent"
+          onClick={() => setStatus(status === 'imported' ? '' : 'imported')}
+          active={status === 'imported'}
+        />
+        <KpiCard
+          label="Figma Extracted"
+          value={tiers.figma_extracted ?? 0}
+          hint="Auto-extracted TestIDs"
+          onClick={() => setStatus(status === 'figma_extracted' ? '' : 'figma_extracted')}
+          active={status === 'figma_extracted'}
+        />
+        <KpiCard
+          label="Missing / Unverified"
+          value={(coverage as any)?.missing_element_count ?? tiers.unverified ?? 0}
+          hint={`${(coverage as any)?.missing_case_key_count ?? 0} missing case key(s)`}
+          tone={(((coverage as any)?.missing_element_count ?? 0) > 0 || (tiers.unverified ?? 0) > 0) ? 'blocked' : 'default'}
+          onClick={runDiscoverMissing}
+        />
+        <KpiCard
+          label="Cases Mapped"
+          value={coverage ? `${coverage.cases_with_locators}/${coverage.total_cases}` : '—'}
+          hint={`${(coverage as any)?.cases_with_verified_locators ?? 0} runtime-verified`}
+        />
       </div>
 
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        {summaryCards.map((card) => (
-          <div key={card.label} className="rounded-xl border border-border bg-surface p-4">
-            <div className="text-xs uppercase tracking-wide text-muted">{card.label}</div>
-            <div className="mt-2 font-display text-2xl font-bold text-navy-900 dark:text-white">{card.value}</div>
-            {'hint' in card && card.hint ? <div className="mt-1 text-[11px] leading-snug text-muted">{card.hint}</div> : null}
+      {/* Diagnostic Panels (Figma Sync Diff, Figma vs App Differences, Missing, Conflicts, Evidence) */}
+      {figmaSyncReport && (
+        <SectionCard
+          title="Figma Locator Synchronization Summary"
+          subtitle={`File ${figmaSyncReport.figma_file_key || 'n/a'} · Version #${figmaSyncReport.figma_version_id || '—'} · Exact Figma values preserved`}
+          actions={
+            <Button size="sm" variant="ghost" onClick={() => setFigmaSyncReport(null)}>
+              <X className="h-4 w-4" />
+            </Button>
+          }
+        >
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 text-xs">
+            {[
+              { k: 'Added', v: figmaSyncReport.added_count },
+              { k: 'Modified', v: figmaSyncReport.modified_count },
+              { k: 'Removed', v: figmaSyncReport.removed_count },
+              { k: 'Marked Stale', v: figmaSyncReport.marked_stale_count },
+              { k: 'Same-Screen Dups', v: figmaSyncReport.same_screen_duplicate_count },
+              { k: 'Impacted Cases', v: (figmaSyncReport.impacted_case_ids || []).length },
+            ].map((s) => (
+              <div key={s.k} className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 px-3 py-2">
+                <div className="text-[10px] uppercase text-muted">{s.k}</div>
+                <div className="font-display text-base font-bold tabular-nums mt-0.5">{s.v ?? 0}</div>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
+        </SectionCard>
+      )}
 
-      {message && <div className="rounded-lg border border-border bg-surface px-4 py-3 text-sm">{message}</div>}
+      {differencesReport && (
+        <SectionCard
+          title={`Figma vs Application Differences (${differencesReport.total_differences})`}
+          subtitle="Runtime verification mismatches, stale Figma changes, duplicates, or non-Figma provenance entries"
+          actions={
+            <div className="flex items-center gap-2">
+              <Button size="sm" variant="secondary" onClick={runAskQa}>
+                Ask QA
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setDifferencesReport(null)}>
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+          }
+        >
+          {(differencesReport.items || []).length === 0 ? (
+            <div className="text-xs text-pass font-medium">
+              No Figma vs application discrepancies or provenance violations recorded.
+            </div>
+          ) : (
+            <div className="divide-y divide-border/70 text-xs max-h-64 overflow-y-auto">
+              {(differencesReport.items || []).map((d: any) => (
+                <div key={`${d.locator_id}-${d.issue_type}`} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold">{d.screen_name || `Screen #${d.screen_id}`}</span>
+                    {d.figma_element_node_id && (
+                      <span className="ml-1.5 font-mono text-[11px] text-muted">[{d.figma_element_node_id}]</span>
+                    )}
+                    {' · '}
+                    <code className="rounded bg-slate-100 dark:bg-slate-900 px-1.5 py-0.5">{d.value}</code>
+                    <div className="text-muted mt-0.5">{d.detail}</div>
+                  </div>
+                  <Badge className={statusBadge('failed')}>{d.issue_type}</Badge>
+                </div>
+              ))}
+            </div>
+          )}
+        </SectionCard>
+      )}
 
-      <div className="grid md:grid-cols-4 gap-3">
-        <Input placeholder="Search…" value={q} onChange={(e) => setQ(e.target.value)} />
-        <select className="h-10 rounded-md border border-border bg-surface px-3 text-sm" value={platform} onChange={(e) => setPlatform(e.target.value)}>
-          <option value="android">Android</option>
-          <option value="ios">iOS</option>
-        </select>
-        <select className="h-10 rounded-md border border-border bg-surface px-3 text-sm" value={status} onChange={(e) => setStatus(e.target.value)}>
-          <option value="">All statuses</option>
-          {['figma_extracted', 'verified', 'unverified', 'missing', 'duplicate', 'stale', 'imported', 'discovered', 'invalid'].map((s) => <option key={s} value={s}>{statusLabel(s)}</option>)}
-        </select>
-        <a className="self-center text-sm text-accent underline" href={withProject('/api/reports/locators/download')}>Download locator report (CSV)</a>
-      </div>
+      {missingReport && (
+        <SectionCard
+          title={`Missing Locators (${missingReport.missing_element_count} elements · ${missingReport.missing_case_key_count} case keys)`}
+          subtitle="Interactive Figma elements or test case keys without an active locator"
+          actions={
+            <Button size="sm" variant="ghost" onClick={() => setMissingReport(null)}>
+              <X className="h-4 w-4" />
+            </Button>
+          }
+        >
+          {(missingReport.missing_elements || []).length === 0 ? (
+            <div className="text-xs text-muted">No missing interactive elements found.</div>
+          ) : (
+            <div className="divide-y divide-border/70 text-xs max-h-60 overflow-y-auto">
+              {(missingReport.missing_elements || []).slice(0, 20).map((m: any) => (
+                <div key={m.element_id} className="py-2 flex items-center justify-between gap-3">
+                  <div>
+                    <span className="font-semibold">{m.screen_name || `Screen #${m.screen_id}`}</span> ·{' '}
+                    <code className="rounded bg-slate-100 dark:bg-slate-900 px-1.5 py-0.5">{m.element_key}</code>{' '}
+                    <span className="text-muted">({m.element_name || m.element_type})</span>
+                  </div>
+                  <span className="text-blocked shrink-0">{m.reason}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </SectionCard>
+      )}
 
-      {coverage?.by_status && (
-        <div className="flex flex-wrap gap-2 text-xs">
-          {Object.entries(coverage.by_status).map(([s, n]) => (
-            <button key={s} type="button" className="rounded border border-border px-2 py-1 hover:bg-accent/10" onClick={() => setStatus(s)}>
-              {statusLabel(s)}: <span className="tabular-nums font-semibold">{n}</span>
-            </button>
-          ))}
+      {conflictsReport && (
+        <SectionCard
+          title={`Locator Conflicts (${conflictsReport.conflict_count})`}
+          subtitle="Duplicate or contradictory locator mappings for the same element or case key"
+          actions={
+            <Button size="sm" variant="ghost" onClick={() => setConflictsReport(null)}>
+              <X className="h-4 w-4" />
+            </Button>
+          }
+        >
+          {(conflictsReport.conflicts || []).length === 0 ? (
+            <div className="text-xs text-pass font-medium">No locator conflicts detected.</div>
+          ) : (
+            <div className="divide-y divide-border/70 text-xs">
+              {(conflictsReport.conflicts || []).map((c: any) => (
+                <div key={c.conflict_id} className="py-2.5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-fail flex items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                      {c.message}
+                    </div>
+                    <div className="text-muted mt-0.5 font-mono">
+                      {(c.locators || [])
+                        .map((l: any) => `#${l.id} [${l.tier}] ${l.strategy}=${l.value}`)
+                        .join('  vs  ')}
+                    </div>
+                  </div>
+                  <Button size="sm" variant="secondary" disabled={toolBusy} onClick={() => resolveConflictGroup(c)}>
+                    Resolve Conflict
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </SectionCard>
+      )}
+
+      {evidenceItems && (
+        <SectionCard
+          title={`Verification & Audit Evidence (${evidenceItems.length})`}
+          subtitle="Immutable SQLite records of runtime device verification and conflict resolution"
+          actions={
+            <Button size="sm" variant="ghost" onClick={() => setEvidenceItems(null)}>
+              <X className="h-4 w-4" />
+            </Button>
+          }
+        >
+          {evidenceItems.length === 0 ? (
+            <div className="text-xs text-muted">No verification or conflict-resolution evidence recorded yet.</div>
+          ) : (
+            <div className="divide-y divide-border/70 text-xs max-h-60 overflow-y-auto">
+              {evidenceItems.slice(0, 20).map((ev: any) => (
+                <div key={ev.id} className="py-2 flex items-center justify-between gap-3">
+                  <div>
+                    Locator <span className="font-mono font-semibold">#{ev.locator_id}</span> ·{' '}
+                    <strong>{ev.kind}</strong> → <Badge className={statusBadge(ev.result)}>{ev.result}</Badge>
+                  </div>
+                  <span className="text-muted truncate max-w-md">{ev.detail || ev.device_udid || '—'}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </SectionCard>
+      )}
+
+      {/* Filter & Actions Toolbar */}
+      <SectionCard bodyClassName="p-4 space-y-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 min-w-[220px] max-w-sm">
+            <Search className="h-4 w-4 text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Input
+              className="pl-9"
+              placeholder="Search case, element key, value…"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
+          </div>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={platform}
+            onChange={(e) => setPlatform(e.target.value)}
+          >
+            <option value="android">Android</option>
+            <option value="ios">iOS</option>
+          </select>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={status}
+            onChange={(e) => setStatus(e.target.value)}
+          >
+            <option value="">All statuses</option>
+            {['figma_extracted', 'verified', 'unverified', 'missing', 'duplicate', 'stale', 'imported', 'discovered', 'invalid'].map(
+              (s) => (
+                <option key={s} value={s}>
+                  {statusLabel(s)}
+                </option>
+              ),
+            )}
+          </select>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={screenFilter}
+            onChange={(e) => setScreenFilter(e.target.value)}
+          >
+            <option value="">View Screen-wise ({screenOptions.length} screens)</option>
+            <option value="unlinked">Unlinked screen</option>
+            {screenOptions.map(([sid, sname]) => (
+              <option key={sid} value={sid}>
+                {sname} (#{sid})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60">
+          <div className="flex items-center gap-2 text-xs text-muted">
+            <span className="font-medium">App Package / Bundle:</span>
+            <Input
+              className="w-56 h-8 text-xs font-mono"
+              value={appPackage}
+              onChange={(e) => setAppPackage(e.target.value)}
+              placeholder="App package / bundle"
+              title="App package or iOS bundle ID for device capture/verify"
+            />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" variant="secondary" onClick={() => setShowAddForm((v) => !v)}>
+              <Plus className="h-3.5 w-3.5" />
+              Map Locator
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => setShowImportForm((v) => !v)}>
+              <FileJson className="h-3.5 w-3.5" />
+              Import JSON
+            </Button>
+            <a
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-accent hover:border-accent/60 transition"
+              href={withProject('/api/reports/locators/download')}
+            >
+              <Download className="h-3.5 w-3.5" />
+              CSV
+            </a>
+          </div>
+        </div>
+
+        {/* Collapsible Map New Locator Form */}
+        {showAddForm && (
+          <div className="rounded-xl border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3.5 grid md:grid-cols-5 gap-2">
+            <Input
+              placeholder="Case ID"
+              value={form.case_id}
+              onChange={(e) => setForm({ ...form, case_id: e.target.value })}
+            />
+            <Input
+              placeholder="Element key"
+              value={form.element_key}
+              onChange={(e) => setForm({ ...form, element_key: e.target.value })}
+            />
+            <select
+              className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+              value={form.strategy}
+              onChange={(e) => setForm({ ...form, strategy: e.target.value })}
+            >
+              {['ACCESSIBILITY_ID', 'XPATH', 'ID', 'CLASS_NAME', 'ANDROID_UIAUTOMATOR', 'IOS_PREDICATE', 'IOS_CLASS_CHAIN'].map(
+                (s) => (
+                  <option key={s}>{s}</option>
+                ),
+              )}
+            </select>
+            <Input
+              placeholder="Locator value"
+              value={form.value}
+              onChange={(e) => setForm({ ...form, value: e.target.value })}
+            />
+            <Button onClick={create}>Save Locator</Button>
+          </div>
+        )}
+
+        {/* Collapsible JSON Import Form */}
+        {showImportForm && (
+          <div className="rounded-xl border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3.5 space-y-2">
+            <div className="text-xs text-muted">
+              Additive JSON import · array of{' '}
+              <code>{'{case_id, element_key, strategy, value, screen_id?, verification_status?}'}</code> · Runtime
+              Verified cannot be imported directly.
+            </div>
+            <textarea
+              className="w-full h-24 font-mono text-xs rounded-lg border border-border bg-surface p-2.5"
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+              placeholder='[{"case_id":"SENSE-UI-0003","element_key":"tid_continue","strategy":"ACCESSIBILITY_ID","value":"tid_continue"}]'
+            />
+            <div className="flex justify-end gap-2">
+              <Button size="sm" variant="ghost" onClick={() => setShowImportForm(false)}>
+                Cancel
+              </Button>
+              <Button size="sm" disabled={!importText.trim()} onClick={runImport}>
+                Import Locators
+              </Button>
+            </div>
+          </div>
+        )}
+      </SectionCard>
+
+      {/* Locator Table */}
+      <SectionCard bodyClassName="p-0">
+        {filteredItems.length === 0 ? (
+          <div className="p-6">
+            <EmptyState
+              icon={<Crosshair className="h-7 w-7" />}
+              title="No locators found"
+              description="Adjust your filters, ingest a Figma snapshot to extract TestIDs, or add a mapped locator above."
+            />
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50/80 dark:bg-slate-900/50 border-b border-border">
+                <tr className="text-left text-xs uppercase tracking-wide text-muted">
+                  <th className="p-3">Figma Screen</th>
+                  <th className="py-3 pr-3">Node ID</th>
+                  <th className="py-3 pr-3">Exact Figma Locator</th>
+                  <th className="py-3 pr-3">Strategy</th>
+                  <th className="py-3 pr-3">Provenance</th>
+                  <th className="py-3 pr-3">Status</th>
+                  <th className="py-3 pr-4 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/70">
+                {filteredItems.map((row) =>
+                  editing?.id === row.id ? (
+                    <tr key={row.id} className="bg-blue-50/50 dark:bg-blue-950/20">
+                      <td className="px-3 py-2 text-xs font-semibold">
+                        <div>{row.screen_name || row.case_id}</div>
+                        <Input
+                          className="h-7 w-20 text-[11px] mt-1"
+                          placeholder="screen id"
+                          value={editing.screen_id}
+                          onChange={(e) => setEditing({ ...editing, screen_id: e.target.value })}
+                        />
+                      </td>
+                      <td className="py-2 pr-2 font-mono text-[11px] text-muted whitespace-nowrap">
+                        {row.figma_element_node_id || row.figma_screen_node_id || '—'}
+                      </td>
+                      <td className="py-2 pr-2">
+                        <Input
+                          className="h-8 text-xs font-mono"
+                          value={editing.value}
+                          onChange={(e) => setEditing({ ...editing, value: e.target.value })}
+                        />
+                      </td>
+                      <td className="py-2 pr-2">
+                        <select
+                          className="h-8 rounded border border-border bg-surface px-1.5 text-xs"
+                          value={editing.strategy}
+                          onChange={(e) => setEditing({ ...editing, strategy: e.target.value })}
+                        >
+                          {['ACCESSIBILITY_ID', 'XPATH', 'ID', 'CLASS_NAME', 'ANDROID_UIAUTOMATOR', 'IOS_PREDICATE', 'IOS_CLASS_CHAIN'].map(
+                            (s) => (
+                              <option key={s}>{s}</option>
+                            ),
+                          )}
+                        </select>
+                      </td>
+                      <td className="py-2 pr-2 text-[11px] text-muted whitespace-nowrap">
+                        {row.provenance_status || row.source}
+                      </td>
+                      <td className="py-2 pr-2">
+                        {editing.verification_status === 'verified' ? (
+                          <Badge className={statusBadge('verified')}>{statusLabel('verified')}</Badge>
+                        ) : (
+                          <select
+                            className="h-8 rounded border border-border bg-surface px-1.5 text-xs"
+                            value={editing.verification_status}
+                            onChange={(e) => setEditing({ ...editing, verification_status: e.target.value })}
+                          >
+                            {[...new Set([editing.verification_status, ...MANUAL_STATUSES])].map((s) => (
+                              <option key={s} value={s}>
+                                {statusLabel(s)}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 text-right whitespace-nowrap space-x-1">
+                        <Button size="sm" onClick={saveEdit}>
+                          Save
+                        </Button>
+                        <Button size="sm" variant="secondary" onClick={() => setEditing(null)}>
+                          Cancel
+                        </Button>
+                      </td>
+                    </tr>
+                  ) : (
+                    <tr key={row.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40 transition">
+                      <td className="px-3 py-2.5 text-xs font-semibold max-w-[160px] truncate" title={row.screen_name || row.case_id}>
+                        {row.screen_name || (row.screen_id != null ? `Screen #${row.screen_id}` : row.case_id)}
+                      </td>
+                      <td className="py-2.5 pr-2 font-mono text-[11px] text-muted whitespace-nowrap">
+                        {row.figma_element_node_id || row.figma_screen_node_id || '—'}
+                      </td>
+                      <td className="py-2.5 pr-2 max-w-[200px] truncate font-mono text-xs font-medium" title={row.value}>
+                        {row.value}
+                      </td>
+                      <td className="py-2.5 pr-2 text-xs font-mono text-muted whitespace-nowrap">{row.strategy}</td>
+                      <td className="py-2.5 pr-2 text-[11px] text-muted whitespace-nowrap">
+                        {row.provenance_status || row.source}
+                      </td>
+                      <td className="py-2.5 pr-2 whitespace-nowrap">
+                        <Badge className={statusBadge(row.verification_status)}>
+                          {statusLabel(row.verification_status)}
+                        </Badge>
+                      </td>
+                      <td className="px-3 py-2.5 text-right whitespace-nowrap space-x-1">
+                        <Button size="sm" variant="ghost" onClick={() => setSelectedLocatorDetail(row)}>
+                          Details
+                        </Button>
+                        <Button size="sm" variant="secondary" onClick={() => startEdit(row)}>
+                          Edit
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => verify(row.id)}
+                          title="Verify exact Figma locator on connected device (read-only verification)"
+                        >
+                          Verify
+                        </Button>
+                      </td>
+                    </tr>
+                  ),
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </SectionCard>
+
+      {/* Element & Locator Detail Modal */}
+      {selectedLocatorDetail && (
+        <div
+          className="fixed inset-0 bg-navy-950/50 backdrop-blur-xs z-50 grid place-items-center p-4"
+          onClick={() => setSelectedLocatorDetail(null)}
+        >
+          <div
+            className="max-w-xl w-full rounded-2xl bg-surface border border-border p-6 shadow-xl space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <div className="font-display text-base font-bold">
+                  Locator #{selectedLocatorDetail.id} · {selectedLocatorDetail.element_key}
+                </div>
+                <div className="text-xs text-muted">Case {selectedLocatorDetail.case_id}</div>
+              </div>
+              <Button size="icon" variant="ghost" onClick={() => setSelectedLocatorDetail(null)}>
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="rounded-lg border border-border p-3">
+                <div className="text-muted">Figma Screen</div>
+                <div className="font-semibold mt-0.5">
+                  {selectedLocatorDetail.screen_name || (selectedLocatorDetail.screen_id ? `Screen #${selectedLocatorDetail.screen_id}` : 'Unmapped')}
+                </div>
+                <div className="font-mono text-[11px] text-muted mt-0.5">
+                  Screen Node: {selectedLocatorDetail.figma_screen_node_id || '—'}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border p-3">
+                <div className="text-muted">Figma Element & Provenance</div>
+                <div className="font-mono font-semibold mt-0.5">
+                  {selectedLocatorDetail.figma_element_node_id || '—'}
+                </div>
+                <div className="text-[11px] text-muted mt-0.5">
+                  {selectedLocatorDetail.provenance_status || selectedLocatorDetail.source}
+                  {selectedLocatorDetail.figma_file_key ? ` · ${selectedLocatorDetail.figma_file_key}` : ''}
+                </div>
+              </div>
+              <div className="rounded-lg border border-border p-3">
+                <div className="text-muted">Strategy</div>
+                <div className="font-mono font-semibold mt-0.5">{selectedLocatorDetail.strategy}</div>
+              </div>
+              <div className="rounded-lg border border-border p-3">
+                <div className="text-muted">Status</div>
+                <div className="mt-1">
+                  <Badge className={statusBadge(selectedLocatorDetail.verification_status)}>
+                    {statusLabel(selectedLocatorDetail.verification_status)}
+                  </Badge>
+                </div>
+              </div>
+              <div className="col-span-2 rounded-lg border border-border p-3">
+                <div className="text-muted">Exact Figma Locator Value</div>
+                <div className="font-mono text-xs mt-1 break-all">{selectedLocatorDetail.value}</div>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <AiActionButton
+                module="locator_mismatch"
+                action="analyse_locator_mismatch"
+                label="Analyse Locator Mismatch"
+                body={{ locator_id: selectedLocatorDetail.id }}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  const id = selectedLocatorDetail.id
+                  setSelectedLocatorDetail(null)
+                  openEvidence(id)
+                }}
+              >
+                View Evidence
+              </Button>
+              <Button size="sm" onClick={() => setSelectedLocatorDetail(null)}>
+                Done
+              </Button>
+            </div>
+          </div>
         </div>
       )}
 
-      <div className="rounded-xl border border-border bg-surface p-4 space-y-2">
-        <div className="text-sm font-semibold">Import locators (JSON)</div>
-        <div className="text-xs text-muted">
-          Array of {'{case_id, element_key, strategy, value, screen_id?, verification_status?}'} · additive only; existing rows skipped; Runtime Verified cannot be imported.
-        </div>
-        <textarea
-          className="w-full h-24 font-mono text-xs rounded-lg border border-border bg-slate-50 dark:bg-slate-950 p-2"
-          value={importText}
-          onChange={(e) => setImportText(e.target.value)}
-          placeholder='[{"case_id":"SENSE-UI-0003","element_key":"tid_continue","strategy":"ACCESSIBILITY_ID","value":"tid_continue"}]'
-        />
-        <Button size="sm" disabled={!importText.trim()} onClick={runImport}>Import</Button>
-      </div>
-
-      <div className="rounded-xl border border-border bg-surface p-4 grid md:grid-cols-5 gap-2">
-        <Input placeholder="Case ID" value={form.case_id} onChange={(e) => setForm({ ...form, case_id: e.target.value })} />
-        <Input placeholder="Element key" value={form.element_key} onChange={(e) => setForm({ ...form, element_key: e.target.value })} />
-        <select className="h-10 rounded-md border border-border bg-surface px-3 text-sm" value={form.strategy} onChange={(e) => setForm({ ...form, strategy: e.target.value })}>
-          {['ACCESSIBILITY_ID', 'XPATH', 'ID', 'CLASS_NAME', 'ANDROID_UIAUTOMATOR', 'IOS_PREDICATE', 'IOS_CLASS_CHAIN'].map((s) => <option key={s}>{s}</option>)}
-        </select>
-        <Input placeholder="Locator value" value={form.value} onChange={(e) => setForm({ ...form, value: e.target.value })} />
-        <Button onClick={create}>Map Locator</Button>
-      </div>
-
-      <div className="rounded-xl border border-border bg-surface overflow-auto">
-        <table className="w-full text-sm">
-          <thead className="bg-slate-50 dark:bg-slate-900/50">
-            <tr className="text-left text-muted border-b border-border">
-              <th className="p-3">Case</th>
-              <th>Element</th>
-              <th>Platform</th>
-              <th>Strategy</th>
-              <th>Value</th>
-              <th>Screen</th>
-              <th>Status</th>
-              <th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((row) =>
-              editing?.id === row.id ? (
-                <tr key={row.id} className="border-b border-border/70 bg-accent/5">
-                  <td className="p-3 font-medium">{row.case_id}</td>
-                  <td>{row.element_key}</td>
-                  <td>{row.platform}</td>
-                  <td>
-                    <select className="h-8 rounded border border-border bg-surface px-1 text-xs" value={editing.strategy} onChange={(e) => setEditing({ ...editing, strategy: e.target.value })}>
-                      {['ACCESSIBILITY_ID', 'XPATH', 'ID', 'CLASS_NAME', 'ANDROID_UIAUTOMATOR', 'IOS_PREDICATE', 'IOS_CLASS_CHAIN'].map((s) => <option key={s}>{s}</option>)}
-                    </select>
-                  </td>
-                  <td><Input className="h-8 text-xs font-mono" value={editing.value} onChange={(e) => setEditing({ ...editing, value: e.target.value })} /></td>
-                  <td><Input className="h-8 w-20 text-xs" placeholder="screen id" value={editing.screen_id} onChange={(e) => setEditing({ ...editing, screen_id: e.target.value })} /></td>
-                  <td>
-                    {editing.verification_status === 'verified' ? (
-                      <Badge className={statusBadge('verified')}>{statusLabel('verified')}</Badge>
-                    ) : (
-                      <select className="h-8 rounded border border-border bg-surface px-1 text-xs" value={editing.verification_status} onChange={(e) => setEditing({ ...editing, verification_status: e.target.value })}>
-                        {[...new Set([editing.verification_status, ...MANUAL_STATUSES])].map((s) => <option key={s} value={s}>{statusLabel(s)}</option>)}
-                      </select>
-                    )}
-                  </td>
-                  <td className="p-3 flex gap-1">
-                    <Button size="sm" onClick={saveEdit}>Save</Button>
-                    <Button size="sm" variant="secondary" onClick={() => setEditing(null)}>Cancel</Button>
-                  </td>
-                </tr>
-              ) : (
-                <tr key={row.id} className="border-b border-border/70">
-                  <td className="p-3 font-medium">{row.case_id}</td>
-                  <td>{row.element_key}</td>
-                  <td>{row.platform}</td>
-                  <td>{row.strategy}</td>
-                  <td className="max-w-sm truncate font-mono text-xs">{row.value}</td>
-                  <td className="text-xs tabular-nums">{row.screen_id ?? '—'}</td>
-                  <td><Badge className={statusBadge(row.verification_status)}>{statusLabel(row.verification_status)}</Badge></td>
-                  <td className="p-3 flex gap-1">
-                    <Button size="sm" variant="secondary" onClick={() => startEdit(row)}>Edit</Button>
-                    <Button size="sm" variant="secondary" onClick={() => verify(row.id)} title="Requires a connected device (runtime)">Verify (device)</Button>
-                  </td>
-                </tr>
-              ),
-            )}
-          </tbody>
-        </table>
-      </div>
-
       {hierarchy && (
-        <div className="rounded-xl border border-border bg-surface p-4 space-y-2">
-          <div className="font-semibold">Latest hierarchy capture</div>
-          <div className="text-xs text-muted">{hierarchy.page_source_path} · {hierarchy.screenshot_path}</div>
-          <pre className="text-xs overflow-auto max-h-80 bg-slate-50 dark:bg-slate-950 p-3 rounded-lg">{hierarchy.page_source_preview}</pre>
-        </div>
+        <SectionCard
+          title="Latest Captured Device Hierarchy"
+          subtitle={`${hierarchy.page_source_path} · ${hierarchy.screenshot_path}`}
+        >
+          <pre className="text-xs overflow-auto max-h-80 bg-slate-950 text-slate-100 p-4 rounded-xl font-mono">
+            {hierarchy.page_source_preview}
+          </pre>
+        </SectionCard>
       )}
     </div>
   )

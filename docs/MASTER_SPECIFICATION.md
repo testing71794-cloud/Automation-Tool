@@ -252,6 +252,27 @@ Use the existing database where practical.
 
 Place Knowledge Base under Settings or Project Tools without adding another primary navigation module.
 
+#### Knowledge lifecycle on QA approval (implemented 2026-12-06, `kb_lifecycle.py`)
+
+- Categories (`knowledge_records.kb_category`): `global_automation_standards`, `project_requirements`, `navigation_rules`, `application_behavior`, `validation_rules`, `qa_answers`, `automation_execution_standards`, `figma_locator_standards`.
+- Every approved clarification is versioned into project knowledge (`seed_key project:{id}:qa:{question_key}`) with `evidence_json` (answer, resolution source, AI suggestion id), `applicability_json` (screen, module, question key/hash) and `dependency_json` (screen fingerprint, approved DFD version + edge hash).
+- QA can "Save to Project KB" or "Save as Global Knowledge Rule" (`knowledge:global_write`, QA Lead/Admin only; screen-specific answers are rejected for global scope).
+- Outdated detection (`POST /api/knowledge/revalidation/check`, also after DFD approval): when a dependent screen fingerprint or approved DFD changes, only affected answers are flagged `needs_revalidation`; re-approving clears the flag. Flagged answers are not reused for auto-resolution.
+
+#### Runtime AI — Cursor AI primary, Gemini optional fallback (implemented 2026-12-06, Schema v13, `services/ai/`)
+
+- Processing priority (KB `kb:permanent-rule:ai-processing-priority`): deterministic → approved KB rules → Figma + approved DFD → previously approved QA answers → Cursor AI → Gemini fallback (if enabled) → manual QA (`priority.py`).
+- Central service `run_ai_task` (`service.py`): availability (master + per-module toggles), input guard (`guard.py`: no repo paths, DB names, secrets, forbidden keys, size cap), cache by input hash + source versions, bounded retries, invalid-output retry, quota → next Cursor model → Gemini, pydantic output schemas (`schemas.py`), Figma locator guard (AI can never introduce locator values). Every call is recorded in `ai_requests` (provider, model, status, cache hit, attempts, fallback trail, tokens/cost only when reported).
+- Cursor provider (`providers.py`, `cursor-sdk`): isolated local agent with an empty temporary cwd, `tools=[]`, no settings/rules/MCP; images supported, PDF/documents not (Gemini fallback). Test Connection checks identity + model catalog only (no agent run, no tokens).
+- Keys (`ai_settings`): Fernet-encrypted (`data/config/ai_secret.key` or `AI_SECRET_KEY`), masked, never returned or logged; credentials/model/toggles are admin-only (`ai:admin`).
+- Module integrations: DFD raster analysis, QA suggestions (batched jobs with cancel/resume/quota pause, `ai_jobs`), test case review + coverage gaps (accepted gap → new draft case `TC-AI-####`), script semantic validation, failure root-cause analysis (read-only logs/artifacts), report summaries, locator mismatch explanation (explain only), Explain Issue. Each returns deterministic evidence + AI suggestions (`ai_suggestions` with module/kind/target) and Accept / Edit / Reject; nothing approved is modified silently.
+
+#### AI-assisted QA suggestions (`qa_ai_suggestions.py`, via the central AI service)
+
+- Deterministic auto-resolution always runs first; AI (Cursor primary, Gemini fallback) is asked only for remaining open questions, batched (8 per call) and cached by evidence hash (`ai_suggestions.cache_key`) so unchanged questions are never re-sent.
+- Each suggestion carries question, screen + preview, Figma/DFD evidence, KB rules, previous answers, suggested answer/screen, reasoning, evidence-based confidence (model self-confidence capped at +0.1) and impacted records; token usage is stored per suggestion and shown in the UI.
+- Suggestions are never auto-approved: QA must Accept, Edit and Approve, Reject or Provide Manual Answer. Approvals record resolution source `Manual QA Approval` with `ai_assisted=true`. Without any configured provider the portal reports `ai_not_configured` and creates nothing.
+
 ## 8. Figma Extraction and Preview
 
 Fetch actual Figma JSON directly from authorized file and node URLs.
@@ -314,6 +335,45 @@ Maintain reusable canonical navigation paths.
 Provide complete journey previews for every reachable screen.
 
 Flag missing connections for clarification instead of inventing routes.
+
+### DFD Upload, Extraction and Navigation Resolution (implemented 2026-12-06, Schema v12)
+
+**UI:** Figma & Flow → "DFD & Navigation" (`?section=dfd`): Upload / Replace DFD (drag-drop or picker), Preview DFD (zoom, pan, full screen; PDF in a sandboxed frame), Analyse DFD, Extract Navigation, Compare with Figma, Resolve Navigation Questions, Approve Navigation (optional accept of exact-name suggestions), Download Navigation Mapping (CSV/JSON), View Version History, mapping table with QA confirm, navigation table/graph with filters.
+
+**Upload security (`dfd_storage.py`):** PNG, JPG/JPEG, PDF, SVG, draw.io (`.drawio`/`.xml`) and JSON only; extension and magic bytes must agree; size limit `DFD_MAX_UPLOAD_MB` (default 20). SVG is sanitized (scripts, `foreignObject`, event handlers, external `href`/CSS `url()`/`@import`, `<set>`/animations targeting handlers or links removed); any XML `DOCTYPE`/`ENTITY` is rejected (XXE / entity expansion); PDFs are never parsed or executed. Files are stored under `data/dfd/<project_slug>/d<doc>-v<n>/` with SHA-256; identical re-uploads reuse the current version. Preview responses use `nosniff` and a sandboxing CSP. Every query is project-scoped; RBAC `dfd:read|write|approve`.
+
+**Extraction (`dfd_extraction.py`):** deterministic for JSON, draw.io (incl. compressed diagrams) and SVG geometry (shapes, connectors, arrowheads, labels); Gemini vision only for PNG/JPG/PDF, reused by SHA-256 (previous extraction or approved project DFD knowledge record) before any AI call, with honest token accounting. Captures start point, screens, source/destination, action + direction (swipe/tap/auto), auto transitions, conditional, positive/negative, alternative and error edges, and sequence. Edges stay `extracted` until approved; approved versions are immutable.
+
+**Mapping and comparison (`dfd_navigation.py`):** DFD screen names map to Figma screens as `confirmed` (QA, previous confirmed mapping, approved project DFD knowledge), `suggested` (single exact normalized-name match; QA must accept), `ambiguous` or `unmapped` (QA question `dfd:mapping:*`) — never silently. Comparison results: `match`, `kb_rule_consistent` (same-screen error edges), `dfd_only` (may fill an unresolved Figma trigger), `conflict` (QA question `dfd:conflict:*` with Figma and DFD evidence), `unmapped`. Approval writes `approved_dfd` nav flows (Figma edges are only marked `dfd_confirmed`, never replaced); conflicts and unmapped edges are skipped until QA resolves them. Figma remains the exclusive locator source.
+
+**Resolution priority (`navigation_resolver.py`):** Figma → approved DFD → approved project requirements → previous QA answers → global KB rules (NAV-ERROR-STAY-001 / error-navigation, NAV-PATH-001) → AI suggestions (QA approval required). Auto-resolutions record one of `Figma`, `Approved DFD`, `Approved Project Requirement`, `Approved Knowledge Base Rule`, `Previous QA Resolution`; manual approvals record `Manual QA Approval`. Resolution is idempotent and never re-asks answered questions.
+
+**Metrics (`GET /api/dfd/metrics`, dashboard card):** DFD status/version, Figma and DFD navigation counts, resolved, conflicting, auto-resolved (by source), resolved via KB, AI suggestions pending, manual QA required, revalidation required, navigation coverage, cases with complete paths, automation readiness — SQLite only, zero AI tokens, each linking to filtered records.
+
+### Permanent Navigation Rules
+
+**Permanent error-navigation rule (Approved Knowledge Base Rule, all projects; KB key `kb:permanent-rule:error-navigation-same-screen`):**
+
+1. For validation errors, negative scenarios, or unsuccessful actions, the destination screen defaults to the same screen as the source.
+2. Verify the expected error message and confirm that no unintended navigation occurs.
+3. Successful actions follow the destination defined in Figma.
+4. If an exception is explicitly documented (e.g. documented destination candidates exclude the source screen), follow it. If unclear, ask QA via `qa_clarifications` instead of assuming.
+
+Deterministic implementation (zero AI tokens): `backend/app/services/nav_error_kb_rule.py` (classification + `POST /api/clarifications/apply-kb-rules`), consulted by `nav_flows.resolve_navigation`, `qa_clarifications.sync_qa_clarifications`, `test_generator` (negative cases add `no_unintended_navigation`), `script_generator` (`assert_no_unintended_navigation`), and `execution_plan_builder` (`same_screen_error_validations`). Auto-resolutions record resolution source `Approved Knowledge Base Rule`; approved cases keep approval and log the change in `test_data.metadata.approval_change_log`. Protected engine files are unchanged.
+
+<a id="nav-path-001"></a>**NAV-PATH-001 — self-contained launch-to-target navigation (Approved Knowledge Base Rule, all projects; KB key `kb:permanent-rule:nav-path-001-self-contained-launch-path`):**
+
+1. Every test case is self-contained: complete navigation path from app launch to the target screen, then the test actions and expected results.
+2. Step 1 is clean-state app initialization, followed by app launch.
+3. Every intermediate screen, navigation action, applicable Figma locator and expected result is included; each intermediate screen is verified before the next navigation action.
+4. The sequence follows Figma and QA-approved requirements only; locators and screen mappings come strictly from Figma.
+5. Generic steps ("Navigate to Login", "Open Sign Up screen", "Go to Settings") are forbidden; navigation steps are never omitted because another case already has them.
+6. Generated Appium Python scripts execute the full path through the shared `run_navigation_path(driver, NAV_PATH)` helper (explicit waits, per-screen verification, Figma locators). Continuous journeys may reuse an already-verified app state (`MAP_REUSE_VERIFIED_STATE=1` / plan `reuse_verified_state`) without removing steps from manual cases.
+7. Missing or ambiguous navigation (launch screen, swipe direction, edge action, unreachable target) is never assumed: the case is `blocked_by_qa` with QA clarification references. Unsuccessful actions follow the error-navigation rule above.
+
+Launch screen resolution order: Figma `flowStartingPoints`/`prototypeStartNodeID` → QA-approved clarification `nav-path:launch-screen` → otherwise blocked (one QA question created).
+
+Deterministic implementation (zero AI tokens): `backend/app/services/navigation_completeness.py` (validator `complete` / `incomplete` / `blocked_by_qa`, deterministic correction, `GET /api/test-cases/nav-path/audit`, `POST /api/test-cases/nav-path/apply`, `GET /api/test-cases/{case_id}/nav-path`). Gates: test-case approval (strict by default: `incomplete` and `blocked_by_qa` are rejected with a reason in API + UI; only a platform administrator may pass the explicit `admin_override_nav_path=true` to approve `blocked_by_qa` with a warning — never `incomplete`), test-case generation (every new case gets the full clean-state → launch → verified intermediate screens → target path from `resolve_screen_nav_path`, or a `BLOCKED … pending QA (QA-xxxx)` marker; no generic or popup steps), script generation (`blocked_by_qa` → Blocked script with no executable path; `incomplete` → DRAFT-ONLY), execution readiness (`compute_script_readiness` and `execution_plan_builder` block any non-complete case). Corrected approved cases log the change in `approval_change_log` and return to draft for re-approval.
 
 ## 10. Test Case Generation — Strict Requirements
 
@@ -1038,9 +1098,9 @@ Never repeatedly transmit complete Figma JSON, repositories, knowledge bases or 
 
 Preserve configured AI provider policies.
 
-If Gemini-only is the configured policy, enforce it in UI and backend routing. Reject unauthorized providers.
+Provider policy (2026-12-06, supersedes "Gemini-only"): **Cursor AI is the primary runtime AI provider; Gemini is an optional fallback** (Settings → AI Configuration, `ai_settings`). Enforce it in UI and backend routing (`services/ai/service.py`); reject unauthorized providers.
 
-Use compatible Gemini fallback models in Auto mode.
+Use Auto ("Auto — Best Available Model", Cursor `auto`) by default; on quota exhaustion switch to the next listed Cursor model, then Gemini only if the fallback is enabled.
 
 Preserve explicit user-selected models in Manual mode.
 
@@ -1261,3 +1321,15 @@ The completed application must operate locally today and support future centrali
 Strictly preserve the existing Automation Execution engine.
 
 Never declare production readiness without actual acceptance evidence.
+
+## 34. Mandatory Addendum — Strict Figma-Based Locator Extraction & Screen Mapping (Superseding Auto-Discovery)
+
+**Core Rule:** **Figma defines. Appium verifies. QA clarifies discrepancies.**
+
+This addendum permanently supersedes any prior instruction in §12–§13 allowing automatic runtime locator creation, silent replacement of Figma locators, inferred screen-name mapping, or automatic XPath fallback generation:
+
+1. **Figma as Single Source of Truth**: Every automation locator and its screen ownership must originate strictly from Figma design ancestry (`figma_file_key`, `figma_version_id`, `figma_screen_node_id`, `figma_element_node_id`, `figma_element_name`, `provenance_status` — Schema v11). Preserve exact locator strings including capitalization, spaces, and special characters.
+2. **Strict Screen-to-Locator Mapping**: Map locators solely via Figma node ancestry (`Element.screen_id`). Identical locator values are valid across different screens; duplicates within the same screen are flagged (`duplicate`) and raise an automatic `qa_clarifications` entry.
+3. **Appium Verify-Only Restriction**: Appium may capture diagnostic hierarchy, check runtime existence/uniqueness (`match_count == 1`), visibility, text, and screenshots, and record `LocatorEvidence(kind="runtime_mismatch")` plus a `qa_clarifications` prompt on discrepancy. Appium must NEVER auto-create production locators, overwrite Figma values, remap elements to another screen, or fabricate XPath fallbacks.
+4. **Figma Change Synchronization**: `POST /api/locators/sync-figma` (`services/figma_locator_sync.py`) detects added, modified, removed, and remapped locators, preserves historical `locator_evidence`, marks affected previously verified locators `stale`, and reports impacted test cases and scripts.
+5. **Script Validation Provenance Enforcement**: `validate_script_figma_provenance()` in `script_readiness.py` blocks scripts referencing missing/stale/duplicate locators, non-Figma sources, raw Figma node IDs, unapproved XPath fallbacks, or wrong screen-to-locator mappings.

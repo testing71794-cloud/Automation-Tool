@@ -21,9 +21,11 @@ from app.schemas import (
     AuthSessionOut,
     ProjectMembershipCreate,
     ProjectMembershipOut,
+    ProjectMembershipUpdate,
     RoleOut,
     UserCreate,
     UserOut,
+    UserUpdate,
 )
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -84,10 +86,18 @@ def list_roles(db: Session = Depends(get_db), _: User = Depends(get_current_user
 
 
 @router.get("/users", response_model=list[UserOut])
-def list_users(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> list[UserOut]:
+def list_users(
+    q: str | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> list[UserOut]:
     if not is_platform_admin(user, db):
         raise HTTPException(403, "Administrator required")
-    rows = db.scalars(select(User).order_by(User.email)).all()
+    stmt = select(User).order_by(User.email)
+    rows = list(db.scalars(stmt).all())
+    if q and q.strip():
+        needle = q.strip().lower()
+        rows = [u for u in rows if needle in u.email.lower() or needle in (u.display_name or "").lower()]
     return [_user_out(db, u) for u in rows]
 
 
@@ -121,6 +131,41 @@ def create_user(
         raise HTTPException(400, "User already exists") from exc
     db.refresh(row)
     return _user_out(db, row)
+
+
+@router.patch("/users/{target_user_id}", response_model=UserOut)
+def update_user(
+    target_user_id: int,
+    payload: UserUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> UserOut:
+    if not is_platform_admin(user, db):
+        raise HTTPException(403, "Administrator required")
+    target = db.get(User, target_user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    if payload.display_name is not None:
+        target.display_name = payload.display_name.strip() or target.email
+    if payload.is_active is not None:
+        if target.id == user.id and not payload.is_active:
+            raise HTTPException(400, "Cannot deactivate your own active administrator account")
+        target.is_active = bool(payload.is_active)
+    if payload.platform_role_slug is not None:
+        if payload.platform_role_slug == "":
+            target.platform_role_id = None
+        else:
+            role = db.scalar(select(Role).where(Role.slug == payload.platform_role_slug))
+            if not role:
+                raise HTTPException(400, "Unknown platform role")
+            target.platform_role_id = role.id
+    if payload.new_password:
+        if len(payload.new_password) < 8:
+            raise HTTPException(400, "Password must be at least 8 characters")
+        target.password_hash = hash_password(payload.new_password)
+    db.commit()
+    db.refresh(target)
+    return _user_out(db, target)
 
 
 @router.get("/projects/{project_id}/memberships", response_model=list[ProjectMembershipOut])
@@ -185,6 +230,41 @@ def add_membership(
         user_id=row.user_id,
         user_email=member.email,
         user_display_name=member.display_name,
+        role_slug=role.slug,
+        role_label=role.display_name,
+    )
+
+
+@router.patch("/projects/{project_id}/memberships/{membership_user_id}", response_model=ProjectMembershipOut)
+def update_membership(
+    project_id: int,
+    membership_user_id: int,
+    payload: ProjectMembershipUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> ProjectMembershipOut:
+    if not is_platform_admin(user, db):
+        raise HTTPException(403, "Administrator required")
+    row = db.scalar(
+        select(ProjectMembership).where(
+            ProjectMembership.project_id == project_id,
+            ProjectMembership.user_id == membership_user_id,
+        )
+    )
+    if not row:
+        raise HTTPException(404, "Membership not found")
+    role = db.scalar(select(Role).where(Role.slug == payload.role_slug))
+    if not role:
+        raise HTTPException(400, "Unknown role")
+    row.role_id = role.id
+    db.commit()
+    member = db.get(User, row.user_id)
+    return ProjectMembershipOut(
+        id=row.id,
+        project_id=row.project_id,
+        user_id=row.user_id,
+        user_email=member.email if member else "",
+        user_display_name=member.display_name if member else "",
         role_slug=role.slug,
         role_label=role.display_name,
     )

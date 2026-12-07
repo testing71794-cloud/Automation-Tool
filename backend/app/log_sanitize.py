@@ -9,6 +9,8 @@ _BEARER: Final[re.Pattern[str]] = re.compile(
     r"(?i)(Bearer\s+)([A-Za-z0-9._\-]{8,})",
 )
 _FIGMA: Final[re.Pattern[str]] = re.compile(r"(?i)(figd_[A-Za-z0-9]{6,})")
+_AI_KEYS: Final[re.Pattern[str]] = re.compile(r"(crsr_[A-Za-z0-9]{8,}|key_[A-Za-z0-9]{24,}|AIza[0-9A-Za-z_\-]{20,}|fernet:[A-Za-z0-9_\-=]{16,})")
+_API_KEY_KV: Final[re.Pattern[str]] = re.compile(r'(?i)((?:"?api[_-]?key"?)\s*[:=]\s*"?)([^"\s,}]+)')
 _AUTH_TOKEN: Final[re.Pattern[str]] = re.compile(
     r"(?i)((?:auth[_-]?token|access[_-]?token|registration[_-]?secret)\s*[:=]\s*)(\S+)",
 )
@@ -24,6 +26,8 @@ def mask_secrets(text: str) -> str:
         return text
     out = _BEARER.sub(rf"\g<1>{_MASK}", text)
     out = _FIGMA.sub(_MASK, out)
+    out = _AI_KEYS.sub(_MASK, out)
+    out = _API_KEY_KV.sub(rf"\g<1>{_MASK}", out)
     out = _AUTH_TOKEN.sub(rf"\g<1>{_MASK}", out)
     out = _PASSWORD_JSON.sub(rf'\g<1>"{_MASK}"', out)
     return out

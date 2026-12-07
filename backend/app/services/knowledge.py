@@ -10,6 +10,77 @@ from sqlalchemy.orm import Session
 from app.config import DATA_DIR, ROOT_DIR, settings
 from app.models import KnowledgeRecord
 
+RESOLUTION_SOURCE_KB_RULE = "Approved Knowledge Base Rule"
+PERMANENT_NAV_ERROR_RULE_KEY = "kb:permanent-rule:error-navigation-same-screen"
+PERMANENT_NAV_ERROR_RULE_TITLE = (
+    "Permanent Navigation Rule — Validation Errors & Unsuccessful Actions Remain on Source Screen"
+)
+PERMANENT_NAV_ERROR_RULE_BODY = (
+    "Permanent cross-project navigation rules governing navigation mapping, QA clarifications, "
+    "test case generation, Appium Python scripts, and automation execution:\n\n"
+    "- For validation errors, negative scenarios, or unsuccessful actions, the destination screen "
+    "must remain the same as the source screen by default.\n"
+    "- Verify the expected error message and confirm that no unintended navigation occurs.\n"
+    "- Successful actions must follow the destination defined in Figma.\n"
+    "- If an exception is explicitly documented, follow the documented behavior. "
+    "If unclear, ask QA instead of assuming.\n\n"
+    "Resolution Source: Approved Knowledge Base Rule"
+)
+
+NAV_PATH_RULE_ID = "NAV-PATH-001"
+NAV_PATH_RULE_KEY = "kb:permanent-rule:nav-path-001-self-contained-launch-path"
+NAV_PATH_RULE_TITLE = (
+    "NAV-PATH-001 — Every Test Case Is Self-Contained with the Complete Launch-to-Target Navigation Path"
+)
+NAV_PATH_RULE_BODY = (
+    "Permanent rule NAV-PATH-001 (all current and future projects) governing manual test cases, "
+    "Appium Python scripts, and execution planning:\n\n"
+    "- Every individual test case is self-contained: it includes the complete navigation path from "
+    "application launch to the target screen, followed by the test actions and expected results.\n"
+    "- Start every case with clean-state app initialization and app launch.\n"
+    "- Include every intermediate screen, navigation action, applicable Figma locator and expected result; "
+    "verify each intermediate screen before the next navigation action.\n"
+    "- Follow the exact navigation sequence from Figma and QA-approved requirements; locators and screen "
+    "mappings come strictly from Figma.\n"
+    "- Never use generic steps such as 'Navigate to Login', 'Open Sign Up screen' or 'Go to Settings'; never "
+    "omit navigation steps because another case already contains them.\n"
+    "- Generated Appium Python scripts implement or reference the complete executable navigation path.\n"
+    "- Continuous journey execution may reuse the current verified app state to avoid needless relaunches, "
+    "without removing navigation steps from the manual cases.\n"
+    "- Missing or ambiguous navigation (including swipe direction) is asked to QA, never assumed; affected "
+    "cases are blocked with a pending QA clarification reference.\n"
+    "- Unsuccessful actions verify the expected error and that the destination stays on the source screen "
+    "unless explicitly documented otherwise (kb:permanent-rule:error-navigation-same-screen).\n\n"
+    "Resolution Source: Approved Knowledge Base Rule"
+)
+
+AI_PROVIDER_RULE_KEY = "kb:permanent-rule:ai-provider-cursor-primary"
+AI_PRIORITY_RULE_KEY = "kb:permanent-rule:ai-processing-priority"
+AI_KB_RULES = (
+    (
+        AI_PROVIDER_RULE_KEY,
+        "AI Provider Rule — Cursor AI Primary, Gemini Optional Fallback",
+        "Permanent rule for all projects and modules:\n\n"
+        "- Cursor AI (Cursor SDK, configured in Settings → AI Configuration) is the primary runtime AI provider; "
+        "Google Gemini is an optional fallback used only when enabled and Cursor is unavailable or out of quota.\n"
+        "- Runtime AI receives only explicit, authorized, compact analysis inputs (JSON / images) — never repository "
+        "source, the database, credentials, devices or other projects — and runs isolated (empty working directory, "
+        "no tools, no MCP, no shell). Outputs are schema-validated; AI never edits code, commits or runs commands.\n"
+        "- AI output is a suggestion with evidence that requires QA Accept / Edit / Reject. AI never fabricates, "
+        "replaces or infers locators, and never silently modifies approved cases, navigation or execution results.\n"
+        "- Tokens and cost are recorded only when reported by the provider; API keys are stored encrypted and masked.",
+    ),
+    (
+        AI_PRIORITY_RULE_KEY,
+        "AI Processing Priority — Deterministic First, AI Last Before Manual QA",
+        "Permanent processing order for every portal decision:\n\n"
+        "1. Deterministic logic\n2. Approved Knowledge Base rules\n3. Figma data and approved DFD\n"
+        "4. Previously approved QA answers\n5. Cursor AI\n6. Gemini fallback (if enabled)\n"
+        "7. Manual QA clarification\n\n"
+        "AI is invoked only when layers 1–4 cannot resolve the item; the resolving layer is recorded with each result.",
+    ),
+)
+
 _BODY_MAX = 4000
 _SUMMARY_MAX = 280
 
@@ -86,9 +157,117 @@ def _seed_sources() -> list[tuple[Path, str]]:
     return paths
 
 
+def ensure_permanent_navigation_kb_rules(db: Session, *, commit: bool = True) -> KnowledgeRecord:
+    """Idempotently persist the permanent global error-navigation rule in the shared knowledge base."""
+    existing = db.scalar(
+        select(KnowledgeRecord).where(KnowledgeRecord.seed_key == PERMANENT_NAV_ERROR_RULE_KEY)
+    )
+    summary = _truncate(re.sub(r"\s+", " ", PERMANENT_NAV_ERROR_RULE_BODY), _SUMMARY_MAX)
+    fields = {
+        "project_id": None,
+        "scope": "global",
+        "source": "docs/PROJECT_RULES.md",
+        "version": "1",
+        "category": "navigation:permanent-rules",
+        "title": PERMANENT_NAV_ERROR_RULE_TITLE,
+        "body": PERMANENT_NAV_ERROR_RULE_BODY,
+        "summary": summary,
+        "approval_status": "verified",
+        "confidence": 1.0,
+        "evidence_ref": "docs/MASTER_SPECIFICATION.md#permanent-navigation-rules",
+        "seed_key": PERMANENT_NAV_ERROR_RULE_KEY,
+    }
+    if existing:
+        changed = False
+        for k, v in fields.items():
+            if k != "seed_key" and getattr(existing, k) != v:
+                setattr(existing, k, v)
+                changed = True
+        if changed and commit:
+            db.commit()
+            db.refresh(existing)
+        return existing
+    row = KnowledgeRecord(**fields)
+    db.add(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
+    return row
+
+
+def ensure_nav_path_kb_rule(db: Session, *, commit: bool = True) -> KnowledgeRecord:
+    """Idempotently persist permanent global rule NAV-PATH-001 in the shared knowledge base."""
+    existing = db.scalar(select(KnowledgeRecord).where(KnowledgeRecord.seed_key == NAV_PATH_RULE_KEY))
+    fields = {
+        "project_id": None,
+        "scope": "global",
+        "source": "docs/PROJECT_RULES.md",
+        "version": "1",
+        "category": "navigation:permanent-rules",
+        "title": NAV_PATH_RULE_TITLE,
+        "body": NAV_PATH_RULE_BODY,
+        "summary": _truncate(re.sub(r"\s+", " ", NAV_PATH_RULE_BODY), _SUMMARY_MAX),
+        "approval_status": "verified",
+        "confidence": 1.0,
+        "evidence_ref": "docs/MASTER_SPECIFICATION.md#nav-path-001",
+    }
+    if existing:
+        changed = False
+        for k, v in fields.items():
+            if getattr(existing, k) != v:
+                setattr(existing, k, v)
+                changed = True
+        if changed and commit:
+            db.commit()
+            db.refresh(existing)
+        return existing
+    row = KnowledgeRecord(seed_key=NAV_PATH_RULE_KEY, **fields)
+    db.add(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
+    return row
+
+
+def ensure_ai_kb_rules(db: Session, *, commit: bool = True) -> None:
+    """Idempotently persist the permanent AI provider and processing-priority rules."""
+    for key, title, body in AI_KB_RULES:
+        fields = {
+            "project_id": None,
+            "scope": "global",
+            "source": "docs/PROJECT_RULES.md",
+            "version": "1",
+            "category": "ai:permanent-rules",
+            "title": title,
+            "body": body,
+            "summary": _truncate(re.sub(r"\s+", " ", body), _SUMMARY_MAX),
+            "approval_status": "verified",
+            "confidence": 1.0,
+            "evidence_ref": "docs/MASTER_SPECIFICATION.md#runtime-ai",
+        }
+        existing = db.scalar(select(KnowledgeRecord).where(KnowledgeRecord.seed_key == key))
+        if existing:
+            for k, v in fields.items():
+                if getattr(existing, k) != v:
+                    setattr(existing, k, v)
+        else:
+            db.add(KnowledgeRecord(seed_key=key, **fields))
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+
+
 def seed_global_knowledge(db: Session) -> dict[str, int]:
     inserted = 0
     updated = 0
+    ensure_permanent_navigation_kb_rules(db, commit=False)
+    ensure_nav_path_kb_rule(db, commit=False)
+    ensure_ai_kb_rules(db, commit=False)
     for path, category_prefix in _seed_sources():
         if not path.is_file():
             continue
@@ -125,6 +304,8 @@ def seed_global_knowledge(db: Session) -> dict[str, int]:
                 inserted += 1
     if inserted or updated:
         db.commit()
+    else:
+        db.commit()
     global_count = len(db.scalars(select(KnowledgeRecord).where(KnowledgeRecord.project_id.is_(None))).all())
     return {"inserted": inserted, "updated": updated, "global_total": global_count}
 
@@ -139,6 +320,7 @@ def list_knowledge_records(
     limit: int = 100,
     offset: int = 0,
 ) -> tuple[list[KnowledgeRecord], int]:
+    ensure_permanent_navigation_kb_rules(db, commit=True)
     visibility = or_(
         KnowledgeRecord.project_id.is_(None),
         KnowledgeRecord.project_id == project_id,

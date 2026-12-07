@@ -1,0 +1,22 @@
+<mxfile host="app.diagrams.net">
+  <diagram id="nav" name="Navigation">
+    <mxGraphModel>
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="start" value="Clean state / Launch app" style="ellipse;" vertex="1" parent="1"/>
+        <mxCell id="ob1" value="Onboarding 1" style="rounded=1;" vertex="1" parent="1"/>
+        <mxCell id="ob2" value="&lt;b&gt;Onboarding 2&lt;/b&gt;" style="rounded=1;html=1;" vertex="1" parent="1"/>
+        <UserObject id="login" label="Login screen"><mxCell style="rounded=1;" vertex="1" parent="1"/></UserObject>
+        <mxCell id="home" value="Home screen" style="rounded=1;" vertex="1" parent="1"/>
+        <mxCell id="e0" value="First launch" edge="1" parent="1" source="start" target="ob1"/>
+        <mxCell id="e1" value="" edge="1" parent="1" source="ob1" target="ob2"/>
+        <mxCell id="e1l" value="Swipe left / Next" style="edgeLabel;" vertex="1" parent="e1"/>
+        <mxCell id="e2" value="Skip" style="dashed=1;" edge="1" parent="1" source="ob1" target="login"/>
+        <mxCell id="e3" value="Invalid credentials: show error" edge="1" parent="1" source="login" target="login"/>
+        <mxCell id="e4" value="Valid credentials" edge="1" parent="1" source="login" target="home"/>
+        <mxCell id="e5" value="dangling" edge="1" parent="1" source="home"/>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

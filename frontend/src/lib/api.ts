@@ -14,6 +14,33 @@ export type AuthSession = {
   role_label?: string
 }
 
+export type ClearDataModule =
+  | 'figma_flow'
+  | 'test_cases'
+  | 'locators'
+  | 'scripts'
+  | 'automation_execution'
+  | 'reports'
+  | 'dfd'
+  | 'dashboard'
+  | 'all_non_figma'
+
+export type ClearModuleDataPreview = {
+  project_id: number
+  module: ClearDataModule
+  description: string
+  counts: Record<string, number>
+  active_job: { table: string; job_id: string } | null
+}
+
+export type ClearModuleDataResult = {
+  project_id: number
+  module: ClearDataModule
+  deleted: Record<string, number>
+  updated: Record<string, number>
+  total_deleted: number
+}
+
 export type RoleOption = {
   id: number
   slug: string
@@ -108,6 +135,9 @@ export type TestCase = {
   ios_status: string
   has_script: boolean
   automation_readiness?: string | null
+  approval_status?: string | null
+  approved_by?: string | null
+  approved_at?: string | null
 }
 
 export type TestCaseCoverageReport = {
@@ -469,26 +499,164 @@ function apiErrorMessage(status: number, body: string): string {
   const trimmed = body.trim()
   if (trimmed.startsWith('{')) {
     try {
-      const parsed = JSON.parse(trimmed) as { detail?: string }
+      const parsed = JSON.parse(trimmed) as { detail?: string | { message?: string } }
       if (typeof parsed.detail === 'string' && parsed.detail) return parsed.detail
+      if (parsed.detail && typeof parsed.detail === 'object' && parsed.detail.message) {
+        return parsed.detail.message
+      }
     } catch {
       /* ignore */
     }
   }
-  if (status === 401) return 'Authentication required'
-  if (status === 403) return 'Insufficient permissions'
-  return trimmed || `HTTP ${status}`
+  if (status === 401) return 'Authentication required — please sign in.'
+  if (status === 403) return 'Insufficient permissions for this action.'
+  if (status === 502 || status === 503 || status === 504) {
+    return `Backend API is unreachable (HTTP ${status}). Verify the FastAPI server is running on http://127.0.0.1:8000 or restart via Start_Portal.bat.`
+  }
+  return trimmed || `Request failed (HTTP ${status})`
+}
+
+export interface AiProviderState {
+  configured: boolean
+  key_masked: string | null
+  key_source: 'portal_settings' | 'environment' | 'none'
+  model?: string
+}
+
+export interface AiConfig {
+  ai_enabled: boolean
+  cursor_model: string
+  gemini_fallback_enabled: boolean
+  modules: Record<string, boolean>
+  module_labels: Record<string, string>
+  cursor: AiProviderState
+  gemini: AiProviderState
+  cursor_sdk_installed: boolean
+  processing_priority: { rank: number; source: string; label: string }[]
+}
+
+export interface AiModel {
+  id: string
+  display_name: string
+  description?: string
+}
+
+export interface AiAvailability {
+  module: string
+  available: boolean
+  reason: string | null
+  providers?: string[]
+}
+
+export interface AiRequestRow {
+  id: number
+  module: string
+  task: string
+  provider: string | null
+  model: string | null
+  status: string
+  cache_hit: boolean
+  attempts: number
+  tokens_in: number | null
+  tokens_out: number | null
+  tokens_total: number | null
+  cost_cents: number | null
+  usage_reported: boolean
+  duration_ms: number | null
+  error_code: string | null
+  error_message: string | null
+  fallback_trail: { provider: string; model: string | null; result: string }[]
+  created_at: string | null
+}
+
+export interface AiModuleSuggestion {
+  id: number
+  label: string
+  module: string
+  kind: string
+  target_type: string | null
+  target_ref: string | null
+  status: string
+  summary: string | null
+  reasoning: string | null
+  payload: Record<string, any>
+  evidence: Record<string, any>
+  provider: string | null
+  model: string | null
+  final_answer: string | null
+  decided_by: string | null
+}
+
+export interface AiActionResult {
+  module: string
+  task: string
+  action: string
+  label: string
+  availability: AiAvailability
+  deterministic: Record<string, any>
+  resolved_by: string
+  priority_trace: { layer: string; result: string; provider?: string | null; model?: string | null }[]
+  ai: {
+    status: string
+    provider: string | null
+    model: string | null
+    message: string
+    data: any
+    tokens_in: number | null
+    tokens_out: number | null
+    tokens_total: number | null
+    cost_cents: number | null
+    usage_reported: boolean
+    duration_ms: number | null
+    request_id: number | null
+  } | null
+  provider: string | null
+  model: string | null
+  suggestions: AiModuleSuggestion[]
+  explanation?: any
+  diff?: { counts: Record<string, number>; [k: string]: any } | null
+  summary?: any
+  review?: any
+}
+
+export interface AiJobRow {
+  id: number
+  task: string
+  status: string
+  total: number
+  done: number
+  remaining: number
+  error: string | null
+  resumable: boolean
+  created_at: string | null
+}
+
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(withProject(path), { credentials: 'include', ...init })
+  let res: Response
+  try {
+    res = await fetch(withProject(path), { credentials: 'include', ...init })
+  } catch {
+    throw new ApiError(
+      'Cannot reach the portal backend API (network error). Verify http://127.0.0.1:8000 is running.',
+      0,
+    )
+  }
   if (res.status === 401 && !path.startsWith('/api/auth/login')) {
     unauthorizedHandler?.()
-    throw new Error('Authentication required')
+    throw new ApiError('Authentication required — please sign in.', 401)
   }
   if (!res.ok) {
     const text = await res.text()
-    throw new Error(apiErrorMessage(res.status, text))
+    throw new ApiError(apiErrorMessage(res.status, text), res.status)
   }
   if (res.status === 204) return undefined as T
   const contentType = res.headers.get('content-type') || ''
@@ -506,7 +674,22 @@ export const api = {
   authLogout: () => request<{ status: string }>('/api/auth/logout', { method: 'POST' }),
   authMe: () => request<AuthSession>('/api/auth/me'),
   authRoles: () => request<RoleOption[]>('/api/auth/roles'),
-  authUsers: () => request<UserSummary[]>('/api/auth/users'),
+  authUsers: (q?: string) => request<UserSummary[]>(`/api/auth/users${q ? `?q=${encodeURIComponent(q)}` : ''}`),
+  createUser: (body: { email: string; password: string; display_name?: string; platform_role_slug?: string | null }) =>
+    request<UserSummary>('/api/auth/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  updateUser: (
+    userId: number,
+    body: { display_name?: string; is_active?: boolean; platform_role_slug?: string | null; new_password?: string },
+  ) =>
+    request<UserSummary>(`/api/auth/users/${userId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
   workers: () => request<{ total: number; items: WorkerSummary[] }>('/api/workers'),
   projectMemberships: (projectId: number) =>
     request<ProjectMembership[]>(`/api/auth/projects/${projectId}/memberships`),
@@ -516,11 +699,62 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
+  updateProjectMembership: (projectId: number, userId: number, body: { role_slug: string }) =>
+    request<ProjectMembership>(`/api/auth/projects/${projectId}/memberships/${userId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  removeProjectMembership: (projectId: number, userId: number) =>
+    request<{ status: string }>(`/api/auth/projects/${projectId}/memberships/${userId}`, {
+      method: 'DELETE',
+    }),
   projects: () => request<Project[]>('/api/projects'),
   activeProject: () => request<Project>('/api/projects/active'),
-  createProject: (body: { name: string; description?: string; app_package?: string; bundle_id?: string; activate?: boolean }) =>
+  createProject: (body: { name: string; description?: string; app_package?: string; bundle_id?: string; figma_file_url?: string; activate?: boolean }) =>
     request<Project>('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   activateProject: (id: number) => request<Project>(`/api/projects/${id}/activate`, { method: 'POST' }),
+  previewClearModuleData: (projectId: number, module: ClearDataModule) =>
+    request<ClearModuleDataPreview>(
+      `/api/projects/${projectId}/clear-module-data/preview?module=${encodeURIComponent(module)}`,
+    ),
+  clearModuleData: (projectId: number, module: ClearDataModule) =>
+    request<ClearModuleDataResult>(`/api/projects/${projectId}/clear-module-data`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ module, confirm: 'CLEAR' }),
+    }),
+  updateProject: (
+    id: number,
+    body: {
+      name?: string
+      description?: string | null
+      app_package?: string | null
+      bundle_id?: string | null
+      figma_file_url?: string | null
+      figma_file_key?: string | null
+      archived?: boolean
+    },
+  ) =>
+    request<Project>(`/api/projects/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  databaseHealth: () =>
+    request<{
+      dialect: string
+      schema_version: number
+      table_count: number
+      tables: string[]
+      foreign_keys_ok: boolean
+      integrity: string
+      backup_count: number
+      latest_backup: string | null
+      postgresql_ddl_ready: boolean
+      postgresql_ddl_statements: number
+      project_count: number
+    }>('/api/system/database-health'),
   dashboard: (platform = 'android') => {
     const path = withProject(`/api/dashboard?platform=${encodeURIComponent(platform)}`)
     const existing = dashboardInflight.get(path)
@@ -563,6 +797,19 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ dry_run: true, ...body }),
     }),
+  approveTestCases: (body: { case_ids?: string[]; approve_all_drafts?: boolean; status?: string; admin_override_nav_path?: boolean }) =>
+    request<{
+      updated: number
+      status: string
+      case_ids: string[]
+      message: string
+      nav_path_rejected?: { case_id: string; nav_path_status: string; reasons: string[]; blocking_clarification_ids: number[] }[]
+      nav_path_warnings?: { case_id: string; nav_path_status: string; reasons: string[]; blocking_clarification_ids: number[] }[]
+    }>('/api/test-cases/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
   elementChecks: (caseId: string) => request<any[]>(`/api/test-cases/${caseId}/element-checks`),
   importSuite: async (file: File) => {
     const fd = new FormData()
@@ -578,8 +825,55 @@ export const api = {
       total: number
       items: any[]
       coverage?: LocatorCoverage
+      tier_summary?: {
+        total: number
+        tiers: Record<string, number>
+        by_status: Record<string, number>
+        evidence_count: number
+      }
     }>(`/api/locators?${q}`)
   },
+  missingLocators: (platform = 'android') =>
+    request<any>(`/api/locators/missing?platform=${encodeURIComponent(platform)}`),
+  syncFigmaLocators: (platform = 'android') =>
+    request<any>('/api/locators/sync-figma', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform }),
+    }),
+  locatorDifferences: (platform = 'android') =>
+    request<any>(`/api/locators/differences?platform=${encodeURIComponent(platform)}`),
+  locatorConflicts: (platform?: string) =>
+    request<any>(`/api/locators/conflicts${platform ? `?platform=${encodeURIComponent(platform)}` : ''}`),
+  resolveLocatorConflict: (body: {
+    keep_locator_id: number
+    deprecate_locator_ids: number[]
+    strategy?: string
+    value?: string
+    notes?: string
+  }) =>
+    request<any>('/api/locators/conflicts/resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  locatorEvidence: (locatorId?: number) =>
+    request<{ total: number; items: any[] }>(
+      locatorId != null ? `/api/locators/${locatorId}/evidence` : '/api/locators/evidence',
+    ),
+  bulkVerifyLocators: (body: {
+    locator_ids?: number[]
+    platform?: string
+    device_udid?: string
+    app_package?: string
+    dry_run?: boolean
+    authorize_device?: boolean
+  }) =>
+    request<any>('/api/locators/verify-bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
   createLocator: (body: any) =>
     request('/api/locators', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   updateLocator: (id: number, body: any) =>
@@ -625,6 +919,37 @@ export const api = {
     request('/api/execution/preflight', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   startExecution: (body: any) =>
     request('/api/execution/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  startScriptAdapterExecution: (body: {
+    platform: string
+    case_ids?: string[]
+    script_ids?: number[]
+    device_udid?: string
+    appium_url?: string
+    app_package?: string
+    app_activity?: string
+    app_build_path?: string
+    bundle_id?: string
+    allow_draft?: boolean
+    authorize_device?: boolean
+  }) =>
+    request<any>('/api/execution/scripts/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  retryExecution: (runId: string, body: { statuses?: string[]; authorize_device?: boolean; allow_draft?: boolean } = {}) =>
+    request<any>(`/api/execution/${encodeURIComponent(runId)}/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  executionProgress: (runId: string) => request<any>(`/api/execution/${encodeURIComponent(runId)}/progress`),
+  executionApps: () => request<{ total: number; items: any[] }>('/api/execution/apps'),
+  uploadExecutionApp: async (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<any>('/api/execution/apps/upload', { method: 'POST', body: fd })
+  },
   executions: () => request<any[]>('/api/execution'),
   execution: (runId: string) => request<any>(`/api/execution/${runId}`),
   cancelExecution: (runId: string) => request(`/api/execution/${runId}/cancel`, { method: 'POST' }),
@@ -690,7 +1015,9 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  ingestFigma: (body: { path?: string | null; seed_nav_flows?: boolean } = {}) =>
+  ingestFigma: (
+    body: { path?: string | null; seed_nav_flows?: boolean; allow_global_legacy?: boolean } = {},
+  ) =>
     request<FigmaIngestResult>('/api/figma/ingest', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -735,6 +1062,264 @@ export const api = {
       body: JSON.stringify(body),
     }),
   seedNavFlows: () => request<NavFlowSeedResult>('/api/nav-flows/seed', { method: 'POST' }),
+  rebuildNavFlows: () => request<any>('/api/nav-flows/rebuild', { method: 'POST' }),
+  navFlowPaths: () => request<{ project_id: number; path_count: number; paths: any[] }>('/api/nav-flows/paths'),
+  clarifyNavFlow: (body: {
+    flow_id: number
+    to_screen_id: number
+    from_screen_id?: number | null
+    trigger_locator?: string | null
+  }) =>
+    request<NavFlow>('/api/nav-flows/clarify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  navFlowDiagnostics: () => request<any>('/api/nav-flows/diagnostics'),
+  approveNavFlows: (body: { flow_ids?: number[]; approve_all_resolved?: boolean }) =>
+    request<any>('/api/nav-flows/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  importNavMapping: (body: { edges: any[]; source?: string }) =>
+    request<any>('/api/nav-flows/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  dfdState: () => request<any>('/api/dfd'),
+  dfdUpload: (file: File, documentName?: string) => {
+    const form = new FormData()
+    form.append('file', file)
+    if (documentName) form.append('document_name', documentName)
+    return request<any>('/api/dfd/upload', { method: 'POST', body: form })
+  },
+  dfdVersion: (id: number, filters: Record<string, string> = {}) => {
+    const q = new URLSearchParams(Object.entries(filters).filter(([, v]) => v))
+    const qs = q.toString()
+    return request<any>(`/api/dfd/versions/${id}${qs ? `?${qs}` : ''}`)
+  },
+  dfdFileUrl: (id: number) => withProject(`/api/dfd/versions/${id}/file`),
+  dfdExportUrl: (id: number, format: 'csv' | 'json') => withProject(`/api/dfd/versions/${id}/export?format=${format}`),
+  dfdAction: (id: number, action: 'analyse' | 'extract' | 'compare' | 'accept-suggested') =>
+    request<any>(`/api/dfd/versions/${id}/${action}`, { method: 'POST' }),
+  dfdApprove: (id: number, acceptSuggested: boolean) =>
+    request<any>(`/api/dfd/versions/${id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accept_suggested: acceptSuggested }),
+    }),
+  dfdConfirmMapping: (mappingId: number, body: { screen_id?: number | null; not_a_screen?: boolean }) =>
+    request<any>(`/api/dfd/mappings/${mappingId}/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  dfdResolveQuestions: () => request<any>('/api/dfd/resolve-questions', { method: 'POST' }),
+  dfdMetrics: () => request<any>('/api/dfd/metrics'),
+  aiStatus: () => request<any>('/api/ai/status'),
+  aiSuggestions: (status?: string) => request<any>(`/api/ai/suggestions${status ? `?status=${status}` : ''}`),
+  aiGenerateSuggestions: (clarificationIds: number[]) =>
+    request<any>('/api/ai/suggestions/generate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clarification_ids: clarificationIds }),
+    }),
+  aiDecideSuggestion: (id: number, body: { action: 'accept' | 'edit' | 'reject'; answer?: string; screen_id?: number | null }) =>
+    request<any>(`/api/ai/suggestions/${id}/decide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  aiConfig: () => request<AiConfig>('/api/ai/config'),
+  aiUpdateConfig: (body: Partial<Pick<AiConfig, 'ai_enabled' | 'cursor_model' | 'gemini_fallback_enabled' | 'modules'>>) =>
+    request<AiConfig>('/api/ai/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  aiSaveKey: (provider: 'cursor' | 'gemini', apiKey: string) =>
+    request<AiConfig>(`/api/ai/credentials/${provider}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ api_key: apiKey }),
+    }),
+  aiClearKey: (provider: 'cursor' | 'gemini') => request<AiConfig>(`/api/ai/credentials/${provider}`, { method: 'DELETE' }),
+  aiTestConnection: (provider: 'cursor' | 'gemini') =>
+    request<any>('/api/ai/test-connection', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider }),
+    }),
+  aiModels: () => request<{ source: string; models: AiModel[]; message?: string }>('/api/ai/models'),
+  aiAvailability: (module: string) => request<AiAvailability>(`/api/ai/availability?module=${encodeURIComponent(module)}`),
+  aiUsage: (scope: 'project' | 'all' = 'project') => request<any>(`/api/ai/usage?scope=${scope}`),
+  aiRequests: (limit = 50) => request<{ items: AiRequestRow[] }>(`/api/ai/requests?limit=${limit}`),
+  aiAnalyse: (body: Record<string, unknown> & { action: string }) =>
+    request<AiActionResult>('/api/ai/analyse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  aiCancelAnalyse: (clientToken: string) =>
+    request<{ cancelled: boolean }>('/api/ai/analyse/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ client_token: clientToken }),
+    }),
+  aiModuleSuggestions: (module?: string, status?: string) => {
+    const q = new URLSearchParams()
+    if (module) q.set('module', module)
+    if (status) q.set('status', status)
+    const qs = q.toString()
+    return request<{ total: number; items: AiModuleSuggestion[] }>(`/api/ai/module-suggestions${qs ? `?${qs}` : ''}`)
+  },
+  aiDecideModuleSuggestion: (id: number, body: { action: 'accept' | 'edit' | 'reject'; payload?: Record<string, unknown> }) =>
+    request<{ suggestion: AiModuleSuggestion; affected_records: { type: string; case_id?: string; change: string }[] }>(
+      `/api/ai/module-suggestions/${id}/decide`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+    ),
+  aiStartJob: (task: 'qa_suggestions' | 'test_case_review', items?: number[]) =>
+    request<AiJobRow>('/api/ai/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task, items }),
+    }),
+  aiJobs: () => request<{ items: AiJobRow[] }>('/api/ai/jobs'),
+  aiCancelJob: (id: number) => request<AiJobRow>(`/api/ai/jobs/${id}/cancel`, { method: 'POST' }),
+  aiResumeJob: (id: number) => request<AiJobRow>(`/api/ai/jobs/${id}/resume`, { method: 'POST' }),
+  saveClarificationKnowledge: (id: number, body: { scope: 'project' | 'global'; kb_category?: string; title?: string }) =>
+    request<any>(`/api/clarifications/${id}/save-knowledge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  knowledgeCategories: () => request<any>('/api/knowledge/categories'),
+  knowledgeRevalidationCheck: () => request<any>('/api/knowledge/revalidation/check', { method: 'POST' }),
+  clarifications: (
+    params: {
+      status?: string
+      category?: string
+      priority?: string
+      q?: string
+      resolution_source?: string
+      screen_id?: string
+      module?: string
+    } = {},
+  ) => {
+    const q = new URLSearchParams()
+    Object.entries(params).forEach(([k, v]) => {
+      if (v) q.set(k, v)
+    })
+    const qs = q.toString()
+    return request<any>(`/api/clarifications${qs ? `?${qs}` : ''}`)
+  },
+  syncClarifications: () => request<any>('/api/clarifications/sync', { method: 'POST' }),
+  createClarification: (body: {
+    question: string
+    category?: string
+    reason?: string
+    module?: string
+    screen_id?: number | null
+    priority?: string
+    assigned_to?: string
+  }) =>
+    request<any>('/api/clarifications', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  answerClarification: (
+    id: number,
+    body: { answer: string; answer_meta?: Record<string, unknown>; approve?: boolean; actor?: string },
+  ) =>
+    request<any>(`/api/clarifications/${id}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  updateClarificationState: (
+    id: number,
+    body: { action: 'approve' | 'reopen' | 'assign' | 'dismiss'; assigned_to?: string; priority?: string },
+  ) =>
+    request<any>(`/api/clarifications/${id}/state`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  resolveSelectedClarifications: (ids: number[]) =>
+    request<any>('/api/clarifications/resolve-selected', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids }),
+    }),
+  regenerateClarificationImpacted: (id: number, platform = 'android') =>
+    request<any>(`/api/clarifications/${id}/regenerate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform }),
+    }),
+  buildExecutionPlan: (body: {
+    platform?: string
+    case_ids?: string[]
+    module?: string
+    reset_strategy?: string
+    preserve_state_authorized?: boolean
+    persist?: boolean
+  } = {}) =>
+    request<any>('/api/execution/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  executionPlans: () => request<{ total: number; items: any[] }>('/api/execution/plans'),
+  prepareCleanState: (body: {
+    platform?: string
+    device_udid?: string
+    app_package?: string
+    bundle_id?: string
+    reset_strategy?: string
+    preserve_state_authorized?: boolean
+    authorize_device?: boolean
+  }) =>
+    request<any>('/api/execution/clean-state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  workflowJobs: () => request<{ project_id: number; total: number; items: any[] }>('/api/workflow/jobs'),
+  workflowJob: (jobId: string) => request<any>(`/api/workflow/jobs/${encodeURIComponent(jobId)}`),
+  startWorkflowJob: (body: {
+    stages?: string[]
+    job_type?: string
+    idempotency_key?: string
+    context?: Record<string, unknown>
+  }) =>
+    request<any>('/api/workflow/jobs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  resumeWorkflowJob: (jobId: string, context_updates: Record<string, unknown> = {}) =>
+    request<any>(`/api/workflow/jobs/${encodeURIComponent(jobId)}/resume`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ context_updates }),
+    }),
+  approveWorkflowGate: (
+    jobId: string,
+    body: {
+      approve_draft_cases?: boolean
+      authorize_device?: boolean
+      device_udid?: string
+      app_build_path?: string
+      resume?: boolean
+    },
+  ) =>
+    request<any>(`/api/workflow/jobs/${encodeURIComponent(jobId)}/approve-gate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  cancelWorkflowJob: (jobId: string) =>
+    request<any>(`/api/workflow/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }),
   knowledge: (params: { q?: string; scope?: string; category?: string; limit?: number; offset?: number } = {}) => {
     const q = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => {

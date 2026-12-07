@@ -3,21 +3,21 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "Source Sans 3", "Segoe UI", sans-serif;
-  --font-display: "Manrope", "Segoe UI", sans-serif;
-  --color-navy-950: #06101f;
-  --color-navy-900: #0b1f3a;
-  --color-navy-800: #123056;
-  --color-navy-700: #1a3f6d;
-  --color-accent: #2f6fed;
-  --color-pass: #0a7a3e;
-  --color-fail: #b42318;
-  --color-blocked: #b54708;
-  --color-skipped: #667085;
+  --font-sans: "Inter", "Source Sans 3", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-display: "Manrope", "Inter", "Segoe UI", system-ui, sans-serif;
+  --color-navy-950: #071120;
+  --color-navy-900: #0b192e;
+  --color-navy-800: #132744;
+  --color-navy-700: #1c385f;
+  --color-accent: #2563eb;
+  --color-pass: #057a55;
+  --color-fail: #c81e1e;
+  --color-blocked: #b45309;
+  --color-skipped: #64748b;
   --color-surface: #ffffff;
-  --color-muted: #667085;
-  --color-border: #d7e0ec;
-  --color-bg: #f4f7fb;
+  --color-muted: #64748b;
+  --color-border: #e2e8f0;
+  --color-bg: #f6f8fc;
 }
 
 :root {
@@ -25,15 +25,16 @@
   font-family: var(--font-sans);
   background: var(--color-bg);
   color: var(--color-navy-950);
+  -webkit-font-smoothing: antialiased;
 }
 
 .dark {
   color-scheme: dark;
-  --color-surface: #0f1a2b;
-  --color-bg: #070e1a;
-  --color-border: #243247;
-  --color-muted: #98a2b3;
-  color: #e8eef7;
+  --color-surface: #0f1b2e;
+  --color-bg: #08101d;
+  --color-border: #1e2f47;
+  --color-muted: #94a3b8;
+  color: #e2e8f0;
   background: var(--color-bg);
 }
 
@@ -45,8 +46,14 @@ body {
   margin: 0;
   min-height: 100vh;
   background:
-    radial-gradient(1200px 500px at 10% -10%, rgba(47, 111, 237, 0.08), transparent 60%),
-    radial-gradient(900px 400px at 90% 0%, rgba(11, 31, 58, 0.06), transparent 55%),
+    radial-gradient(1100px 460px at 8% -8%, rgba(37, 99, 235, 0.06), transparent 60%),
+    radial-gradient(820px 380px at 94% 0%, rgba(15, 23, 42, 0.05), transparent 55%),
+    var(--color-bg);
+}
+
+.dark body {
+  background:
+    radial-gradient(1100px 460px at 8% -8%, rgba(37, 99, 235, 0.12), transparent 60%),
     var(--color-bg);
 }
 
@@ -54,12 +61,24 @@ body {
   min-height: 100vh;
 }
 
+button,
+a,
+input,
+select,
+textarea {
+  outline-offset: 2px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+}
+
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-thumb {
-  background: #b7c5d8;
+  background: #cbd5e1;
   border-radius: 999px;
 }
 .dark ::-webkit-scrollbar-thumb {

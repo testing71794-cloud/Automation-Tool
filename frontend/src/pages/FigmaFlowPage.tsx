@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
+import { useNavigate, useSearchParams } from 'react-router-dom'
+import { DfdNavigationSection } from '@/components/DfdNavigationSection'
 import {
   api,
   type FigmaConfig,
@@ -16,6 +19,7 @@ import { useProject } from '@/lib/project'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
+import { AlertBanner, KpiCard, LoadingSkeleton, PageHeader } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
 
 function parseCaseIds(raw?: string | null): string[] {
@@ -94,11 +98,17 @@ function downloadJson(filename: string, data: unknown) {
 
 export function FigmaFlowPage() {
   const { project } = useProject()
+  const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
+  const dfdFocus = searchParams.get('section') === 'dfd'
   const [versions, setVersions] = useState<FigmaVersion[]>([])
   const [screens, setScreens] = useState<ScreenRow[]>([])
   const [screenTotal, setScreenTotal] = useState(0)
   const [flows, setFlows] = useState<NavFlow[]>([])
   const [flowGraph, setFlowGraph] = useState<NavFlowGraph | null>(null)
+  const [navDiag, setNavDiag] = useState<any | null>(null)
+  const [showNavImport, setShowNavImport] = useState(false)
+  const [navImportText, setNavImportText] = useState('')
   const [flowGraphSearch, setFlowGraphSearch] = useState('')
   const [flowGraphZoom, setFlowGraphZoom] = useState(1)
   const [config, setConfig] = useState<FigmaConfig | null>(null)
@@ -145,19 +155,21 @@ export function FigmaFlowPage() {
     setLoading(true)
     setError(null)
     try {
-      const [v, s, f, graph, cfg, connDry] = await Promise.all([
+      const [v, s, f, graph, cfg, connDry, diag] = await Promise.all([
         api.figmaVersions(),
         api.screens({ q: search || undefined, limit: 500 }),
         api.navFlows(),
         api.navFlowGraph(),
         api.figmaConfig(),
         api.figmaConnectionStatus(false),
+        api.navFlowDiagnostics().catch(() => null),
       ])
       setVersions(v)
       setScreens(s.items)
       setScreenTotal(s.total)
       setFlows(f)
       setFlowGraph(graph)
+      setNavDiag(diag)
       setConfig(cfg)
       setFigmaConn(connDry)
       setFigmaUrl((prev) => prev || cfg.figma_file_url || cfg.figma_file_key || '')
@@ -212,7 +224,7 @@ export function FigmaFlowPage() {
       setScreenPreview(detail)
       setElements(detail.elements)
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setElementsLoading(false)
     }
@@ -224,6 +236,7 @@ export function FigmaFlowPage() {
   const saveConfig = async () => {
     setBusy('config')
     setMessage(null)
+    setError(null)
     try {
       const cfg = await api.updateFigmaConfig({
         figma_file_url: figmaUrl.trim() || null,
@@ -236,7 +249,7 @@ export function FigmaFlowPage() {
           : 'Saved Figma URL (no file_key parsed — paste a full Figma file/design URL).',
       )
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -250,6 +263,7 @@ export function FigmaFlowPage() {
     }
     setBusy('token')
     setMessage(null)
+    setError(null)
     try {
       const cfg = await api.updateFigmaConfig({ figma_access_token: value })
       setConfig(cfg)
@@ -260,7 +274,7 @@ export function FigmaFlowPage() {
           : 'Figma token saved · 90-day validity started',
       )
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -269,6 +283,7 @@ export function FigmaFlowPage() {
   const testFigmaConnection = async () => {
     setBusy('connection')
     setMessage(null)
+    setError(null)
     setConnectionTest(null)
     try {
       const dry = await api.figmaConnectionStatus(false)
@@ -286,7 +301,7 @@ export function FigmaFlowPage() {
         setMessage(String(dry.message || 'Dry validation OK'))
       }
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -295,6 +310,7 @@ export function FigmaFlowPage() {
   const clearToken = async () => {
     setBusy('token')
     setMessage(null)
+    setError(null)
     setConnectionTest(null)
     try {
       const cfg = await api.updateFigmaConfig({ clear_token: true })
@@ -302,7 +318,7 @@ export function FigmaFlowPage() {
       setFigmaToken('')
       setMessage('Figma token removed from project config.')
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -311,6 +327,7 @@ export function FigmaFlowPage() {
   const onFetch = async () => {
     setBusy('fetch')
     setMessage(null)
+    setError(null)
     try {
       if (figmaUrl.trim()) {
         await api.updateFigmaConfig({ figma_file_url: figmaUrl.trim() })
@@ -330,7 +347,7 @@ export function FigmaFlowPage() {
       setMessage(String(result.message || JSON.stringify(result)) + ds + rlHint)
       await load()
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -339,6 +356,7 @@ export function FigmaFlowPage() {
   const onCheckChanges = async () => {
     setBusy('check')
     setMessage(null)
+    setError(null)
     try {
       const result = await api.checkFigmaChanges({ compare_to: 'last_export' })
       const diff = (result.diff || {}) as Record<string, number>
@@ -349,7 +367,7 @@ export function FigmaFlowPage() {
             : ''),
       )
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -358,12 +376,26 @@ export function FigmaFlowPage() {
   const onIngest = async () => {
     setBusy('ingest')
     setMessage(null)
+    setError(null)
     try {
-      const result = await api.ingestFigma({ seed_nav_flows: true })
+      let result
+      try {
+        result = await api.ingestFigma({ seed_nav_flows: true })
+      } catch (e: unknown) {
+        const status = (e as { status?: number })?.status
+        if (
+          status !== 409 ||
+          !window.confirm(
+            `${errText(e)}\n\nLoad the shared legacy Figma source into this project anyway?`,
+          )
+        )
+          throw e
+        result = await api.ingestFigma({ seed_nav_flows: true, allow_global_legacy: true })
+      }
       setMessage(result.message)
       await load()
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -372,12 +404,51 @@ export function FigmaFlowPage() {
   const onSeed = async () => {
     setBusy('seed')
     setMessage(null)
+    setError(null)
     try {
       const result = await api.seedNavFlows()
       setMessage(result.message)
       await load()
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const onRebuildNav = async () => {
+    setBusy('rebuild-nav')
+    setMessage(null)
+    setError(null)
+    try {
+      const result = await api.rebuildNavFlows()
+      setMessage(result.message || `Rebuilt navigation: ${result.resolved_edges ?? 0} resolved`)
+      await load()
+    } catch (e: unknown) {
+      setError(errText(e))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const onClarifyNav = async (flowId: number, fromScreenId: number | null | undefined, toScreenId: number, locatorId?: string | null) => {
+    if (!toScreenId) return
+    const fallbackFrom = fromScreenId || screens.find((s) => s.id !== toScreenId)?.id
+    if (!fallbackFrom) return
+    setBusy('clarify-nav')
+    setMessage(null)
+    setError(null)
+    try {
+      await api.clarifyNavFlow({
+        flow_id: flowId,
+        from_screen_id: fallbackFrom,
+        to_screen_id: toScreenId,
+        trigger_locator: locatorId || undefined,
+      })
+      setMessage(`Clarified navigation connection #${flowId}`)
+      await load()
+    } catch (e: unknown) {
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -386,6 +457,7 @@ export function FigmaFlowPage() {
   const onDiscover = async () => {
     setBusy('discover')
     setMessage(null)
+    setError(null)
     try {
       const result = await api.discoverLocators({})
       const before = (result.before || {}) as Record<string, number>
@@ -396,7 +468,7 @@ export function FigmaFlowPage() {
       )
       await load()
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -405,13 +477,14 @@ export function FigmaFlowPage() {
   const onGeneratePreview = async () => {
     setBusy('generate')
     setMessage(null)
+    setError(null)
     setPreview(null)
     try {
       const result = await api.generateTestCases({ dry_run: true, limit: 50 })
       setPreview(result)
       setMessage(String(result.message || `Dry-run preview: ${result.candidate_count ?? 0} candidates`))
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -434,6 +507,7 @@ export function FigmaFlowPage() {
     }
     setBusy('convert-preview')
     setMessage(null)
+    setError(null)
     setConvertPreview(null)
     setCoverageFocus(null)
     try {
@@ -445,7 +519,7 @@ export function FigmaFlowPage() {
       setConvertPreview(result)
       setMessage(String(result.message || `Convert preview: ${result.candidate_count ?? 0} candidates`))
     } catch (e: unknown) {
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -500,7 +574,7 @@ export function FigmaFlowPage() {
     } catch (e: unknown) {
       current = { ...current, status: 'failed', error: errText(e), finishedAt: new Date().toISOString() }
       setConvertJob(current)
-      setMessage(errText(e))
+      setError(errText(e))
     } finally {
       setBusy(null)
     }
@@ -583,7 +657,7 @@ export function FigmaFlowPage() {
       } catch (e: unknown) {
         stopPoll()
         setBusy(null)
-        setMessage(errText(e))
+        setError(errText(e))
       }
     }, 1200)
   }
@@ -591,6 +665,7 @@ export function FigmaFlowPage() {
   const onPipeline = async (resume = false) => {
     setBusy('pipeline')
     setMessage(null)
+    setError(null)
     try {
       const job = await api.runFigmaPipeline({
         include_generate_dry_run: true,
@@ -603,7 +678,7 @@ export function FigmaFlowPage() {
       else setBusy(null)
     } catch (e: unknown) {
       setBusy(null)
-      setMessage(errText(e))
+      setError(errText(e))
     }
   }
 
@@ -649,55 +724,239 @@ export function FigmaFlowPage() {
   }, [flowGraph, flowGraphSearch, graphNodeById, screenById])
 
   if (loading && !versions.length && !screens.length && !flows.length) {
-    return <div className="text-muted">Loading Figma & Flow…</div>
-  }
-
-  if (error && !versions.length && !screens.length && !flows.length) {
     return (
-      <div className="space-y-3">
-        <div className="text-fail">{error}</div>
-        <Button variant="secondary" onClick={() => load()}>
-          Retry
-        </Button>
+      <div className="space-y-6">
+        <PageHeader title="Figma & Flow" subtitle="Loading Figma screens, elements, and navigation graph…" />
+        <LoadingSkeleton rows={6} />
       </div>
     )
   }
 
+  if (error && !versions.length && !screens.length && !flows.length) {
+    return (
+      <div className="space-y-4">
+        <PageHeader title="Figma & Flow" subtitle="Figma design inventory and prototype navigation graph." />
+        <AlertBanner
+          tone="error"
+          title="Unable to load Figma data"
+          message={error}
+          action={
+            <Button size="sm" variant="secondary" onClick={() => load()}>
+              Retry
+            </Button>
+          }
+        />
+      </div>
+    )
+  }
+
+  const resolvedFlowCount = flows.filter((f) => f.from_screen_id != null && f.to_screen_id != null).length
+  const unresolvedFlowCount = Math.max(0, flows.length - resolvedFlowCount)
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div>
-          <h1 className="font-display text-xl font-bold">Figma & Flow</h1>
-          <p className="text-sm text-muted">
-            ZERO-AI Figma inventory and previews (archived export / API only — connections never inferred).
-            Pipeline and dry-run for{' '}
-            <span className="font-semibold text-foreground">{project?.name}</span>
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" onClick={() => load()} disabled={!!busy || loading}>
-            Refresh
-          </Button>
-          <Button onClick={() => onPipeline(false)} disabled={!!busy}>
-            {busy === 'pipeline' ? 'Pipeline…' : 'Run End-to-End Pipeline'}
-          </Button>
-        </div>
+      <PageHeader
+        title="Figma & Flow"
+        subtitle={
+          <>
+            Deterministic Figma inventory, screen previews, and prototype navigation graph for{' '}
+            <span className="font-semibold text-navy-950 dark:text-white">{project?.name}</span> · connections are
+            extracted strictly from Figma data and explicit QA clarifications.
+          </>
+        }
+        badge={
+          config?.token_configured ? (
+            <Badge className="bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-200 dark:border-emerald-900">
+              Token Configured
+            </Badge>
+          ) : (
+            <Badge className="bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/50 dark:text-amber-200">
+              Token Not Set
+            </Badge>
+          )
+        }
+        actions={
+          <>
+            <Button size="sm" variant="secondary" onClick={() => load()} disabled={!!busy || loading}>
+              Refresh
+            </Button>
+            <Button size="sm" variant="accent" onClick={() => onPipeline(false)} disabled={!!busy}>
+              {busy === 'pipeline' ? 'Running Pipeline…' : 'Run End-to-End Pipeline'}
+            </Button>
+            <ClearModuleDataButton module="figma_flow" />
+          </>
+        }
+      />
+
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+        <KpiCard label="Extracted Screens" value={screenTotal} hint={`${screens.length} loaded in workspace`} />
+        <KpiCard
+          label="Resolved Nav Flows"
+          value={resolvedFlowCount}
+          hint={`of ${flows.length} total prototype flows`}
+          tone={resolvedFlowCount > 0 ? 'pass' : 'default'}
+        />
+        <KpiCard
+          label="Unresolved Flows"
+          value={unresolvedFlowCount}
+          hint={unresolvedFlowCount > 0 ? 'Needs destination clarification' : 'All flows resolved'}
+          tone={unresolvedFlowCount > 0 ? 'blocked' : 'pass'}
+        />
+        <KpiCard label="Figma Snapshots" value={versions.length} hint="Tracked version history" />
+        <KpiCard
+          label="Graph Edges"
+          value={flowGraph?.edges?.length ?? 0}
+          hint={`${flowGraph?.nodes?.length ?? 0} graph nodes`}
+          tone="accent"
+        />
       </div>
 
       {message && (
-        <div
-          className={cn(
-            'rounded-lg border px-3 py-2 text-sm',
-            /not found|error|failed|blocked|pause/i.test(message)
-              ? 'border-fail/30 bg-fail/5 text-fail'
-              : 'border-accent/25 bg-accent/5 text-navy-900 dark:text-slate-100',
-          )}
-        >
-          {message}
-        </div>
+        <AlertBanner
+          tone={/not found|error|failed|blocked|pause/i.test(message) ? 'warning' : 'info'}
+          message={message}
+        />
       )}
-      {error && (
-        <div className="rounded-lg border border-fail/30 bg-fail/5 px-3 py-2 text-sm text-fail">{error}</div>
+      {error && <AlertBanner tone="error" message={error} />}
+
+      <DfdNavigationSection key={project?.id ?? 0} highlight={dfdFocus} />
+
+      {/* Navigation Diagnostics Panel (§2.4) */}
+      {navDiag?.counts && (
+        <section className="rounded-xl border border-border bg-surface overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 bg-slate-50/50 dark:bg-slate-900/30">
+            <div>
+              <h2 className="font-display text-sm font-semibold">Navigation Diagnostics</h2>
+              <p className="text-xs text-muted">{navDiag.source_note}</p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!!busy}
+                onClick={async () => {
+                  setBusy('nav-rebuild')
+                  try {
+                    const res = await api.rebuildNavFlows()
+                    setMessage(
+                      `Navigation refreshed: ${res.resolved_edges ?? 0} resolved edge(s), ${res.unresolved ?? 0} unresolved.`,
+                    )
+                    await load()
+                  } catch (e: unknown) {
+                    setError(errText(e))
+                  } finally {
+                    setBusy(null)
+                  }
+                }}
+              >
+                {busy === 'nav-rebuild' ? 'Resolving…' : 'Resolve / Refresh Navigation'}
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!!busy}
+                onClick={async () => {
+                  setBusy('nav-approve')
+                  try {
+                    const res = await api.approveNavFlows({ approve_all_resolved: true })
+                    setMessage(res.message)
+                    await load()
+                  } catch (e: unknown) {
+                    setError(errText(e))
+                  } finally {
+                    setBusy(null)
+                  }
+                }}
+              >
+                Approve Navigation
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => setShowNavImport((v) => !v)}>
+                Import Navigation Mapping
+              </Button>
+              <Button
+                size="sm"
+                variant="accent"
+                disabled={!!busy}
+                onClick={async () => {
+                  setBusy('ask-qa')
+                  try {
+                    await api.syncClarifications()
+                    navigate('/clarifications')
+                  } catch (e: unknown) {
+                    setError(errText(e))
+                  } finally {
+                    setBusy(null)
+                  }
+                }}
+              >
+                Ask QA ({navDiag.counts.pending_qa_clarifications ?? 0} open)
+              </Button>
+              <a
+                href={withProject('/api/nav-flows/report/download')}
+                className="inline-flex h-8 items-center rounded-lg border border-border bg-surface px-3 text-xs font-medium text-accent hover:border-accent/60"
+              >
+                Download Navigation Report
+              </a>
+            </div>
+          </div>
+          <div className="p-4 space-y-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 text-xs">
+              {[
+                { k: 'Raw Interactions', v: navDiag.counts.total_raw_interactions },
+                { k: 'Valid Edges', v: navDiag.counts.valid_navigation_edges },
+                { k: 'Prototype Edges', v: navDiag.counts.prototype_edges },
+                { k: 'Doc-Only', v: navDiag.counts.documentation_only_connections },
+                { k: 'Missing Dests', v: navDiag.counts.missing_destination_nodes },
+                { k: 'Unsupported', v: navDiag.counts.unsupported_interactions },
+                { k: 'Duplicates', v: navDiag.counts.duplicate_connections },
+                { k: 'Unresolved', v: navDiag.counts.unresolved_transitions },
+              ].map((stat) => (
+                <div key={stat.k} className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 px-2.5 py-2">
+                  <div className="text-[10px] uppercase text-muted truncate">{stat.k}</div>
+                  <div className="font-display text-base font-bold tabular-nums mt-0.5">{stat.v ?? 0}</div>
+                </div>
+              ))}
+            </div>
+            {showNavImport && (
+              <div className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 space-y-2 text-xs">
+                <div className="font-semibold">Optional Figma Plugin / JSON Navigation Mapping Import</div>
+                <textarea
+                  className="w-full h-24 rounded border border-border bg-surface p-2 font-mono text-xs"
+                  placeholder='[{"from_screen":"Screen/Onboarding","to_screen":"Screen/Login","trigger_locator":"tid:onboarding_skip_btn","action":"tap"}]'
+                  value={navImportText}
+                  onChange={(e) => setNavImportText(e.target.value)}
+                />
+                <div className="flex justify-end gap-2">
+                  <Button size="sm" variant="ghost" onClick={() => setShowNavImport(false)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={!navImportText.trim() || !!busy}
+                    onClick={async () => {
+                      setBusy('nav-import')
+                      try {
+                        const parsed = JSON.parse(navImportText)
+                        const edges = Array.isArray(parsed) ? parsed : parsed.edges || []
+                        const res = await api.importNavMapping({ edges })
+                        setMessage(res.message)
+                        setNavImportText('')
+                        setShowNavImport(false)
+                        await load()
+                      } catch (e: unknown) {
+                        setError(`Import failed: ${errText(e)}`)
+                      } finally {
+                        setBusy(null)
+                      }
+                    }}
+                  >
+                    Import Edges
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
       )}
 
       <section className="rounded-xl border border-border bg-surface">
@@ -1412,18 +1671,46 @@ export function FigmaFlowPage() {
             </div>
             {(flowGraph.unresolved_connections?.length ?? 0) > 0 ? (
               <div className="border-t border-border px-4 py-3 space-y-2">
-                <div className="text-sm font-medium text-amber-700 dark:text-amber-400">
-                  Clarification required — {flowGraph.unresolved_connections!.length} unresolved
-                  connection(s) (not invented)
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-sm font-medium text-amber-700 dark:text-amber-400">
+                    Clarification required — {flowGraph.unresolved_connections!.length} unresolved
+                    connection(s) (not invented)
+                  </div>
+                  <Button size="sm" variant="secondary" disabled={!!busy} onClick={onRebuildNav}>
+                    {busy === 'rebuild-nav' ? 'Rebuilding…' : 'Rebuild Nav from Figma'}
+                  </Button>
                 </div>
-                <ul className="max-h-40 overflow-auto space-y-1 text-xs text-muted">
+                <ul className="max-h-56 overflow-auto space-y-1.5 text-xs text-muted">
                   {flowGraph.unresolved_connections!.slice(0, 40).map((u) => (
-                    <li key={u.id} className="font-mono">
-                      {u.flow_key}
-                      {u.kind ? ` · ${u.kind}` : ''}
-                      {u.locator_id ? ` · ${u.locator_id}` : ''}
-                      {' — '}
-                      {u.message || 'Missing source/destination screen'}
+                    <li key={u.id} className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 pb-1">
+                      <span className="font-mono">
+                        {u.flow_key}
+                        {u.kind ? ` · ${u.kind}` : ''}
+                        {u.locator_id ? ` · ${u.locator_id}` : ''}
+                        {' — '}
+                        {u.message || 'Missing source/destination screen'}
+                      </span>
+                      {screens.length >= 2 && (
+                        <select
+                          aria-label={`Clarify destination for ${u.flow_key}`}
+                          className="h-7 rounded border border-border bg-surface px-2 text-xs text-foreground"
+                          defaultValue=""
+                          disabled={!!busy}
+                          onChange={(e) => {
+                            const dst = Number(e.target.value)
+                            if (dst) onClarifyNav(u.id, u.from_screen_id, dst, u.locator_id)
+                          }}
+                        >
+                          <option value="">Clarify destination…</option>
+                          {screens
+                            .filter((s) => s.id !== u.from_screen_id)
+                            .map((s) => (
+                              <option key={s.id} value={s.id}>
+                                → {s.name || s.screen_code}
+                              </option>
+                            ))}
+                        </select>
+                      )}
                     </li>
                   ))}
                 </ul>
@@ -1437,11 +1724,16 @@ export function FigmaFlowPage() {
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
           <div>
             <h2 className="font-display font-semibold">Nav flows</h2>
-            <p className="text-xs text-muted">{flows.length} flow(s) · seeded from DFD map when available</p>
+            <p className="text-xs text-muted">{flows.length} flow(s) · prioritized from Figma reactions/maps &amp; DFD</p>
           </div>
-          <Button variant="secondary" onClick={onSeed} disabled={!!busy}>
-            {busy === 'seed' ? 'Seeding…' : 'Seed from DFD'}
-          </Button>
+          <div className="flex gap-2">
+            <Button variant="secondary" onClick={onRebuildNav} disabled={!!busy}>
+              {busy === 'rebuild-nav' ? 'Rebuilding…' : 'Rebuild from Figma'}
+            </Button>
+            <Button variant="secondary" onClick={onSeed} disabled={!!busy}>
+              {busy === 'seed' ? 'Seeding…' : 'Seed from DFD'}
+            </Button>
+          </div>
         </div>
         {flows.length === 0 ? (
           <div className="px-4 py-8 text-sm text-muted">

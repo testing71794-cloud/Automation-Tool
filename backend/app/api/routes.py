@@ -27,12 +27,14 @@ from app.models import (
     TestCase,
 )
 from app.schemas import (
+    ClearModuleDataRequest,
     DashboardStats,
     DeviceInfo,
     ElementCheckOut,
     ElementOut,
     ExecutionOut,
     ExecutionResultOut,
+    ExecutionRetryRequest,
     ExecutionStartRequest,
     GenerationReportOut,
     FigmaCheckChangesRequest,
@@ -49,6 +51,8 @@ from app.schemas import (
     KnowledgeRecordCreate,
     KnowledgeRecordOut,
     KnowledgeRecordUpdate,
+    LocatorBulkVerifyRequest,
+    LocatorConflictResolveRequest,
     LocatorCreate,
     LocatorDiscoverRequest,
     LocatorImportRequest,
@@ -57,6 +61,7 @@ from app.schemas import (
     LocatorRecoverySuggestResponse,
     LocatorUpdate,
     NavFlowCreate,
+    NavFlowClarifyRequest,
     NavFlowGraphOut,
     NavFlowOut,
     OrchestratorJobOut,
@@ -70,17 +75,23 @@ from app.schemas import (
     RequirementMatrixOut,
     ProjectCreate,
     ProjectOut,
+    ProjectUpdate,
     ScreenOut,
     ScreenPreviewOut,
+    ScriptAdapterStartRequest,
     ScriptGenerateRequest,
     ScriptOut,
     ScriptUpdateRequest,
+    TestCaseApproveRequest,
     TestCaseGenerateRequest,
     TestCaseGenerateResult,
     TestCaseOut,
     TestCaseUpdate,
     TraceabilityMatrixOut,
     VerifyLocatorRequest,
+    WorkflowGateApproveRequest,
+    WorkflowJobResumeRequest,
+    WorkflowJobStartRequest,
 )
 from app.services.dashboard_cache import get_dashboard_stats, invalidate_dashboard_cache
 from app.services.generation_report import build_generation_report, write_generation_report_workbook
@@ -114,10 +125,25 @@ from app.services.figma_client import (
     update_project_figma_config,
 )
 from app.services.worker_registry import list_workers
-from app.services.figma_ingest import create_figma_version, ingest_figma_export, list_figma_versions
+from app.services.figma_ingest import (
+    GlobalLegacySourceRequired,
+    create_figma_version,
+    ingest_figma_export,
+    list_figma_versions,
+)
 from app.services.figma_previews import build_screen_preview, enrich_element_previews
 from app.services.locator_coverage import build_locator_coverage
 from app.services.locator_discovery import discover_and_map
+from app.services.locator_management import (
+    bulk_verify_locators,
+    detect_locator_conflicts,
+    discover_missing_locators,
+    list_locator_evidence,
+    locator_tier,
+    record_locator_evidence,
+    resolve_locator_conflict,
+    summarize_locator_tiers,
+)
 from app.services.locator_recovery import suggest_recovery_candidates
 from app.services.executor import get_progress, request_cancel, start_execution, subscribe_logs
 from app.services.importer import import_suite_bytes
@@ -128,12 +154,27 @@ from app.services.knowledge import (
 )
 from app.services.nav_flows import (
     build_nav_flow_graph,
+    clarify_nav_flow,
     create_nav_flow,
+    documented_paths,
     get_nav_flow,
     list_nav_flows,
+    rebuild_nav_flows_from_latest_figma,
     seed_nav_flows_from_dfd_map,
 )
-from app.services.pipeline_jobs import get_pipeline_job, list_pipeline_jobs, start_pipeline_job
+from app.services.pipeline_jobs import (
+    DuplicateWorkflowJobError,
+    WORKFLOW_STAGES,
+    approve_workflow_gate,
+    cancel_workflow_job,
+    get_pipeline_job,
+    get_workflow_job,
+    list_pipeline_jobs,
+    list_workflow_jobs,
+    resume_workflow_job,
+    start_pipeline_job,
+    start_workflow_job,
+)
 from app.services.runtime_orchestrator import (
     cancel_orchestration_job,
     get_orchestration_job,
@@ -146,18 +187,33 @@ from app.services.projects import (
     create_project,
     project_counts,
     resolve_project,
+    update_project,
 )
 from app.services.script_generator import (
     generate_scripts,
     read_script_content,
     update_script_content,
 )
+from app.services.script_execution_adapter import (
+    get_adapter_progress,
+    list_project_app_builds,
+    retry_failed_execution,
+    save_project_app_build,
+    start_script_adapter_execution,
+)
 from app.services.test_case_export import MASTER_SPEC_EXCEL_COLUMNS, write_test_cases_workbook
-from app.services.test_generator import generate_test_cases
+from app.services.test_generator import approve_test_cases, generate_test_cases
 from app.automation.session import SessionRequest, session_manager
 from app.auth.deps import enforce_route_auth, get_current_user
-from app.auth.service import accessible_project_ids, is_platform_admin
+from app.auth.service import accessible_project_ids, is_platform_admin, user_can
 from app.models import User
+from app.services.project_data_clear import (
+    MODULE_DESCRIPTIONS,
+    UnknownModule,
+    clear_module_data,
+    find_active_job,
+    preview_module_clear,
+)
 
 router = APIRouter(dependencies=[Depends(enforce_route_auth)])
 
@@ -269,6 +325,119 @@ def set_active_project(project_id: int, db: Session = Depends(get_db)) -> Projec
         raise HTTPException(404, f"Project {project_id} not found") from exc
     invalidate_dashboard_cache(project_id)
     return _project_out(db, project)
+
+
+@router.patch("/projects/{project_id}", response_model=ProjectOut)
+def patch_project_route(
+    project_id: int,
+    payload: ProjectUpdate,
+    db: Session = Depends(get_db),
+) -> ProjectOut:
+    """Update project metadata or archive/unarchive a project without deleting records."""
+    try:
+        project = update_project(db, project_id, **payload.model_dump(exclude_unset=True))
+    except ProjectNotFound as exc:
+        raise HTTPException(404, f"Project {project_id} not found") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    invalidate_dashboard_cache(project.id)
+    return _project_out(db, project)
+
+
+def _clear_data_project(db: Session, user: User, project_id: int) -> Project:
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(404, f"Project {project_id} not found")
+    if not user_can(db, user, "projects:clear_data", project_id=project_id):
+        raise HTTPException(403, "Only administrators or the project QA lead can clear project data")
+    return project
+
+
+@router.get("/projects/{project_id}/clear-module-data/preview")
+def preview_clear_module_data(
+    project_id: int,
+    module: str = Query(...),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    _clear_data_project(db, user, project_id)
+    try:
+        counts = preview_module_clear(db, project_id, module)
+    except UnknownModule as exc:
+        raise HTTPException(400, str(exc)) from exc
+    active = find_active_job(db, project_id)
+    return {
+        "project_id": project_id,
+        "module": module,
+        "description": MODULE_DESCRIPTIONS[module],
+        "counts": counts,
+        "active_job": {"table": active.table, "job_id": active.job_id} if active else None,
+    }
+
+
+@router.post("/projects/{project_id}/clear-module-data")
+def clear_module_data_route(
+    project_id: int,
+    payload: ClearModuleDataRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Delete one module's non-Figma data for a single project (Figma source data is always kept)."""
+    _clear_data_project(db, user, project_id)
+    if payload.confirm != "CLEAR":
+        raise HTTPException(400, "Type CLEAR to confirm")
+    active = find_active_job(db, project_id)
+    if active:
+        raise HTTPException(
+            409,
+            {
+                "message": f"A job is running for this project ({active.table} {active.job_id}); wait for it to finish or cancel it first.",
+                "job_id": active.job_id,
+                "table": active.table,
+            },
+        )
+    try:
+        summary = clear_module_data(db, project_id, payload.module)
+    except UnknownModule as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return summary.as_dict()
+
+
+@router.get("/system/database-health")
+def get_database_health(db: Session = Depends(get_db)) -> dict[str, Any]:
+    """Read-only database health & PostgreSQL readiness snapshot for Settings & Admin."""
+    from sqlalchemy import inspect as sa_inspect, text
+    from app.database import engine
+    from app.migrations import SCHEMA_VERSION, compile_postgresql_ddl
+
+    insp = sa_inspect(engine)
+    tables = sorted(insp.get_table_names())
+    dialect = engine.dialect.name
+    fk_ok = True
+    integrity = "ok"
+    if dialect == "sqlite":
+        fk_ok = len(db.execute(text("PRAGMA foreign_key_check")).fetchall()) == 0
+        row = db.execute(text("PRAGMA quick_check")).fetchone()
+        integrity = str(row[0]) if row else "unknown"
+    backups = (
+        sorted(settings.backups_dir.glob("*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if settings.backups_dir.is_dir()
+        else []
+    )
+    pg_ddl = compile_postgresql_ddl()
+    return {
+        "dialect": dialect,
+        "schema_version": SCHEMA_VERSION,
+        "table_count": len(tables),
+        "tables": tables,
+        "foreign_keys_ok": fk_ok,
+        "integrity": integrity,
+        "backup_count": len(backups),
+        "latest_backup": backups[0].name if backups else None,
+        "postgresql_ddl_ready": len(pg_ddl) >= 20,
+        "postgresql_ddl_statements": len(pg_ddl),
+        "project_count": int(db.scalar(select(func.count()).select_from(Project)) or 0),
+    }
 
 
 @router.get("/dashboard", response_model=DashboardStats)
@@ -546,6 +715,83 @@ def generate_test_case_drafts(
     return result
 
 
+@router.post("/test-cases/approve")
+def post_approve_test_cases(
+    payload: TestCaseApproveRequest,
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Approve, reject, or reset test cases while preserving existing IDs and content."""
+    if payload.admin_override_nav_path:
+        from app.auth.service import is_platform_admin
+
+        if not is_platform_admin(user, db):
+            raise HTTPException(403, "NAV-PATH-001 approval override is restricted to platform administrators")
+    try:
+        result = approve_test_cases(
+            db,
+            project.id,
+            case_ids=payload.case_ids or None,
+            approve_all_drafts=payload.approve_all_drafts,
+            status=payload.status,
+            user_email=user.email,
+            admin_override_nav_path=payload.admin_override_nav_path,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    invalidate_dashboard_cache(project.id)
+    return result
+
+
+@router.get("/test-cases/nav-path/audit")
+def get_nav_path_audit(
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """NAV-PATH-001 read-only audit: complete / incomplete / blocked-by-QA per case (no writes)."""
+    from app.services.navigation_completeness import audit_nav_paths
+
+    return audit_nav_paths(db, project.id, platform=platform)
+
+
+@router.post("/test-cases/nav-path/apply")
+def post_nav_path_apply(
+    payload: dict[str, Any] | None = None,
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """NAV-PATH-001: correct incomplete cases, flag blocked-by-QA cases, regenerate corrected scripts."""
+    from app.services.navigation_completeness import apply_nav_path_rule
+
+    body = payload or {}
+    return apply_nav_path_rule(
+        db,
+        project.id,
+        case_ids=body.get("case_ids") or None,
+        platform=str(body.get("platform") or "android"),
+        regenerate_scripts=bool(body.get("regenerate_scripts", True)),
+        actor=user.email,
+    )
+
+
+@router.get("/test-cases/{case_id}/nav-path")
+def get_case_nav_path(
+    case_id: str,
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.navigation_completeness import validate_case_by_id
+
+    res = validate_case_by_id(db, project.id, case_id, platform=platform)
+    if res is None:
+        raise HTTPException(404, "Test case not found")
+    return res
+
+
 @router.get("/test-cases/{case_id}", response_model=TestCaseOut)
 def get_test_case(
     case_id: str, project: Project = Depends(current_project), db: Session = Depends(get_db)
@@ -626,13 +872,149 @@ def list_locators(
     rows = list(
         db.scalars(query.order_by(Locator.case_id, Locator.element_key).offset((page - 1) * page_size).limit(page_size)).all()
     )
-    coverage = build_locator_coverage(db, project.id)
+    coverage = build_locator_coverage(db, project.id, platform=platform or "android")
+    tiers = summarize_locator_tiers(db, project.id, platform=platform)
+    screens_by_id = {
+        s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project.id)).all()
+    }
+    items_out = []
+    for r in rows:
+        d = LocatorOut.model_validate(r).model_dump()
+        d["tier"] = locator_tier(r)
+        sc = screens_by_id.get(r.screen_id) if r.screen_id else None
+        d["screen_name"] = sc.name if sc else r.screen_state
+        d["figma_screen_node_id"] = r.figma_screen_node_id or (sc.figma_node_id if sc else None)
+        items_out.append(d)
     return {
         "project_id": project.id,
         "total": total,
-        "items": [LocatorOut.model_validate(r) for r in rows],
+        "items": items_out,
         "coverage": coverage,
+        "tier_summary": tiers,
     }
+
+
+@router.post("/locators/sync-figma")
+def post_sync_figma_locators(
+    payload: dict[str, Any] = Body(default_factory=dict),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Fetch/refresh authoritative locators strictly from Figma Screens & Elements with change tracking."""
+    from app.services.figma_locator_sync import sync_locators_strict_from_figma
+
+    platform = str(payload.get("platform") or "android")
+    return sync_locators_strict_from_figma(db, project.id, platform=platform)
+
+
+@router.get("/locators/differences")
+def get_locator_differences(
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Compare authoritative Figma locators against runtime Appium evidence and provenance rules."""
+    from app.services.figma_locator_sync import list_figma_vs_app_differences
+
+    return list_figma_vs_app_differences(db, project.id, platform=platform)
+
+
+@router.get("/locators/missing")
+def get_missing_locators(
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """List elements and test-case requirements missing active locators (deterministic hints only)."""
+    return discover_missing_locators(db, project.id, platform=platform)
+
+
+@router.get("/locators/conflicts")
+def get_locator_conflicts(
+    platform: str | None = None,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Detect duplicate locator values on the same screen and conflicting definitions for the same element."""
+    return detect_locator_conflicts(db, project.id, platform=platform)
+
+
+@router.post("/locators/conflicts/resolve")
+def post_resolve_locator_conflict(
+    payload: LocatorConflictResolveRequest,
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Keep canonical locator and deprecate conflicting rows with audit evidence."""
+    try:
+        result = resolve_locator_conflict(
+            db,
+            project.id,
+            keep_locator_id=payload.keep_locator_id,
+            deprecate_locator_ids=payload.deprecate_locator_ids,
+            strategy=payload.strategy,
+            value=payload.value,
+            notes=payload.notes,
+            user_email=user.email,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    invalidate_dashboard_cache(project.id)
+    return result
+
+
+@router.get("/locators/evidence")
+def get_all_locator_evidence(
+    locator_id: int | None = None,
+    limit: int = Query(100, ge=1, le=500),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    items = list_locator_evidence(db, project.id, locator_id=locator_id, limit=limit)
+    return {"project_id": project.id, "total": len(items), "items": items}
+
+
+@router.get("/locators/{locator_id}/evidence")
+def get_locator_evidence(
+    locator_id: int,
+    limit: int = Query(50, ge=1, le=200),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _scoped_locator(db, project, locator_id)
+    items = list_locator_evidence(db, project.id, locator_id=locator_id, limit=limit)
+    return {"project_id": project.id, "locator_id": locator_id, "total": len(items), "items": items}
+
+
+@router.post("/locators/verify-bulk")
+def post_bulk_verify_locators(
+    payload: LocatorBulkVerifyRequest,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Bulk verify locators (defaults to non-invasive dry_run=true unless authorize_device=true)."""
+    try:
+        result = bulk_verify_locators(
+            db,
+            project.id,
+            locator_ids=payload.locator_ids or None,
+            platform=payload.platform,
+            device_udid=payload.device_udid,
+            appium_url=payload.appium_url,
+            app_package=payload.app_package,
+            app_activity=payload.app_activity,
+            bundle_id=payload.bundle_id,
+            dry_run=payload.dry_run,
+            authorize_device=payload.authorize_device,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not result.get("dry_run"):
+        invalidate_dashboard_cache(project.id)
+    return result
 
 
 def _reject_manual_runtime_verified(status: str | None) -> None:
@@ -759,14 +1141,39 @@ def suggest_locator_recovery(
     except ET.ParseError as exc:
         raise HTTPException(400, f"Invalid hierarchy_xml: {exc}") from exc
     return LocatorRecoverySuggestResponse.model_validate(body)
+
+
+@router.post("/locators/capture-hierarchy")
+def capture_hierarchy(
+    payload: HierarchyCaptureRequest,
+    project: Project = Depends(current_project),
+) -> dict[str, Any]:
+    """Capture live Appium UI hierarchy + screenshot. Requires explicit authorize_device=True."""
+    _ = project
     if not payload.device_udid and payload.platform == "android":
-        devices = list_android_devices()
+        devices = list_android_devices(app_package=payload.app_package)
         connected = [d for d in devices if d.status == "connected"]
         if not connected:
-            raise HTTPException(400, "No connected Android device")
+            raise HTTPException(400, "No connected Android device detected via ADB.")
         udid = connected[0].udid
+        device_label = f"{connected[0].name or udid} ({udid})"
     else:
         udid = payload.device_udid or "configured-host"
+        device_label = udid
+
+    if not payload.authorize_device:
+        return {
+            "authorization_required": True,
+            "udid": udid,
+            "device_label": device_label,
+            "platform": payload.platform,
+            "app_package": payload.app_package,
+            "message": (
+                f"Capture Hierarchy will open an Appium session on {device_label}. "
+                "Confirm authorization to proceed."
+            ),
+        }
+
     req = SessionRequest(
         platform=payload.platform,
         appium_url=payload.appium_url
@@ -835,21 +1242,40 @@ def verify_locator(
     by = strategy_map.get(row.strategy.upper())
     if not by:
         raise HTTPException(400, f"Unsupported strategy {row.strategy}")
+    from app.services.figma_locator_sync import record_runtime_verification_result
+
     try:
         with session_manager.session(req) as driver:
-            el = WebDriverWait(driver, 15).until(EC.presence_of_element_located((by, row.value)))
-            displayed = el.is_displayed()
-            row.verification_status = "verified" if displayed else "invalid"
-            row.last_verified_at = datetime.now(timezone.utc)
-            db.commit()
-            invalidate_dashboard_cache(project.id)
-            return {"ok": displayed, "status": row.verification_status}
+            found = driver.find_elements(by, row.value)
+            match_count = len(found)
+            visible = bool(match_count == 1 and found[0].is_displayed())
+            observed_text = None
+            if match_count == 1:
+                observed_text = (
+                    found[0].text
+                    or found[0].get_attribute("content-desc")
+                    or found[0].get_attribute("label")
+                    or None
+                )
+            res = record_runtime_verification_result(
+                db,
+                locator=row,
+                match_count=match_count,
+                visible=visible,
+                observed_text=observed_text,
+                device_udid=req.udid,
+            )
+            return {"ok": res["status"] == "verified", **res}
     except Exception as exc:  # noqa: BLE001
-        row.verification_status = "invalid"
-        row.last_verified_at = datetime.now(timezone.utc)
-        db.commit()
-        invalidate_dashboard_cache(project.id)
-        return {"ok": False, "status": "invalid", "error": str(exc)}
+        res = record_runtime_verification_result(
+            db,
+            locator=row,
+            match_count=0,
+            visible=False,
+            device_udid=req.udid,
+            error_detail=str(exc)[:500],
+        )
+        return {"ok": False, **res, "error": str(exc)}
 
 
 @router.post("/scripts/generate", response_model=list[ScriptOut])
@@ -966,40 +1392,19 @@ def devices(platform: str = "android", app_package: str | None = None, appium_ur
 
 @router.get("/devices/connectivity")
 def devices_connectivity(
+    platform: str = "android",
     appium_url: str | None = None,
     app_package: str | None = None,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    snapshot = device_connectivity_summary(appium_url=appium_url, android_app_package=app_package)
-    workers = list_workers(db)
-    reservations = []
-    for w in workers:
-        for dev in w.get("devices") or []:
-            if dev.get("reserved_holder"):
-                reservations.append(
-                    {
-                        "udid": dev.get("udid"),
-                        "worker_id": w.get("id"),
-                        "holder": dev.get("reserved_holder"),
-                        "status": dev.get("status"),
-                    }
-                )
-    snapshot["workers"] = {
-        "total": len(workers),
-        "online": sum(1 for w in workers if w.get("status") in ("online", "busy")),
-        "items": [
-            {
-                "id": w.get("id"),
-                "display_name": w.get("display_name"),
-                "status": w.get("status"),
-                "last_heartbeat": w.get("last_heartbeat"),
-                "device_count": len(w.get("devices") or []),
-            }
-            for w in workers
-        ],
-        "reservations": reservations,
-    }
-    return snapshot
+    from app.services.unified_connectivity import get_unified_connectivity
+
+    return get_unified_connectivity(
+        db,
+        platform=platform,
+        appium_url=appium_url,
+        app_package=app_package,
+    )
 
 
 @router.get("/devices/{udid}/packages")
@@ -1042,16 +1447,32 @@ def execution_preflight(
             ).all()
         )
     locator_ready = True
-    for cid in case_ids:
-        if cid in {"SENSE-UI-0003", "SENSE-UI-0004", "SENSE-UI-0005", "SENSE-UI-0006"}:
-            if not db.scalar(
+    if case_ids:
+        for cid in case_ids:
+            has_loc = db.scalar(
                 select(Locator.id).where(
                     Locator.project_id == project.id,
                     Locator.case_id == cid,
                     Locator.platform == payload.platform,
+                    Locator.verification_status.in_(("verified", "mapped", "imported")),
                 )
-            ):
+            )
+            if not has_loc:
+                tc = db.scalar(
+                    select(TestCase).where(TestCase.project_id == project.id, TestCase.case_id == cid)
+                )
+                if tc and tc.screen_id:
+                    has_loc = db.scalar(
+                        select(Locator.id).where(
+                            Locator.project_id == project.id,
+                            Locator.screen_id == tc.screen_id,
+                            Locator.platform == payload.platform,
+                            Locator.verification_status.in_(("verified", "mapped", "imported")),
+                        )
+                    )
+            if not has_loc:
                 locator_ready = False
+                break
     return preflight(
         platform=payload.platform,
         device_udid=payload.device_udid,
@@ -1086,6 +1507,107 @@ def execution_start(
         )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/execution/scripts/start")
+def execution_scripts_start(
+    payload: ScriptAdapterStartRequest,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Run validated generated Appium Python scripts via compatible execution adapter (protected engine preserved)."""
+    try:
+        result = start_script_adapter_execution(
+            db,
+            project_id=project.id,
+            platform=payload.platform,
+            case_ids=payload.case_ids or None,
+            script_ids=payload.script_ids or None,
+            device_udid=payload.device_udid,
+            appium_url=payload.appium_url,
+            app_package=payload.app_package,
+            app_activity=payload.app_activity,
+            app_build_path=payload.app_build_path,
+            bundle_id=payload.bundle_id,
+            allow_draft=payload.allow_draft,
+            authorize_device=payload.authorize_device,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if result.get("started"):
+        invalidate_dashboard_cache(project.id)
+    return result
+
+
+@router.post("/execution/{run_id}/retry")
+def execution_retry(
+    run_id: str,
+    payload: ExecutionRetryRequest = Body(default_factory=ExecutionRetryRequest),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Retry failed/blocked/error cases from an existing execution run."""
+    try:
+        result = retry_failed_execution(
+            db,
+            project_id=project.id,
+            run_id=run_id,
+            statuses=tuple(payload.statuses or ["failed", "blocked", "error"]),
+            authorize_device=payload.authorize_device,
+            allow_draft=payload.allow_draft,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if result.get("started"):
+        invalidate_dashboard_cache(project.id)
+    return result
+
+
+@router.get("/execution/{run_id}/progress")
+def execution_progress_snapshot(
+    run_id: str,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ex = db.scalar(select(Execution).where(Execution.project_id == project.id, Execution.run_id == run_id))
+    if not ex:
+        raise HTTPException(404, "Execution not found")
+    live = get_adapter_progress(run_id) or get_progress(run_id)
+    if live:
+        return live
+    return {
+        "run_id": ex.run_id,
+        "status": ex.status,
+        "total": ex.total,
+        "passed": ex.passed,
+        "failed": ex.failed,
+        "blocked": ex.blocked,
+        "skipped": ex.skipped,
+        "error_infra": ex.error_infra,
+    }
+
+
+@router.get("/execution/apps")
+def list_execution_apps(project: Project = Depends(current_project)) -> dict[str, Any]:
+    builds = list_project_app_builds(project.slug)
+    return {"project_id": project.id, "total": len(builds), "items": builds}
+
+
+@router.post("/execution/apps/upload")
+async def upload_execution_app(
+    file: UploadFile = File(...),
+    project: Project = Depends(current_project),
+) -> dict[str, Any]:
+    content = await file.read()
+    try:
+        saved = save_project_app_build(project.slug, file.filename or "app.apk", content)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"project_id": project.id, **saved}
 
 
 @router.get("/execution", response_model=list[ExecutionOut])
@@ -1301,7 +1823,10 @@ def post_figma_ingest(
             project_slug=project.slug,
             path=body.path,
             seed_nav_flows=body.seed_nav_flows,
+            allow_global_legacy=body.allow_global_legacy,
         )
+    except GlobalLegacySourceRequired as exc:
+        raise HTTPException(409, str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
@@ -1490,6 +2015,117 @@ def get_orchestrator_job_route(
     if not job or job.get("project_id") != project.id:
         raise HTTPException(404, f"Orchestration job {job_id} not found for this project")
     return job
+
+
+@router.get("/workflow/stages")
+def get_workflow_stages() -> dict[str, Any]:
+    return {"stages": list(WORKFLOW_STAGES)}
+
+
+@router.get("/workflow/jobs")
+def get_workflow_jobs_list(
+    limit: int = Query(30, ge=1, le=100),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    items = list_workflow_jobs(db, project.id, limit=limit)
+    return {"project_id": project.id, "total": len(items), "items": items}
+
+
+@router.post("/workflow/jobs")
+def post_start_workflow_job(
+    payload: WorkflowJobStartRequest,
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Start complete end-to-end or single-stage persistent workflow job (prevents duplicates)."""
+    try:
+        return start_workflow_job(
+            db,
+            project,
+            stages=payload.stages or None,
+            context=payload.context,
+            job_type=payload.job_type,
+            idempotency_key=payload.idempotency_key,
+            created_by=user.email,
+            run_async=True,
+        )
+    except DuplicateWorkflowJobError as exc:
+        raise HTTPException(
+            409,
+            detail={"message": str(exc), "existing_job_id": exc.existing_job_id},
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/workflow/jobs/{job_id}")
+def get_workflow_job_detail(
+    job_id: str,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    job = get_workflow_job(db, project.id, job_id)
+    if not job:
+        raise HTTPException(404, "Workflow job not found")
+    return job
+
+
+@router.post("/workflow/jobs/{job_id}/resume")
+def post_resume_workflow_job(
+    job_id: str,
+    payload: WorkflowJobResumeRequest = Body(default_factory=WorkflowJobResumeRequest),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return resume_workflow_job(
+            db,
+            project.id,
+            job_id,
+            context_updates=payload.context_updates or None,
+            run_async=True,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/workflow/jobs/{job_id}/approve-gate")
+def post_approve_workflow_gate(
+    job_id: str,
+    payload: WorkflowGateApproveRequest = Body(default_factory=WorkflowGateApproveRequest),
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return approve_workflow_gate(
+            db,
+            project.id,
+            job_id,
+            approve_draft_cases=payload.approve_draft_cases,
+            authorize_device=payload.authorize_device,
+            device_udid=payload.device_udid,
+            app_build_path=payload.app_build_path,
+            user_email=user.email,
+            resume=payload.resume,
+            run_async=True,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/workflow/jobs/{job_id}/cancel")
+def post_cancel_workflow_job(
+    job_id: str,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    try:
+        return cancel_workflow_job(db, project.id, job_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @router.post("/orchestrator/jobs/{job_id}/cancel", response_model=OrchestratorJobOut)
@@ -1691,6 +2327,53 @@ def get_nav_flows_graph(
     return NavFlowGraphOut.model_validate(build_nav_flow_graph(db, project.id))
 
 
+@router.get("/nav-flows/paths")
+def get_nav_flows_paths(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Ordered documented & resolved navigation paths (including alternative branches)."""
+    paths = documented_paths(db, project.id)
+    return {"project_id": project.id, "path_count": len(paths), "paths": paths}
+
+
+@router.post("/nav-flows/rebuild")
+def post_nav_flows_rebuild(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Re-resolve navigation edges from the project's latest archived Figma export (no live Figma call)."""
+    result = rebuild_nav_flows_from_latest_figma(db, project.id)
+    invalidate_dashboard_cache(project.id)
+    return result
+
+
+@router.post("/nav-flows/clarify", response_model=NavFlowOut)
+def post_nav_flow_clarify(
+    payload: NavFlowClarifyRequest,
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> NavFlowOut:
+    """Resolve an unresolved navigation connection via human clarification (preserved across rebuilds)."""
+    try:
+        edge = clarify_nav_flow(
+            db,
+            project.id,
+            payload.flow_id,
+            to_screen_id=payload.to_screen_id,
+            from_screen_id=payload.from_screen_id,
+            trigger_locator=payload.trigger_locator,
+            user=user.email,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    invalidate_dashboard_cache(project.id)
+    return NavFlowOut.model_validate(edge)
+
+
 @router.get("/knowledge")
 def get_knowledge(
     project: Project = Depends(current_project),
@@ -1766,6 +2449,309 @@ def patch_knowledge(
     db.commit()
     db.refresh(row)
     return KnowledgeRecordOut.model_validate(row)
+
+
+@router.get("/nav-flows/diagnostics")
+def get_nav_flow_diagnostics(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.nav_flows import build_navigation_diagnostics
+
+    return build_navigation_diagnostics(db, project.id)
+
+
+@router.post("/nav-flows/approve")
+def post_approve_nav_flows(
+    payload: dict[str, Any] = Body(default_factory=dict),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.nav_flows import approve_nav_flows
+
+    flow_ids = payload.get("flow_ids")
+    approve_all = bool(payload.get("approve_all_resolved", False))
+    res = approve_nav_flows(
+        db,
+        project.id,
+        flow_ids=[int(x) for x in flow_ids] if isinstance(flow_ids, list) else None,
+        approve_all_resolved=approve_all,
+    )
+    invalidate_dashboard_cache(project.id)
+    return res
+
+
+@router.post("/nav-flows/import")
+def post_import_nav_mapping(
+    payload: dict[str, Any] = Body(...),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.nav_flows import import_nav_mapping
+
+    edges = payload.get("edges") if isinstance(payload.get("edges"), list) else []
+    source = str(payload.get("source") or "plugin_or_manual_import")
+    res = import_nav_mapping(db, project.id, edges=edges, source=source)
+    invalidate_dashboard_cache(project.id)
+    return res
+
+
+@router.get("/nav-flows/report/download")
+def download_nav_report(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+):
+    from fastapi.responses import Response
+    from app.services.nav_flows import navigation_report_csv
+
+    csv_text = navigation_report_csv(db, project.id)
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{project.slug}-navigation-report.csv"'},
+    )
+
+
+@router.get("/clarifications")
+def get_clarifications(
+    status: str | None = None,
+    category: str | None = None,
+    priority: str | None = None,
+    q: str | None = None,
+    resolution_source: str | None = None,
+    screen_id: int | None = None,
+    module: str | None = None,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.qa_clarifications import list_clarifications
+
+    return list_clarifications(
+        db, project.id, status=status, category=category, priority=priority, q=q,
+        resolution_source=resolution_source, screen_id=screen_id, module=module,
+    )
+
+
+@router.post("/clarifications/sync")
+def post_sync_clarifications(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.qa_clarifications import sync_qa_clarifications
+
+    return sync_qa_clarifications(db, project.id)
+
+
+@router.post("/clarifications/apply-kb-rules")
+def post_apply_kb_rules_clarifications(
+    payload: dict[str, Any] = Body(default={}),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.nav_error_kb_rule import apply_kb_error_navigation_rule
+
+    regenerate = bool(payload.get("regenerate_impacted", True))
+    platform = str(payload.get("platform") or "android")
+    return apply_kb_error_navigation_rule(
+        db,
+        project.id,
+        regenerate_impacted=regenerate,
+        platform=platform,
+    )
+
+
+@router.post("/clarifications")
+def post_create_clarification(
+    payload: dict[str, Any] = Body(...),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.qa_clarifications import create_clarification
+
+    question = str(payload.get("question") or "").strip()
+    if not question:
+        raise HTTPException(400, "Question text is required")
+    return create_clarification(
+        db,
+        project.id,
+        question=question,
+        category=str(payload.get("category") or "business_logic"),
+        reason=payload.get("reason"),
+        module=payload.get("module"),
+        screen_id=int(payload["screen_id"]) if payload.get("screen_id") is not None else None,
+        figma_node_id=payload.get("figma_node_id"),
+        requirement_ref=payload.get("requirement_ref"),
+        priority=str(payload.get("priority") or "medium"),
+        assigned_to=payload.get("assigned_to"),
+        options=payload.get("options") if isinstance(payload.get("options"), list) else None,
+    )
+
+
+@router.post("/clarifications/{clarification_id}/answer")
+def post_answer_clarification(
+    clarification_id: int,
+    payload: dict[str, Any] = Body(...),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.qa_clarifications import answer_clarification
+
+    answer = str(payload.get("answer") or "").strip()
+    if not answer:
+        raise HTTPException(400, "Answer is required")
+    try:
+        return answer_clarification(
+            db,
+            project.id,
+            clarification_id,
+            answer=answer,
+            answer_meta=payload.get("answer_meta") if isinstance(payload.get("answer_meta"), dict) else None,
+            approve=bool(payload.get("approve", False)),
+            actor=str(payload.get("actor") or "qa"),
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.post("/clarifications/{clarification_id}/state")
+def post_clarification_state(
+    clarification_id: int,
+    payload: dict[str, Any] = Body(...),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.qa_clarifications import update_clarification_state
+
+    action = str(payload.get("action") or "").strip().lower()
+    if action not in {"approve", "reopen", "assign", "dismiss"}:
+        raise HTTPException(400, "action must be one of approve, reopen, assign, dismiss")
+    try:
+        return update_clarification_state(
+            db,
+            project.id,
+            clarification_id,
+            action=action,
+            assigned_to=payload.get("assigned_to"),
+            priority=payload.get("priority"),
+            actor=str(payload.get("actor") or "qa"),
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/clarifications/resolve-selected")
+def post_resolve_selected_clarifications(
+    payload: dict[str, Any] = Body(...),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.qa_clarifications import resolve_selected_clarifications
+
+    ids = [int(x) for x in (payload.get("ids") or [])]
+    return resolve_selected_clarifications(db, project.id, ids=ids)
+
+
+@router.post("/clarifications/{clarification_id}/regenerate")
+def post_regenerate_clarification_impacted(
+    clarification_id: int,
+    payload: dict[str, Any] = Body(default_factory=dict),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.models import QAClarification
+    from app.services.script_generator import generate_scripts
+    from app.services.test_generator import generate_test_cases
+
+    row = db.scalar(
+        select(QAClarification).where(QAClarification.project_id == project.id, QAClarification.id == clarification_id)
+    )
+    if not row:
+        raise HTTPException(404, "Clarification not found")
+    impacted = json.loads(row.impacted_json) if row.impacted_json else {}
+    screen_ids = [row.screen_id] if row.screen_id else None
+    gen = generate_test_cases(db, project.id, dry_run=False, screen_ids=screen_ids, fix_gaps_only=True)
+    case_ids = list(set((impacted.get("case_ids") or []) + (gen.get("inserted_case_ids") or [])))
+    platform = str(payload.get("platform") or "android")
+    scripts = generate_scripts(db, project_id=project.id, case_ids=case_ids or None, platform=platform) if case_ids else []
+    invalidate_dashboard_cache(project.id)
+    return {
+        "clarification_id": clarification_id,
+        "cases_inserted": gen.get("inserted", 0),
+        "scripts_regenerated": len(scripts),
+        "message": f"Regenerated {gen.get('inserted', 0)} impacted test case(s) and {len(scripts)} Appium script(s).",
+    }
+
+
+@router.get("/clarifications/export")
+def export_clarifications(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+):
+    from fastapi.responses import Response
+    from app.services.qa_clarifications import export_clarifications_csv
+
+    return Response(
+        content=export_clarifications_csv(db, project.id),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{project.slug}-qa-clarifications.csv"'},
+    )
+
+
+@router.post("/execution/plan")
+def post_build_execution_plan(
+    payload: dict[str, Any] = Body(default_factory=dict),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.execution_plan_builder import build_execution_plan
+
+    try:
+        return build_execution_plan(
+            db,
+            project.id,
+            platform=str(payload.get("platform") or "android"),
+            case_ids=payload.get("case_ids") or None,
+            module=payload.get("module") or None,
+            reset_strategy=str(payload.get("reset_strategy") or "clean_run_start"),
+            preserve_state_authorized=bool(payload.get("preserve_state_authorized", False)),
+            persist=bool(payload.get("persist", True)),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/execution/plans")
+def get_execution_plans(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.execution_plan_builder import list_execution_plans
+
+    items = list_execution_plans(db, project.id)
+    return {"project_id": project.id, "total": len(items), "items": items}
+
+
+@router.post("/execution/clean-state")
+def post_clean_state_prepare(
+    payload: dict[str, Any] = Body(default_factory=dict),
+    project: Project = Depends(current_project),
+) -> dict[str, Any]:
+    from app.services.clean_state_lifecycle import prepare_clean_app_state
+
+    try:
+        return prepare_clean_app_state(
+            platform=str(payload.get("platform") or "android"),
+            device_udid=payload.get("device_udid"),
+            app_package=payload.get("app_package") or project.app_package,
+            bundle_id=payload.get("bundle_id") or project.bundle_id,
+            reset_strategy=str(payload.get("reset_strategy") or "clean_run_start"),
+            preserve_state_authorized=bool(payload.get("preserve_state_authorized", False)),
+            authorize_device=bool(payload.get("authorize_device", False)),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/nav-flows/{flow_key}", response_model=NavFlowOut)

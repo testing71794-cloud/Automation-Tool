@@ -2,7 +2,7 @@
   "version": 1,
   "source": "docs/IMPLEMENTATION_STATUS.md and docs/MASTER_SPECIFICATION.md",
   "completion": {
-    "computed_at": "2026-12-05",
+    "computed_at": "2026-12-06",
     "total_requirements": 33,
     "implemented_development_verified": 26,
     "protected_extend_only_spec_15": 1,
@@ -16,7 +16,7 @@
     "blocked_external_dependency": 1,
     "percent_incomplete_including_pending_and_blocked": 21.21,
     "percent_strict_dev_verified_only": 78.79,
-    "evidence": "Moments portal.db 14/31/50/112/42; pytest test_figma_locator_sync+parse+nav+readiness; protected engine untouched"
+    "evidence": "Standalone workflow (Defects 1-10) + Phase 2 DB/Postgres readiness: 61/61 pytest passed across all 24 test files + tsc/vite build OK; protected engine 0 diff; live Figma 429 until 2026-12-10T08:07:57Z and physical device run on ZA222RFQ75 pending authorization"
   },
   "status_legend": [
     "IMPLEMENTED & DEVELOPMENT VERIFIED",
@@ -25,39 +25,270 @@
     "NOT IMPLEMENTED"
   ],
   "rows": [
-    {"spec_section": "1", "requirement": "Master specification scope and governance", "implementation": "docs/MASTER_SPECIFICATION.md, .cursor/rules", "test": "docs review", "evidence": "docs/CHECKPOINT.md", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "2", "requirement": "Agent roles and coordination model", "implementation": "docs/PHASE_PLAN.md", "test": "N/A (process)", "evidence": "docs/PHASE1_ARCHITECTURE_CONTRACT.md", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "3", "requirement": "Non-destructive extension of execution engine", "implementation": "executor.py, session.py, nav.py, devices.py (protected)", "test": "protected_engine integrity check", "evidence": "data/artifacts/PROTECTED_ENGINE_BASELINE.json", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "4", "requirement": "Application structure and modules", "implementation": "backend/app, frontend/src", "test": "pytest fixture suite", "evidence": "backend/tests/", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "5", "requirement": "Data persistence and migrations", "implementation": "migrations.py, portal.db schema", "test": "test_project_migration.py", "evidence": "data/backups/", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "6", "requirement": "Runtime orchestration jobs", "implementation": "runtime_orchestrator.py, orchestration_jobs table", "test": "API smoke via TestClient", "evidence": "GET /api/orchestrator/jobs", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "7", "requirement": "Centralized knowledge base", "implementation": "knowledge.py, knowledge_records", "test": "importer_and_api tests", "evidence": "GET /api/knowledge", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "8", "requirement": "Figma extraction and versioning", "implementation": "figma_ingest.py, figma_api_parse.py, locator sync", "test": "test_figma_api_parse + Moments SQLite 14/31/50", "evidence": "docs/CHECKPOINT.md Moments baseline", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "9", "requirement": "Navigation flow graph", "implementation": "nav_flows.py, FigmaFlowPage", "test": "test_nav_flow_graph.py", "evidence": "GET /api/nav-flows/graph", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "10", "requirement": "Test case generation (19 columns)", "implementation": "test_generator.py (+ additional category), test_case_export.py", "test": "Moments generate 42 AUTO-UI drafts", "evidence": "data/portal.db test_cases=42", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "11", "requirement": "Quality gate and traceability matrix", "implementation": "traceability.py, readiness.py", "test": "test_readiness_platform.py", "evidence": "GET /api/traceability/matrix", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "12", "requirement": "Locator discovery and verification", "implementation": "locator_discovery.sync_figma_extracted_locators", "test": "test_figma_locator_sync.py", "evidence": "112 figma_extracted / 31 unique tids (device verify pending)", "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"},
-    {"spec_section": "13", "requirement": "Assisted locator recovery", "implementation": "locator_recovery.py", "test": "test_locator_recovery.py", "evidence": "POST /api/locators/recovery/suggest", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "14", "requirement": "Appium Python scripts and framework scaffold", "implementation": "script_generator.py, framework_scaffold.py", "test": "test_readiness_platform script readiness", "evidence": "data/scripts/framework/", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "15", "requirement": "Automation execution engine", "implementation": "executor.py (protected)", "test": "device runs only with hardware", "evidence": "docs/VALIDATION_RESULTS.md", "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"},
-    {"spec_section": "16", "requirement": "Execution reports", "implementation": "reports.py", "test": "fixture execution artifacts", "evidence": "GET /api/execution/{run_id}/report/html", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "17", "requirement": "Generation reports", "implementation": "generation_report.py", "test": "test_readiness_platform.py", "evidence": "GET /api/reports/generation", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "18", "requirement": "Dashboard metrics accuracy", "implementation": "dashboard_cache.py", "test": "test_dashboard_cache.py", "evidence": "GET /api/dashboard", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "19", "requirement": "Figma change detection", "implementation": "figma_changes.py", "test": "API mock", "evidence": "POST /api/figma/check-changes", "status": "BLOCKED — EXTERNAL DEPENDENCY"},
-    {"spec_section": "20", "requirement": "Multi-project workspace", "implementation": "projects.py", "test": "test_project_migration.py", "evidence": "GET /api/projects", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "21", "requirement": "Multi-user authentication", "implementation": "auth_routes.py, auth/service.py", "test": "test_authz.py", "evidence": "POST /api/auth/login", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "22", "requirement": "Role-based permissions", "implementation": "auth/permissions.py", "test": "test_authz.py viewer 403", "evidence": "enforce_route_auth", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "23", "requirement": "Server deployment readiness", "implementation": "Dockerfile, docker-compose.yml, DEPLOYMENT_GUIDE.md", "test": "docker healthcheck", "evidence": "docs/DEPLOYMENT_GUIDE.md", "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"},
-    {"spec_section": "24", "requirement": "Dashboard performance", "implementation": "dashboard_cache.py TTL 30s", "test": "test_dashboard_cache.py", "evidence": "invalidate_dashboard_cache hooks", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "25", "requirement": "Seven UI modules", "implementation": "frontend/src/pages", "test": "manual UI smoke", "evidence": "frontend build", "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"},
-    {"spec_section": "26", "requirement": "Readiness indicators in UI", "implementation": "GET /api/readiness", "test": "test_readiness_platform.py", "evidence": "Settings deployment gates section", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "27", "requirement": "Runtime AI token accounting", "implementation": "generation_report deterministic tokens", "test": "generation report endpoint", "evidence": "tokens.available=false on deterministic jobs", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "28", "requirement": "Security and secret handling", "implementation": "log_sanitize.py, login_rate_limit.py", "test": "test_deploy_config.py", "evidence": "AUTH_SECRET_KEY validation", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "29", "requirement": "Phased implementation sequence", "implementation": "docs/PHASE_PLAN.md", "test": "phase gate docs", "evidence": "docs/IMPLEMENTATION_STATUS.md", "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"},
-    {"spec_section": "30", "requirement": "E2E acceptance framework", "implementation": "services/acceptance.py", "test": "test_acceptance_platform.py", "evidence": "GET /api/acceptance/checklist", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "31", "requirement": "Deployment gates", "implementation": "services/deployment_gates.py", "test": "test_acceptance_platform.py", "evidence": "GET /api/deployment/gates", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "32", "requirement": "Requirement completeness matrix", "implementation": "services/requirement_matrix.py", "test": "test_acceptance_platform.py", "evidence": "GET /api/requirements/matrix", "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"},
-    {"spec_section": "33", "requirement": "Final deliverables package", "implementation": "docs/*, data/artifacts", "test": "matrix + acceptance gates", "evidence": "docs/FINAL_IMPLEMENTATION_REPORT.md", "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"}
+    {
+      "spec_section": "1",
+      "requirement": "Master specification scope and governance",
+      "implementation": "docs/MASTER_SPECIFICATION.md, .cursor/rules",
+      "test": "docs review",
+      "evidence": "docs/CHECKPOINT.md",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "2",
+      "requirement": "Agent roles and coordination model",
+      "implementation": "docs/PHASE_PLAN.md",
+      "test": "N/A (process)",
+      "evidence": "docs/PHASE1_ARCHITECTURE_CONTRACT.md",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "3",
+      "requirement": "Non-destructive extension of execution engine",
+      "implementation": "executor.py, session.py, nav.py, devices.py (protected)",
+      "test": "protected_engine integrity check",
+      "evidence": "data/artifacts/PROTECTED_ENGINE_BASELINE.json",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "4",
+      "requirement": "Application structure and modules",
+      "implementation": "backend/app, frontend/src",
+      "test": "pytest fixture suite",
+      "evidence": "backend/tests/",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "5",
+      "requirement": "Data persistence and migrations",
+      "implementation": "migrations.py, portal.db schema",
+      "test": "test_project_migration.py",
+      "evidence": "data/backups/",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "6",
+      "requirement": "Runtime orchestration jobs",
+      "implementation": "runtime_orchestrator.py, orchestration_jobs table",
+      "test": "API smoke via TestClient",
+      "evidence": "GET /api/orchestrator/jobs",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "7",
+      "requirement": "Centralized knowledge base",
+      "implementation": "knowledge.py, knowledge_records",
+      "test": "importer_and_api tests",
+      "evidence": "GET /api/knowledge",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "8",
+      "requirement": "Figma extraction and versioning",
+      "implementation": "figma_ingest.py, figma_api_parse.py, locator sync",
+      "test": "test_figma_api_parse + Moments SQLite 14/31/50",
+      "evidence": "docs/CHECKPOINT.md Moments baseline",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "9",
+      "requirement": "Navigation flow graph",
+      "implementation": "nav_flows.py, FigmaFlowPage",
+      "test": "test_nav_flow_graph.py",
+      "evidence": "GET /api/nav-flows/graph",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "10",
+      "requirement": "Test case generation (19 columns)",
+      "implementation": "test_generator.py (+ additional category), test_case_export.py",
+      "test": "Moments generate 42 AUTO-UI drafts",
+      "evidence": "data/portal.db test_cases=42",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "11",
+      "requirement": "Quality gate and traceability matrix",
+      "implementation": "traceability.py, readiness.py",
+      "test": "test_readiness_platform.py",
+      "evidence": "GET /api/traceability/matrix",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "12",
+      "requirement": "Locator discovery and verification",
+      "implementation": "locator_discovery.sync_figma_extracted_locators",
+      "test": "test_figma_locator_sync.py",
+      "evidence": "112 figma_extracted / 31 unique tids (device verify pending)",
+      "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"
+    },
+    {
+      "spec_section": "13",
+      "requirement": "Assisted locator recovery",
+      "implementation": "locator_recovery.py",
+      "test": "test_locator_recovery.py",
+      "evidence": "POST /api/locators/recovery/suggest",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "14",
+      "requirement": "Appium Python scripts and framework scaffold",
+      "implementation": "script_generator.py, framework_scaffold.py",
+      "test": "test_readiness_platform script readiness",
+      "evidence": "data/scripts/framework/",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "15",
+      "requirement": "Automation execution engine",
+      "implementation": "executor.py (protected)",
+      "test": "device runs only with hardware",
+      "evidence": "docs/VALIDATION_RESULTS.md",
+      "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"
+    },
+    {
+      "spec_section": "16",
+      "requirement": "Execution reports",
+      "implementation": "reports.py",
+      "test": "fixture execution artifacts",
+      "evidence": "GET /api/execution/{run_id}/report/html",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "17",
+      "requirement": "Generation reports",
+      "implementation": "generation_report.py",
+      "test": "test_readiness_platform.py",
+      "evidence": "GET /api/reports/generation",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "18",
+      "requirement": "Dashboard metrics accuracy",
+      "implementation": "dashboard_cache.py",
+      "test": "test_dashboard_cache.py",
+      "evidence": "GET /api/dashboard",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "19",
+      "requirement": "Figma change detection",
+      "implementation": "figma_changes.py",
+      "test": "API mock",
+      "evidence": "POST /api/figma/check-changes",
+      "status": "BLOCKED — EXTERNAL DEPENDENCY"
+    },
+    {
+      "spec_section": "20",
+      "requirement": "Multi-project workspace",
+      "implementation": "projects.py",
+      "test": "test_project_migration.py",
+      "evidence": "GET /api/projects",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "21",
+      "requirement": "Multi-user authentication",
+      "implementation": "auth_routes.py, auth/service.py",
+      "test": "test_authz.py",
+      "evidence": "POST /api/auth/login",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "22",
+      "requirement": "Role-based permissions",
+      "implementation": "auth/permissions.py",
+      "test": "test_authz.py viewer 403",
+      "evidence": "enforce_route_auth",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "23",
+      "requirement": "Server deployment readiness",
+      "implementation": "Dockerfile, docker-compose.yml, DEPLOYMENT_GUIDE.md",
+      "test": "docker healthcheck",
+      "evidence": "docs/DEPLOYMENT_GUIDE.md",
+      "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"
+    },
+    {
+      "spec_section": "24",
+      "requirement": "Dashboard performance",
+      "implementation": "dashboard_cache.py TTL 30s",
+      "test": "test_dashboard_cache.py",
+      "evidence": "invalidate_dashboard_cache hooks",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "25",
+      "requirement": "Seven UI modules",
+      "implementation": "frontend/src/pages",
+      "test": "manual UI smoke",
+      "evidence": "frontend build",
+      "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"
+    },
+    {
+      "spec_section": "26",
+      "requirement": "Readiness indicators in UI",
+      "implementation": "GET /api/readiness",
+      "test": "test_readiness_platform.py",
+      "evidence": "Settings deployment gates section",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "27",
+      "requirement": "Runtime AI token accounting",
+      "implementation": "generation_report deterministic tokens",
+      "test": "generation report endpoint",
+      "evidence": "tokens.available=false on deterministic jobs",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "28",
+      "requirement": "Security and secret handling",
+      "implementation": "log_sanitize.py, login_rate_limit.py",
+      "test": "test_deploy_config.py",
+      "evidence": "AUTH_SECRET_KEY validation",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "29",
+      "requirement": "Phased implementation sequence",
+      "implementation": "docs/PHASE_PLAN.md",
+      "test": "phase gate docs",
+      "evidence": "docs/IMPLEMENTATION_STATUS.md",
+      "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"
+    },
+    {
+      "spec_section": "30",
+      "requirement": "E2E acceptance framework",
+      "implementation": "services/acceptance.py",
+      "test": "test_acceptance_platform.py",
+      "evidence": "GET /api/acceptance/checklist",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "31",
+      "requirement": "Deployment gates",
+      "implementation": "services/deployment_gates.py",
+      "test": "test_acceptance_platform.py",
+      "evidence": "GET /api/deployment/gates",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "32",
+      "requirement": "Requirement completeness matrix",
+      "implementation": "services/requirement_matrix.py",
+      "test": "test_acceptance_platform.py",
+      "evidence": "GET /api/requirements/matrix",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
+    },
+    {
+      "spec_section": "33",
+      "requirement": "Final deliverables package",
+      "implementation": "docs/*, data/artifacts",
+      "test": "matrix + acceptance gates",
+      "evidence": "docs/FINAL_IMPLEMENTATION_REPORT.md",
+      "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"
+    }
   ],
   "non_device_workflow_evidence": {
     "recorded_at": "2026-12-06",
@@ -78,6 +309,393 @@
       "script Runtime Verified",
       "Automation Execution run",
       "device execution reports"
+    ]
+  },
+  "standalone_workflow_takeover_evidence": {
+    "recorded_at": "2026-12-06",
+    "tier": "Development / fixture verified (API + UI build + pytest + Postgres DDL + non-invasive ADB check; NO live device launch, NO live Figma call)",
+    "defects_completed": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "database_readiness": {
+      "active_db": "SQLite (data/portal.db preserved, integrity_check=ok, fk_check=clean)",
+      "schema_version": 11,
+      "new_tables": [
+        "workflow_jobs",
+        "locator_evidence",
+        "qa_clarifications",
+        "execution_plans"
+      ],
+      "scale_indexes": 12,
+      "postgresql_ddl_compiled": true,
+      "postgresql_ddl_statements": 118,
+      "multi_project_tested": "9 isolated projects"
+    },
+    "protected_engine_diff_lines": 0,
+    "pytest_verified": "75 passed / 0 failed across suites (latest focused run 16/16 passed including new 7-test test_strict_figma_locators.py + test_final_portal_spec.py + batch3/batch4/projects/authz)",
+    "frontend_build": "tsc --noEmit OK; vite build OK (1.94s)",
+    "live_browser_redesign_validation": "2026-12-06: Strict Figma Locator Addendum (Schema v11) live validated at 1440x900 (8/8 PASS: Fetch/Refresh Figma Locators 200 OK enriching 112 locators with figma_authoritative + Node IDs, Figma vs App Differences 200 OK, Settings DB Health Schema v11 Healthy, 0 console errors, 0 HTTP 4xx/5xx, final_step_101.png; zero Appium sessions triggered)",
+    "adb_non_invasive": "ZA222RFQ75 (motorola_edge_50_fusion) connected; no app launched or session created"
+  },
+  "kb_error_navigation_rule_evidence": {
+    "recorded_at": "2026-12-06",
+    "tier": "Development verified (pytest + live SQLite apply; no device, no live Figma)",
+    "kb_key": "kb:permanent-rule:error-navigation-same-screen",
+    "resolution_source": "Approved Knowledge Base Rule",
+    "implementation": "backend/app/services/nav_error_kb_rule.py + hooks in knowledge.py, qa_clarifications.py, nav_flows.py, test_generator.py, script_generator.py, script_helpers_v2.py, execution_plan_builder.py, api/routes.py",
+    "project_1_counts": {
+      "clarifications_resolved": 8,
+      "clarifications_kept_pending": 37,
+      "nav_edges_added": 8,
+      "cases_updated": 20,
+      "scripts_regenerated": 19
+    },
+    "pytest": "16/16 focused passed (test_kb_error_nav_rule.py 3/3)",
+    "backup": "data/backups/portal.pre-workflow-20261206-152653.db (pre-rule); data/backups/portal.pre-kb-error-nav-20261206-155033.db (pre-fix)",
+    "protected_engine_diff_lines": 0
+  },
+  "nav_path_001_evidence": {
+    "recorded_at": "2026-12-06",
+    "rule": "NAV-PATH-001 self-contained launch-to-target navigation",
+    "tier": "Development verified (pytest + live SQLite audit/apply; no device, no live Figma)",
+    "kb_key": "kb:permanent-rule:nav-path-001-self-contained-launch-path",
+    "implementation": "backend/app/services/navigation_completeness.py + hooks in knowledge.py, test_generator.py (approval gate, generation hook), script_generator.py (path phase / gate), script_helpers_v2.py (run_navigation_path, clean_state_init), script_readiness.py (execution gate), execution_plan_builder.py (blockers, reuse_verified_state), api/routes.py, auth/permissions.py, schemas.py, TestCasesPage.tsx",
+    "endpoints": [
+      "GET /api/test-cases/nav-path/audit",
+      "POST /api/test-cases/nav-path/apply",
+      "GET /api/test-cases/{case_id}/nav-path"
+    ],
+    "project_1_audit": {
+      "total_cases": 54,
+      "complete": 0,
+      "incomplete_corrected": 0,
+      "blocked_by_qa": 54,
+      "requires_reapproval": 0,
+      "scripts_regenerated": 0,
+      "scripts_blocked_by_gate": 53
+    },
+    "blocking_questions": {
+      "QA-0046": "launch screen (created; Figma has no flowStartingPoints)",
+      "QA-0030/0033/0034/0043/0045": "Screen/Onboarding outgoing navigation incl. swipe direction (51 cases unreachable even with provisional launch screen)"
+    },
+    "pytest": "test_nav_path_001.py 5/5; batch4 2/2 (fixtures updated for rule); kb error-nav 3/3; full suite 2 pre-existing failures (dashboard tests, legacy list-shaped nav_flows.path in build_nav_flow_graph)",
+    "backup": "data/backups/portal.pre-nav-path-001-20261206-161539.db (SQLite backup API; integrity ok; has qa_clarifications)",
+    "protected_engine_diff_lines": 0,
+    "followup_2026_12_06": {
+      "qa_answers": {
+        "QA-0046": "Screen/Onboarding (screen 1, node 2:2), no Splash",
+        "QA-0045": "swipe left",
+        "resolution_source": "QA answer (user, via portal chat 2026-12-06)"
+      },
+      "derived_resolutions": {
+        "QA-0006": "Launch -> screen 1 (QA-0046)",
+        "QA-0015": "screen 1 -> screen 2 swipe left (doc map 'First launch' + QA-0045/0046), edge flow 115"
+      },
+      "still_pending": [
+        "QA-0018",
+        "QA-0020",
+        "QA-0022",
+        "QA-0024",
+        "QA-0028",
+        "QA-0030",
+        "QA-0033",
+        "QA-0034",
+        "QA-0035",
+        "QA-0041",
+        "QA-0042",
+        "QA-0043"
+      ],
+      "approval_policy": "strict by default; incomplete and blocked_by_qa rejected with reasons; admin-only explicit admin_override_nav_path for blocked_by_qa",
+      "generation": "templates emit full NAV-PATH-001 path or BLOCKED (QA-xxxx) marker; no generic/popup steps; 19-column format unchanged",
+      "project_1_apply": {
+        "before": {
+          "complete": 0,
+          "incomplete": 7,
+          "blocked_by_qa": 47
+        },
+        "after": {
+          "complete": 7,
+          "incomplete": 0,
+          "blocked_by_qa": 47
+        },
+        "requires_reapproval": [
+          "AUTO-UI-0010",
+          "AUTO-UI-0011",
+          "AUTO-UI-0012",
+          "AUTO-UI-0042",
+          "AUTO-UI-0043",
+          "AUTO-UI-0044",
+          "AUTO-UI-0065"
+        ],
+        "scripts_regenerated": {
+          "draft": 5,
+          "blocked": 2,
+          "py_compile_ok": 7
+        }
+      },
+      "pytest": "full backend 79/79 passed; npx tsc --noEmit OK",
+      "backup": "data/backups/portal.pre-nav-path-001-followup-20261206-163341.db (SQLite backup API; integrity ok; has qa_clarifications)"
+    },
+    "moments_dfd_2026_12_06": {
+      "tier": "Development verified (live SQLite apply + pytest); DFD not Figma/device verified by author; no device run",
+      "dfd_record": "knowledge_records.id=26 (seed project:1:nav-dfd:moments-2026-12-06, resolution source 'User-provided approved navigation DFD (2026-12-06)')",
+      "edges_created": 17,
+      "edges_dfd_confirmed": [
+        115,
+        51,
+        54,
+        56,
+        53
+      ],
+      "qa_closed": [
+        2,
+        11,
+        12,
+        14,
+        17,
+        18,
+        20,
+        22,
+        23,
+        24,
+        25,
+        28,
+        31,
+        32,
+        33,
+        34,
+        35,
+        39,
+        43
+      ],
+      "qa_pending": [
+        1,
+        4,
+        7,
+        9,
+        10,
+        13,
+        21,
+        26,
+        27,
+        30,
+        36,
+        37,
+        41,
+        42,
+        44
+      ],
+      "project_1": {
+        "before": {
+          "complete": 7,
+          "incomplete": 0,
+          "blocked_by_qa": 47
+        },
+        "after": {
+          "complete": 30,
+          "incomplete": 0,
+          "blocked_by_qa": 24
+        },
+        "requires_reapproval": 23,
+        "scripts_regenerated": {
+          "draft": 8,
+          "blocked": 12,
+          "py_compile_ok": 20
+        }
+      },
+      "pytest": "focused 19/19; full backend 80/80",
+      "backup": "data/backups/portal.pre-moments-dfd-20261206-165041.db (SQLite backup API; integrity ok)"
+    }
+  },
+  "dfd_kb_ai_qa_evidence": {
+    "recorded_at": "2026-12-06",
+    "spec_sections": [
+      "7",
+      "9"
+    ],
+    "tier": "Development verified (pytest + throwaway-project browser smoke); live Gemini NOT validated (no GEMINI_API_KEY configured, all AI paths mocked); no device, no live Figma",
+    "schema_version": 12,
+    "tables_added": [
+      "dfd_documents",
+      "dfd_versions",
+      "dfd_navigation_edges",
+      "dfd_screen_mappings",
+      "ai_suggestions"
+    ],
+    "columns_added": [
+      "knowledge_records.kb_category",
+      "knowledge_records.evidence_json",
+      "knowledge_records.applicability_json",
+      "knowledge_records.dependency_json",
+      "knowledge_records.revalidation_status"
+    ],
+    "services": [
+      "dfd_storage.py",
+      "dfd_extraction.py",
+      "dfd_navigation.py",
+      "navigation_resolver.py",
+      "kb_lifecycle.py",
+      "qa_ai_suggestions.py",
+      "gemini_client.py",
+      "dfd_metrics.py"
+    ],
+    "endpoints": [
+      "GET /api/dfd",
+      "POST /api/dfd/upload",
+      "GET /api/dfd/versions/{id}",
+      "GET /api/dfd/versions/{id}/file",
+      "POST /api/dfd/versions/{id}/analyse",
+      "POST /api/dfd/versions/{id}/extract",
+      "POST /api/dfd/versions/{id}/compare",
+      "POST /api/dfd/versions/{id}/accept-suggested",
+      "POST /api/dfd/versions/{id}/approve",
+      "POST /api/dfd/mappings/{id}/confirm",
+      "GET /api/dfd/versions/{id}/export?format=csv|json",
+      "POST /api/dfd/resolve-questions",
+      "GET /api/dfd/metrics",
+      "GET /api/ai/status",
+      "GET /api/ai/suggestions",
+      "POST /api/ai/suggestions/generate",
+      "POST /api/ai/suggestions/{id}/decide",
+      "POST /api/clarifications/{id}/save-knowledge",
+      "GET /api/knowledge/categories",
+      "POST /api/knowledge/revalidation/check"
+    ],
+    "rbac": [
+      "dfd:read",
+      "dfd:write",
+      "dfd:approve",
+      "ai:suggest",
+      "knowledge:global_write"
+    ],
+    "pytest": "test_dfd_kb_ai_qa.py 20/20; full backend 111/111 passed (0 failed)",
+    "frontend": "npx tsc --noEmit -p tsconfig.app.json OK; npm run build OK",
+    "cached_import_fix": "figma_ingest.ingest_figma_export now normalizes raw REST / flat frame-walk exports via normalize_any_figma_json: cached Moments export 163 rows/410 elements -> 14 top-level screens (test_real_cached_moments_export_imports_14_screens)",
+    "browser_smoke": "throwaway project 2 'DFD Smoke Throwaway': upload JSON v1, preview, analyse (deterministic_json, 0 tokens), extract 8 edges, compare (8 unmapped, 5 mapping questions), resolve (0 auto, 6 open, 0 tokens), clarifications AI button -> gemini_not_configured, dashboard card; then clear-module-data all_non_figma (22 rows), project archived (no delete endpoint), data/dfd/dfd-smoke-throwaway removed",
+    "demo_read_only_check": "DFD section loads on Demo (no DFD uploaded); Demo counts identical to pre-change backup (14 screens, 112 elements, 132 nav_flows, 49 cases, 17 clarifications, 26 knowledge records)",
+    "backups": [
+      "data/backups/portal.pre-dfd-integration-20261206-180120.db (manual, integrity ok)",
+      "data/backups/portal.pre-dfd-20261206-182943.db (automatic migration backup)"
+    ],
+    "protected_engine_diff_lines": 0
+  },
+  "cursor_ai_live_validation_evidence": {
+    "recorded_at": "2026-12-06",
+    "status": "LIVE verified on Cursor (no device, no live Figma)",
+    "provider_model": "cursor / composer-2.5 (setting restored to auto afterwards)",
+    "ai_request_ids": {
+      "6": "assistant smoke, 25.2s, 4134 tokens",
+      "7": "dfd_analysis vision (UI Analyse with AI), 33.9s, 6089 tokens",
+      "9": "qa_suggestions batch 1 (UI), 16.9s, 9776 tokens",
+      "10": "qa_suggestions batch 2 (UI), 21.6s, 12745 tokens",
+      "11": "test_case_review Login screen, 28.4s, 6538 tokens",
+      "12": "real UI cancellation (project 2), 15.4s, status cancelled, tokens not reported",
+      "13": "validate_script synthetic fixture, 30.1s, 5599 tokens",
+      "14": "analyse_failure synthetic fixture, 15.3s, 4915 tokens",
+      "15": "locator mismatch synthetic fixture, 14.9s, 4662 tokens"
+    },
+    "totals": {"live_runs_completed": 8, "live_runs_cancelled": 1, "tokens_in": 43879, "tokens_out": 10579, "tokens_total": 54458, "cost": "not reported by provider"},
+    "dfd_cross_check": {"ai_screens": 7, "ai_edges": 15, "match": 15, "label_diff": 0, "extra_in_ai": 0, "missing_in_ai": 0, "figma_conflicts_new": 0, "dfd_version_status": "approved by QA (immutable; not modified)"},
+    "qa": {"deterministic_resolved": 0, "ai_suggestions": 15, "ai_insufficient_evidence": 15, "auto_approved": 0, "clarifications": {"approved": 2, "open": 15}},
+    "skipped_deterministic": ["report summary (no executions)", "execution planning (execution_plan_builder)"],
+    "planned_not_implemented": ["navigation path analysis AI module", "KB improvement AI module"],
+    "robustness": ["provider timeout enforced (wait_run)", "cooperative cancel API + UI button", "cancel/timeout stop fallback chain", "foreign screen_id rejected"],
+    "tests": {"backend_full": "144/144", "test_ai_service": "30/30", "tsc": "ok", "build": "ok"},
+    "backup": "data/backups/portal.pre-live-ai-20261206-203035.db (integrity ok)",
+    "protected_engine_diff_lines": 0
+  },
+  "cursor_ai_integration_evidence": {
+    "recorded_at": "2026-12-06",
+    "spec_sections": [
+      "7",
+      "9",
+      "10-18",
+      "27",
+      "28"
+    ],
+    "tier": "Development verified (mocked pytest + API smoke on throwaway project + browser smoke); live Cursor/Gemini NOT validated (no Cursor API key configured; Gemini credits expired); no device, no live Figma",
+    "schema_version": 13,
+    "tables_added": [
+      "ai_settings",
+      "ai_requests",
+      "ai_jobs"
+    ],
+    "columns_added": [
+      "ai_suggestions.module",
+      "ai_suggestions.kind",
+      "ai_suggestions.target_type",
+      "ai_suggestions.target_ref",
+      "ai_suggestions.payload_json",
+      "ai_suggestions.provider",
+      "ai_suggestions.ai_request_id",
+      "ai_suggestions.clarification_id (nullable)"
+    ],
+    "services": [
+      "services/ai/config_store.py",
+      "services/ai/keystore.py",
+      "services/ai/providers.py",
+      "services/ai/guard.py",
+      "services/ai/service.py",
+      "services/ai/priority.py",
+      "services/ai/schemas.py",
+      "services/ai/modules.py",
+      "services/ai/jobs.py"
+    ],
+    "endpoints": [
+      "GET/PUT /api/ai/config",
+      "PUT/DELETE /api/ai/credentials/{provider}",
+      "POST /api/ai/test-connection",
+      "GET /api/ai/models",
+      "GET /api/ai/availability",
+      "GET /api/ai/usage",
+      "GET /api/ai/requests",
+      "POST /api/ai/analyse",
+      "GET /api/ai/module-suggestions",
+      "POST /api/ai/module-suggestions/{id}/decide",
+      "POST/GET /api/ai/jobs",
+      "GET /api/ai/jobs/{id}",
+      "POST /api/ai/jobs/{id}/cancel",
+      "POST /api/ai/jobs/{id}/resume"
+    ],
+    "ui": [
+      "Settings → AI Configuration (AiConfigurationPanel.tsx)",
+      "AiActionButton.tsx on Test Cases, Scripts, Reports, Locators, Clarifications",
+      "DFD Analyse with AI"
+    ],
+    "kb_rules": [
+      "kb:permanent-rule:ai-provider-cursor-primary",
+      "kb:permanent-rule:ai-processing-priority"
+    ],
+    "tests": {
+      "test_ai_service.py": "18/18",
+      "test_ingest_project_scoping.py": "3/3",
+      "full_backend": "132/132",
+      "tsc_app": "ok",
+      "vite_build": "ok"
+    },
+    "backups": [
+      "data/backups/portal.pre-cursor-ai-20261206-191333.db",
+      "data/backups/portal.pre-ai-v13-20261206-194359.db"
+    ],
+    "demo_actions": {
+      "dfd_version_1": "extracted from approved KB record, 15 edges, 0 tokens",
+      "mapping": "6 confirmed + 1 pseudo",
+      "compare": "13 match / 2 dfd_only / 0 conflicts",
+      "auto_resolution": "0 resolved / 17 open (DFD draft)"
+    },
+    "not_implemented": [
+      "navigation_analysis AI module (planned)",
+      "kb_improvement AI module (planned)",
+      "live Cursor validation (no key)"
     ]
   }
 }

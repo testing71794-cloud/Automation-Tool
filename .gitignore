@@ -28,3 +28,9 @@ dist/
 tmp_*
 tmp-*.json
 tmp_els.txt
+
+# Fernet / private keys (any path)
+*.pem
+*.key
+*.fernet
+fernet.key

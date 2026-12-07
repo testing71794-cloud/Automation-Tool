@@ -394,6 +394,7 @@ def _run_single_handler(session: Session, row: OrchestrationJob, project: Projec
             project_slug=project.slug,
             path=payload.get("path"),
             seed_nav_flows=bool(payload.get("seed_nav_flows", False)),
+            allow_global_legacy=bool(payload.get("allow_global_legacy", False)),
         )
     elif row.handler_type == "figma_check_changes":
         compare_to = (payload.get("compare_to") or "last_export").strip().lower()

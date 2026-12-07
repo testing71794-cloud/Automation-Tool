@@ -30,6 +30,23 @@ class Settings(BaseSettings):
     imports_dir: Path = DATA_DIR / "imports"
     config_dir: Path = DATA_DIR / "config"
     backups_dir: Path = DATA_DIR / "backups"
+    # DFD uploads: data/dfd/<project_slug>/<version>/ (env: DFD_DIR, DFD_MAX_UPLOAD_MB)
+    dfd_dir: Path = DATA_DIR / "dfd"
+    dfd_max_upload_mb: int = 20
+    # Runtime AI: Cursor SDK is the primary provider; Gemini is an optional fallback. Keys are never
+    # logged or returned. Env: CURSOR_API_KEY, CURSOR_MODEL ("auto" = best available), CURSOR_TIMEOUT_S,
+    # AI_SECRET_KEY (Fernet key for keys saved from the UI; else data/config/ai_secret.key).
+    cursor_api_key: str | None = None
+    cursor_model: str = "auto"
+    cursor_timeout_s: int = 180
+    ai_secret_key: str | None = None
+    ai_max_retries: int = 2
+    ai_max_input_kb: int = 256
+    # Env: GEMINI_API_KEY, GEMINI_MODEL, GEMINI_FALLBACK_MODELS (comma-separated), GEMINI_TIMEOUT_S
+    gemini_api_key: str | None = None
+    gemini_model: str = "gemini-2.5-flash"
+    gemini_fallback_models: str = "gemini-2.0-flash"
+    gemini_timeout_s: int = 90
     default_project_name: str = "HP Sprocket Sense"
     default_project_app_package: str = "com.caglobal.hp.sprocket"
     default_appium_url: str = "http://127.0.0.1:4723"
@@ -88,5 +105,6 @@ def ensure_directories() -> None:
         settings.imports_dir,
         settings.config_dir,
         settings.backups_dir,
+        settings.dfd_dir,
     ):
         path.mkdir(parents=True, exist_ok=True)

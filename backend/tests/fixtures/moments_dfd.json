@@ -1,0 +1,20 @@
+{
+  "name": "Moments - Application Navigation DFD (fixture derived from approved knowledge record 26)",
+  "edges": [
+    ["Clean state / Launch app", "Onboarding 1", "First launch"],
+    ["Onboarding 1", "Onboarding 2", "Swipe left / Next"],
+    ["Onboarding 2", "Onboarding 1", "Swipe right"],
+    ["Onboarding 2", "Onboarding 3", "Swipe left / Next"],
+    ["Onboarding 3", "Onboarding 2", "Swipe right"],
+    ["Onboarding 3", "Login screen", "Get started / Skip"],
+    ["Onboarding 1", "Login screen", "Skip (dashed)"],
+    ["Onboarding 2", "Login screen", "Skip (dashed)"],
+    ["Login screen", "Login screen", "Invalid input / credentials: show error; stay on Login"],
+    ["Login screen", "Sign Up screen", "Create an account"],
+    ["Sign Up screen", "Login screen", "Log in link"],
+    ["Sign Up screen", "Sign Up screen", "Validation / duplicate account: show error; stay on Sign Up"],
+    ["Sign Up screen", "Home screen", "Valid registration"],
+    ["Login screen", "Home screen", "Valid credentials"],
+    ["Home screen", "Login screen", "Log out"]
+  ]
+}

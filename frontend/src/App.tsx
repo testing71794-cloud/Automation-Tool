@@ -1,7 +1,10 @@
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { AppShell } from '@/components/layout/AppShell'
 import { DashboardPage } from '@/pages/DashboardPage'
+import { ProjectsPage } from '@/pages/ProjectsPage'
+import { AutomationWorkflowPage } from '@/pages/AutomationWorkflowPage'
 import { FigmaFlowPage } from '@/pages/FigmaFlowPage'
+import { ClarificationsPage } from '@/pages/ClarificationsPage'
 import { TestCasesPage } from '@/pages/TestCasesPage'
 import { LocatorsPage } from '@/pages/LocatorsPage'
 import { ScriptsPage } from '@/pages/ScriptsPage'
@@ -41,7 +44,10 @@ function PortalRoutes() {
         }
       >
         <Route path="/" element={<DashboardPage />} />
+        <Route path="/projects" element={<ProjectsPage />} />
+        <Route path="/workflow" element={<AutomationWorkflowPage />} />
         <Route path="/figma-flow" element={<FigmaFlowPage />} />
+        <Route path="/clarifications" element={<ClarificationsPage />} />
         <Route path="/test-cases" element={<TestCasesPage />} />
         <Route path="/locators" element={<LocatorsPage />} />
         <Route path="/scripts" element={<ScriptsPage />} />

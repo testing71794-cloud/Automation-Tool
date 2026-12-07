@@ -1,10 +1,11 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
-import { api, setUnauthorizedHandler, type AuthSession } from '@/lib/api'
+import { ApiError, api, setUnauthorizedHandler, type AuthSession } from '@/lib/api'
 
 type AuthContextValue = {
   session: AuthSession | null
   loading: boolean
   error: string | null
+  backendOffline: boolean
   login: (email: string, password: string) => Promise<void>
   logout: () => Promise<void>
   refresh: () => Promise<void>
@@ -16,14 +17,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<AuthSession | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [backendOffline, setBackendOffline] = useState(false)
 
   const refresh = useCallback(async () => {
     try {
       setSession(await api.authMe())
       setError(null)
+      setBackendOffline(false)
     } catch (e: unknown) {
       setSession(null)
-      setError(null)
+      const status = e instanceof ApiError ? e.status : -1
+      if (status === 0 || status === 502 || status === 503 || status === 504) {
+        setBackendOffline(true)
+        setError(String((e as Error).message || e))
+      } else {
+        setBackendOffline(false)
+        setError(null)
+      }
     } finally {
       setLoading(false)
     }
@@ -44,8 +54,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const login = async (email: string, password: string) => {
-    setSession(await api.authLogin(email, password))
+    const next = await api.authLogin(email, password)
+    setSession(next)
     setError(null)
+    setBackendOffline(false)
   }
 
   const logout = async () => {
@@ -54,7 +66,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   return (
-    <AuthContext.Provider value={{ session, loading, error, login, logout, refresh }}>
+    <AuthContext.Provider value={{ session, loading, error, backendOffline, login, logout, refresh }}>
       {children}
     </AuthContext.Provider>
   )

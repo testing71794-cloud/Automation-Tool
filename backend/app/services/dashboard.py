@@ -7,9 +7,11 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Element, Execution, GeneratedScript, Locator, NavFlow, Project, Screen, TestCase
+from app.models import Element, Execution, GeneratedScript, Locator, NavFlow, Project, Screen, TestCase, WorkflowJob
 from app.schemas import DashboardStats, ExecutionOut, LastRunStats
 from app.services.devices import list_android_devices, list_ios_devices_via_host
+from app.services.locator_management import summarize_locator_tiers
+from app.services.nav_flows import build_nav_flow_graph
 
 _MANUAL_TAG_RE = re.compile(
     r"(?:^|[\s|,;|/_\-])manual(?:[\s\-_]*(?:qa|hardware|e2e|only))?(?:$|[\s|,;|/_\-])",
@@ -157,7 +159,67 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
         "runtime_passed_pct": _pct(passed, total_cases),
     }
 
+    nav_graph = build_nav_flow_graph(db, pid)
+    tiers_summary = summarize_locator_tiers(db, pid, platform=platform)
+    approved_cases = (
+        db.scalar(
+            select(func.count())
+            .select_from(TestCase)
+            .where(in_project, TestCase.approval_status == "approved")
+        )
+        or 0
+    )
+    script_rows = list(
+        db.scalars(
+            select(GeneratedScript).where(
+                GeneratedScript.project_id == pid, GeneratedScript.platform == platform
+            )
+        ).all()
+    )
+    from app.services.script_readiness import compute_script_readiness
+
+    script_readiness_counts = {"Draft": 0, "Blocked": 0, "Ready for Execution": 0, "Runtime Verified": 0}
+    for sr in script_rows:
+        st_val = compute_script_readiness(db, sr).value
+        script_readiness_counts[st_val] = script_readiness_counts.get(st_val, 0) + 1
+    active_jobs = (
+        db.scalar(
+            select(func.count())
+            .select_from(WorkflowJob)
+            .where(WorkflowJob.project_id == pid, WorkflowJob.status.in_(("running", "paused", "pending")))
+        )
+        or 0
+    )
+    total_executions = (
+        db.scalar(select(func.count()).select_from(Execution).where(Execution.project_id == pid)) or 0
+    )
+    from app.models import QAClarification
+
+    open_clarifications = (
+        db.scalar(
+            select(func.count())
+            .select_from(QAClarification)
+            .where(QAClarification.project_id == pid, QAClarification.status == "open")
+        )
+        or 0
+    )
+    total_clarifications = (
+        db.scalar(select(func.count()).select_from(QAClarification).where(QAClarification.project_id == pid)) or 0
+    )
+
     meta = {
+        "workflow_counts": {
+            "resolved_nav_edges": len(nav_graph["edges"]),
+            "unresolved_nav_connections": len(nav_graph["unresolved_connections"]),
+            "open_clarifications": int(open_clarifications),
+            "total_clarifications": int(total_clarifications),
+            "approved_test_cases": int(approved_cases),
+            "draft_test_cases": int(total_cases - approved_cases),
+            "locator_tiers": tiers_summary["tiers"],
+            "script_readiness": script_readiness_counts,
+            "active_workflow_jobs": int(active_jobs),
+            "total_executions": int(total_executions),
+        },
         "definitions": {
             "total_cases": "Count of test_cases for the project.",
             "automation_eligible": (

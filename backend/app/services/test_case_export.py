@@ -84,7 +84,13 @@ def test_case_to_excel_row(tc: TestCase) -> list[Any]:
     """Map a TestCase ORM row to the 19 Master Spec columns (order fixed)."""
     android_actual = tc.android_status if tc.android_status not in ("pending",) else "Not Executed"
     ios_actual = tc.ios_status if tc.ios_status not in ("pending",) else "Not Executed"
-    tc_status = "Draft" if (tc.automation_tag or "").lower() == "generated" else ""
+    approval = (getattr(tc, "approval_status", None) or "").strip().lower()
+    if approval == "approved":
+        tc_status = "Approved"
+    elif approval == "rejected":
+        tc_status = "Rejected"
+    else:
+        tc_status = "Draft" if (tc.automation_tag or "").lower() == "generated" else (approval.title() if approval else "")
     return [
         tc.case_id,
         tc.figma_reference or "",

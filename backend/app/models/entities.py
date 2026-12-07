@@ -8,6 +8,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     ForeignKeyConstraint,
+    Index,
     Integer,
     String,
     Text,
@@ -66,6 +67,8 @@ class TestCase(Base):
     __tablename__ = "test_cases"
     __table_args__ = (
         UniqueConstraint("project_id", "case_id", name="uq_test_cases_project_case"),
+        Index("ix_test_cases_project_status", "project_id", "android_status", "ios_status"),
+        Index("ix_test_cases_project_approval", "project_id", "approval_status"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -95,6 +98,9 @@ class TestCase(Base):
     android_status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
     ios_status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
     has_script: Mapped[bool] = mapped_column(Boolean, default=False)
+    approval_status: Mapped[str | None] = mapped_column(String(32), default="draft", index=True)
+    approved_by: Mapped[str | None] = mapped_column(String(320))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_android_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_ios_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -168,6 +174,7 @@ class Locator(Base):
         UniqueConstraint(
             "project_id", "case_id", "element_key", "platform", name="uq_locator_project_identity"
         ),
+        Index("ix_locators_project_platform_status", "project_id", "platform", "verification_status"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -188,6 +195,12 @@ class Locator(Base):
     last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     notes: Mapped[str | None] = mapped_column(Text)
     source: Mapped[str] = mapped_column(String(64), default="import")
+    figma_file_key: Mapped[str | None] = mapped_column(String(128))
+    figma_version_id: Mapped[int | None] = mapped_column(Integer)
+    figma_screen_node_id: Mapped[str | None] = mapped_column(String(128))
+    figma_element_node_id: Mapped[str | None] = mapped_column(String(128))
+    figma_element_name: Mapped[str | None] = mapped_column(String(512))
+    provenance_status: Mapped[str | None] = mapped_column(String(32), default="figma_authoritative")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
@@ -216,6 +229,7 @@ class GeneratedScript(Base):
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     syntax_valid: Mapped[bool] = mapped_column(Boolean, default=False)
     syntax_message: Mapped[str | None] = mapped_column(Text)
+    semantic_json: Mapped[str | None] = mapped_column(Text)
     generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
@@ -226,6 +240,9 @@ class GeneratedScript(Base):
 
 class Execution(Base):
     __tablename__ = "executions"
+    __table_args__ = (
+        Index("ix_executions_project_created", "project_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     project_id: Mapped[int] = _project_fk()
@@ -252,6 +269,11 @@ class Execution(Base):
     report_excel: Mapped[str | None] = mapped_column(String(1024))
     report_html: Mapped[str | None] = mapped_column(String(1024))
     report_junit: Mapped[str | None] = mapped_column(String(1024))
+    app_build_path: Mapped[str | None] = mapped_column(String(1024))
+    execution_mode: Mapped[str | None] = mapped_column(String(64), default="protected_engine")
+    retry_of_run_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    reset_strategy: Mapped[str | None] = mapped_column(String(64), default="clean_run_start")
+    clean_state_json: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     project: Mapped[Project] = relationship()
@@ -262,6 +284,7 @@ class ExecutionResult(Base):
     __tablename__ = "execution_results"
     __table_args__ = (
         UniqueConstraint("execution_id", "case_id", name="uq_execution_case"),
+        Index("ix_execution_results_project_exec_status", "project_id", "execution_id", "status"),
         ForeignKeyConstraint(
             ["project_id", "case_id"],
             ["test_cases.project_id", "test_cases.case_id"],
@@ -376,6 +399,7 @@ class NavFlow(Base):
     __tablename__ = "nav_flows"
     __table_args__ = (
         UniqueConstraint("project_id", "flow_key", name="uq_nav_flows_project_key"),
+        Index("ix_nav_flows_project_screens", "project_id", "from_screen_id", "to_screen_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -463,6 +487,52 @@ class OrchestrationJob(Base):
     )
 
 
+class WorkflowJob(Base):
+    """Persistent, resumable end-to-end automation workflow (stages, context, gates in JSON)."""
+
+    __tablename__ = "workflow_jobs"
+    __table_args__ = (
+        Index("ix_workflow_jobs_project_status", "project_id", "status"),
+        Index("ix_workflow_jobs_project_created", "project_id", "created_at"),
+    )
+
+    job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    project_id: Mapped[int] = _project_fk()
+    job_type: Mapped[str] = mapped_column(String(64), nullable=False, default="pipeline", index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
+    current_stage: Mapped[str | None] = mapped_column(String(64))
+    stages_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    context_json: Mapped[str | None] = mapped_column(Text)
+    gate_json: Mapped[str | None] = mapped_column(Text)
+    idempotency_key: Mapped[str | None] = mapped_column(String(256), index=True)
+    message: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[str | None] = mapped_column(String(320))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class LocatorEvidence(Base):
+    """Device/runtime evidence attached to a locator; verified status requires a row here."""
+
+    __tablename__ = "locator_evidence"
+    __table_args__ = (
+        Index("ix_locator_evidence_project_locator", "project_id", "locator_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = _project_fk()
+    locator_id: Mapped[int] = mapped_column(Integer, ForeignKey("locators.id"), nullable=False, index=True)
+    job_id: Mapped[str | None] = mapped_column(String(36), index=True)
+    kind: Mapped[str] = mapped_column(String(64), nullable=False)
+    result: Mapped[str] = mapped_column(String(32), nullable=False)
+    device_udid: Mapped[str | None] = mapped_column(String(128))
+    artifact_path: Mapped[str | None] = mapped_column(String(1024))
+    detail: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class KnowledgeRecord(Base):
     __tablename__ = "knowledge_records"
     __table_args__ = (UniqueConstraint("seed_key", name="uq_knowledge_seed_key"),)
@@ -482,6 +552,11 @@ class KnowledgeRecord(Base):
     confidence: Mapped[float | None] = mapped_column(Float)
     evidence_ref: Mapped[str | None] = mapped_column(String(1024))
     seed_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    kb_category: Mapped[str | None] = mapped_column(String(64), index=True)
+    evidence_json: Mapped[str | None] = mapped_column(Text)
+    applicability_json: Mapped[str | None] = mapped_column(Text)
+    dependency_json: Mapped[str | None] = mapped_column(Text)
+    revalidation_status: Mapped[str | None] = mapped_column(String(32), default="current")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
@@ -537,3 +612,255 @@ class DeploymentGateApproval(Base):
     approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     notes: Mapped[str | None] = mapped_column(Text)
     evidence_ref: Mapped[str | None] = mapped_column(String(1024))
+
+
+class QAClarification(Base):
+    __tablename__ = "qa_clarifications"
+    __table_args__ = (
+        UniqueConstraint("project_id", "question_key", name="uq_qa_clarification_key"),
+        Index("ix_qa_clarifications_project_status", "project_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = _project_fk()
+    question_key: Mapped[str] = mapped_column(String(256), nullable=False)
+    module: Mapped[str | None] = mapped_column(String(256))
+    screen_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("screens.id"), nullable=True, index=True)
+    figma_node_id: Mapped[str | None] = mapped_column(String(128))
+    requirement_ref: Mapped[str | None] = mapped_column(String(256))
+    category: Mapped[str] = mapped_column(String(64), nullable=False, default="navigation", index=True)
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text)
+    evidence_json: Mapped[str | None] = mapped_column(Text)
+    options_json: Mapped[str | None] = mapped_column(Text)
+    assigned_to: Mapped[str | None] = mapped_column(String(320))
+    priority: Mapped[str] = mapped_column(String(32), nullable=False, default="medium")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="open", index=True)
+    answer: Mapped[str | None] = mapped_column(Text)
+    answer_meta_json: Mapped[str | None] = mapped_column(Text)
+    approved_by: Mapped[str | None] = mapped_column(String(320))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    impacted_json: Mapped[str | None] = mapped_column(Text)
+    history_json: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ExecutionPlan(Base):
+    __tablename__ = "execution_plans"
+    __table_args__ = (Index("ix_execution_plans_project_created", "project_id", "created_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    plan_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    project_id: Mapped[int] = _project_fk()
+    platform: Mapped[str] = mapped_column(String(16), nullable=False, default="android")
+    reset_strategy: Mapped[str] = mapped_column(String(64), nullable=False, default="clean_run_start")
+    journeys_json: Mapped[str | None] = mapped_column(Text)
+    classifications_json: Mapped[str | None] = mapped_column(Text)
+    blocked_cases_json: Mapped[str | None] = mapped_column(Text)
+    summary_json: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[str | None] = mapped_column(String(320))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DfdDocument(Base):
+    """Project navigation DFD (one logical document, many uploaded versions)."""
+
+    __tablename__ = "dfd_documents"
+    __table_args__ = (UniqueConstraint("project_id", "name", name="uq_dfd_documents_project_name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = _project_fk()
+    name: Mapped[str] = mapped_column(String(256), nullable=False)
+    current_version_id: Mapped[int | None] = mapped_column(Integer)
+    approved_version_id: Mapped[int | None] = mapped_column(Integer)
+    created_by: Mapped[str | None] = mapped_column(String(320))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class DfdVersion(Base):
+    __tablename__ = "dfd_versions"
+    __table_args__ = (
+        UniqueConstraint("document_id", "version_no", name="uq_dfd_versions_doc_version"),
+        Index("ix_dfd_versions_project_sha", "project_id", "sha256"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = _project_fk()
+    document_id: Mapped[int] = mapped_column(Integer, ForeignKey("dfd_documents.id"), nullable=False, index=True)
+    version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    filename: Mapped[str] = mapped_column(String(512), nullable=False)
+    file_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_path: Mapped[str] = mapped_column(String(1024), nullable=False)
+    sanitize_notes: Mapped[str | None] = mapped_column(Text)
+    extraction_status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
+    extraction_method: Mapped[str | None] = mapped_column(String(64))
+    extraction_json: Mapped[str | None] = mapped_column(Text)
+    ai_model: Mapped[str | None] = mapped_column(String(128))
+    ai_tokens_in: Mapped[int] = mapped_column(Integer, default=0)
+    ai_tokens_out: Mapped[int] = mapped_column(Integer, default=0)
+    approval_status: Mapped[str] = mapped_column(String(32), nullable=False, default="draft", index=True)
+    approved_by: Mapped[str | None] = mapped_column(String(320))
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    uploaded_by: Mapped[str | None] = mapped_column(String(320))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DfdNavigationEdge(Base):
+    __tablename__ = "dfd_navigation_edges"
+    __table_args__ = (Index("ix_dfd_edges_project_version", "project_id", "version_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = _project_fk()
+    version_id: Mapped[int] = mapped_column(Integer, ForeignKey("dfd_versions.id"), nullable=False, index=True)
+    seq: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    source_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    target_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    action: Mapped[str | None] = mapped_column(String(64))
+    direction: Mapped[str | None] = mapped_column(String(16))
+    label: Mapped[str | None] = mapped_column(Text)
+    edge_type: Mapped[str] = mapped_column(String(32), nullable=False, default="navigation")
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False, default="positive")
+    condition: Mapped[str | None] = mapped_column(Text)
+    is_start: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="extracted", index=True)
+    source_screen_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("screens.id"), nullable=True)
+    target_screen_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("screens.id"), nullable=True)
+    comparison: Mapped[str | None] = mapped_column(String(32), index=True)
+    comparison_json: Mapped[str | None] = mapped_column(Text)
+    nav_flow_id: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DfdScreenMapping(Base):
+    __tablename__ = "dfd_screen_mappings"
+    __table_args__ = (UniqueConstraint("version_id", "normalized_name", name="uq_dfd_mapping_version_name"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = _project_fk()
+    version_id: Mapped[int] = mapped_column(Integer, ForeignKey("dfd_versions.id"), nullable=False, index=True)
+    dfd_screen_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    normalized_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    screen_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("screens.id"), nullable=True)
+    figma_node_id: Mapped[str | None] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="unmapped", index=True)
+    match_rule: Mapped[str | None] = mapped_column(String(128))
+    candidates_json: Mapped[str | None] = mapped_column(Text)
+    is_pseudo: Mapped[bool] = mapped_column(Boolean, default=False)
+    confirmed_by: Mapped[str | None] = mapped_column(String(320))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AiSuggestion(Base):
+    """AI suggestion (QA answer or module suggestion); never applied without explicit QA approval."""
+
+    __tablename__ = "ai_suggestions"
+    __table_args__ = (
+        UniqueConstraint("project_id", "cache_key", name="uq_ai_suggestions_project_cache"),
+        Index("ix_ai_suggestions_project_status", "project_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = _project_fk()
+    clarification_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("qa_clarifications.id"), nullable=True, index=True
+    )
+    module: Mapped[str | None] = mapped_column(String(64))
+    kind: Mapped[str | None] = mapped_column(String(64))
+    target_type: Mapped[str | None] = mapped_column(String(64))
+    target_ref: Mapped[str | None] = mapped_column(String(256))
+    payload_json: Mapped[str | None] = mapped_column(Text)
+    provider: Mapped[str | None] = mapped_column(String(32))
+    ai_request_id: Mapped[int | None] = mapped_column(Integer)
+    cache_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    suggested_answer: Mapped[str | None] = mapped_column(Text)
+    suggested_screen_id: Mapped[int | None] = mapped_column(Integer)
+    reasoning: Mapped[str | None] = mapped_column(Text)
+    confidence: Mapped[float | None] = mapped_column(Float)
+    confidence_basis_json: Mapped[str | None] = mapped_column(Text)
+    evidence_json: Mapped[str | None] = mapped_column(Text)
+    model: Mapped[str | None] = mapped_column(String(128))
+    tokens_in: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_out: Mapped[int] = mapped_column(Integer, default=0)
+    batch_id: Mapped[str | None] = mapped_column(String(64))
+    final_answer: Mapped[str | None] = mapped_column(Text)
+    decided_by: Mapped[str | None] = mapped_column(String(320))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AiSetting(Base):
+    """Global AI configuration (Schema v13). Secret values are Fernet-encrypted, never returned."""
+
+    __tablename__ = "ai_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    value: Mapped[str | None] = mapped_column(Text)
+    is_secret: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_by: Mapped[str | None] = mapped_column(String(320))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class AiRequest(Base):
+    """One AI provider call (or cache hit): provider, model, real usage only, sanitized diagnostics."""
+
+    __tablename__ = "ai_requests"
+    __table_args__ = (
+        Index("ix_ai_requests_project_created", "project_id", "created_at"),
+        Index("ix_ai_requests_cache", "cache_key", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("projects.id"), index=True)
+    module: Mapped[str] = mapped_column(String(64), nullable=False)
+    task: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider: Mapped[str | None] = mapped_column(String(32))
+    model: Mapped[str | None] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    cache_key: Mapped[str | None] = mapped_column(String(64))
+    cache_hit: Mapped[bool] = mapped_column(Boolean, default=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    tokens_in: Mapped[int | None] = mapped_column(Integer)
+    tokens_out: Mapped[int | None] = mapped_column(Integer)
+    tokens_total: Mapped[int | None] = mapped_column(Integer)
+    cost_cents: Mapped[float | None] = mapped_column(Float)
+    usage_reported: Mapped[bool] = mapped_column(Boolean, default=False)
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    input_bytes: Mapped[int | None] = mapped_column(Integer)
+    image_count: Mapped[int] = mapped_column(Integer, default=0)
+    response_json: Mapped[str | None] = mapped_column(Text)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    error_message: Mapped[str | None] = mapped_column(Text)
+    fallback_trail_json: Mapped[str | None] = mapped_column(Text)
+    job_id: Mapped[int | None] = mapped_column(Integer)
+    actor: Mapped[str | None] = mapped_column(String(320))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AiJob(Base):
+    """Async batched AI job with progress, cancellation and resumable recovery."""
+
+    __tablename__ = "ai_jobs"
+    __table_args__ = (Index("ix_ai_jobs_project_status", "project_id", "status"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[int] = _project_fk()
+    module: Mapped[str] = mapped_column(String(64), nullable=False)
+    task: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    done: Mapped[int] = mapped_column(Integer, default=0)
+    params_json: Mapped[str | None] = mapped_column(Text)
+    progress_json: Mapped[str | None] = mapped_column(Text)
+    result_json: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by: Mapped[str | None] = mapped_column(String(320))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

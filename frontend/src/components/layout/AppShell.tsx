@@ -1,4 +1,4 @@
-import { Link, NavLink, Outlet } from 'react-router-dom'
+import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard,
   FileSpreadsheet,
@@ -7,12 +7,18 @@ import {
   PlayCircle,
   BarChart3,
   FolderOpen,
+  FolderKanban,
+  HelpCircle,
   Moon,
   Sun,
   PanelLeftClose,
   PanelLeftOpen,
   Workflow,
   Settings,
+  GitBranch,
+  BookOpen,
+  LogOut,
+  Smartphone,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { cn } from '@/lib/utils'
@@ -20,29 +26,64 @@ import { Button } from '@/components/ui/button'
 import { useProject } from '@/lib/project'
 import { useAuth } from '@/lib/auth'
 
-const navItems = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard },
-  { to: '/figma-flow', label: 'Figma & Flow', icon: Workflow },
-  { to: '/test-cases', label: 'Test Cases', icon: FileSpreadsheet },
-  { to: '/locators', label: 'Locators', icon: Crosshair },
-  { to: '/scripts', label: 'Scripts', icon: Code2 },
-  { to: '/execution', label: 'Execution', icon: PlayCircle },
-  { to: '/reports', label: 'Reports', icon: BarChart3 },
+type NavSection = {
+  label: string
+  items: Array<{ to: string; label: string; icon: typeof LayoutDashboard }>
+}
+
+const navSections: NavSection[] = [
+  {
+    label: 'Overview',
+    items: [
+      { to: '/', label: 'Dashboard', icon: LayoutDashboard },
+      { to: '/projects', label: 'Projects', icon: FolderKanban },
+      { to: '/workflow', label: 'Automation Workflow', icon: GitBranch },
+    ],
+  },
+  {
+    label: 'Design & Suite',
+    items: [
+      { to: '/figma-flow', label: 'Figma & Flow', icon: Workflow },
+      { to: '/clarifications', label: 'QA Clarifications', icon: HelpCircle },
+      { to: '/test-cases', label: 'Test Cases', icon: FileSpreadsheet },
+      { to: '/locators', label: 'Locators', icon: Crosshair },
+    ],
+  },
+  {
+    label: 'Automation & Quality',
+    items: [
+      { to: '/scripts', label: 'Scripts', icon: Code2 },
+      { to: '/execution', label: 'Automation Execution', icon: PlayCircle },
+      { to: '/reports', label: 'Reports', icon: BarChart3 },
+    ],
+  },
+  {
+    label: 'Administration',
+    items: [
+      { to: '/settings', label: 'Settings & Admin', icon: Settings },
+      { to: '/settings/knowledge', label: 'Knowledge Base', icon: BookOpen },
+    ],
+  },
 ]
 
 const NEW_PROJECT = '__new__'
 
 export function AppShell() {
-  const [collapsed, setCollapsed] = useState(false)
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem('map-sidebar') === 'collapsed')
   const [dark, setDark] = useState(() => localStorage.getItem('map-theme') === 'dark')
   const { project, projects, error, switchProject, createProject } = useProject()
-  const { session } = useAuth()
+  const { session, logout } = useAuth()
+  const navigate = useNavigate()
   const [projectError, setProjectError] = useState<string | null>(null)
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
     localStorage.setItem('map-theme', dark ? 'dark' : 'light')
   }, [dark])
+
+  useEffect(() => {
+    localStorage.setItem('map-sidebar', collapsed ? 'collapsed' : 'expanded')
+  }, [collapsed])
 
   const onProjectChange = async (value: string) => {
     setProjectError(null)
@@ -53,140 +94,207 @@ export function AppShell() {
         return
       }
       await switchProject(Number(value))
-    } catch (e: any) {
-      setProjectError(String(e.message || e))
+    } catch (e: unknown) {
+      setProjectError(String((e as Error).message || e))
     }
   }
 
+  const onSignOut = async () => {
+    await logout().catch(() => undefined)
+    navigate('/login', { replace: true })
+  }
+
+  const activeProjects = projects.filter((p) => !p.counts?.archived)
+
   return (
-    <div className="min-h-screen flex">
+    <div className="min-h-screen flex bg-[var(--color-bg)]">
       <aside
+        aria-label="Primary navigation"
         className={cn(
-          'sticky top-0 h-screen border-r border-border bg-navy-900 text-white transition-all duration-200 flex flex-col',
-          collapsed ? 'w-[76px]' : 'w-[260px]',
+          'sticky top-0 h-screen border-r border-white/10 bg-navy-950 text-slate-100 transition-all duration-200 flex flex-col shrink-0 z-20',
+          collapsed ? 'w-[72px]' : 'w-[264px]',
         )}
       >
-        <div className="flex items-center gap-3 px-4 h-16 border-b border-white/10">
-          <div className="h-9 w-9 rounded-lg bg-accent/90 grid place-items-center font-display font-bold">M</div>
+        <div className="flex items-center gap-3 px-4 h-16 border-b border-white/10 shrink-0">
+          <div className="h-9 w-9 rounded-xl bg-accent grid place-items-center text-white shadow-sm shrink-0">
+            <Smartphone className="h-4.5 w-4.5" />
+          </div>
           {!collapsed && (
-            <div>
-              <div className="font-display font-bold tracking-tight leading-tight">Mobile Automation</div>
-              <div className="text-xs text-slate-300">Portal</div>
+            <div className="min-w-0">
+              <div className="font-display text-sm font-bold tracking-tight text-white truncate">
+                Mobile Automation
+              </div>
+              <div className="text-[11px] text-slate-400">Enterprise QA Portal</div>
             </div>
           )}
         </div>
-        <div className="px-3 py-3 border-b border-white/10" title={project ? `Project: ${project.name}` : 'Project'}>
+
+        <div className="px-3 py-3 border-b border-white/10 shrink-0">
           {collapsed ? (
-            <div className="h-9 w-9 mx-auto rounded-lg bg-white/10 grid place-items-center">
+            <Link
+              to="/projects"
+              title={project ? `Active project: ${project.name}` : 'Projects'}
+              className="h-9 w-9 mx-auto rounded-lg bg-white/10 hover:bg-white/15 grid place-items-center text-slate-200"
+            >
               <FolderOpen className="h-4 w-4" />
-            </div>
+            </Link>
           ) : (
-            <div className="rounded-lg bg-white/10 px-3 py-2.5 space-y-1.5">
-              <div className="flex items-center gap-2 text-[11px] uppercase tracking-wide text-slate-300">
-                <FolderOpen className="h-3.5 w-3.5" /> Current project
+            <div className="rounded-xl bg-white/[0.06] border border-white/10 px-3 py-2.5 space-y-2">
+              <div className="flex items-center justify-between text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
+                <span className="flex items-center gap-1.5">
+                  <FolderOpen className="h-3 w-3 text-blue-400" /> Workspace ({activeProjects.length})
+                </span>
+                <Link to="/projects" className="text-blue-400 hover:text-blue-300">
+                  Manage
+                </Link>
               </div>
-              <div className="font-display font-semibold leading-tight" data-testid="active-project-name">
+              <div
+                className="font-display text-sm font-semibold text-white leading-tight truncate"
+                data-testid="active-project-name"
+                title={project?.name}
+              >
                 {project?.name ?? 'Loading…'}
               </div>
               {project && (
                 <select
                   aria-label="Switch project"
-                  className="w-full h-8 rounded-md border border-white/20 bg-navy-900 px-2 text-xs text-slate-100"
+                  className="w-full h-8 rounded-lg border border-white/15 bg-navy-900 px-2 text-xs text-slate-100 focus:border-blue-400"
                   value={String(project.id)}
                   onChange={(e) => onProjectChange(e.target.value)}
                 >
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name} ({p.counts.test_cases ?? 0} cases)
+                      {p.name}
+                      {p.counts?.archived ? ' [Archived]' : ''} ({p.counts.test_cases ?? 0} cases)
                     </option>
                   ))}
-                  <option value={NEW_PROJECT}>+ New project…</option>
+                  <option value={NEW_PROJECT}>+ Create new project…</option>
                 </select>
               )}
               {projectError && <div className="text-[11px] text-red-300">{projectError}</div>}
             </div>
           )}
         </div>
-        <nav className="flex-1 p-3 space-y-1">
-          {navItems.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              end={item.to === '/'}
-              className={({ isActive }) =>
-                cn(
-                  'flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium text-slate-200 hover:bg-white/10',
-                  isActive && 'bg-white/15 text-white shadow-sm',
-                )
-              }
-            >
-              <item.icon className="h-4 w-4 shrink-0" />
-              {!collapsed && <span>{item.label}</span>}
-            </NavLink>
+
+        <nav className="flex-1 overflow-y-auto px-2.5 py-2 space-y-2.5">
+          {navSections.map((section) => (
+            <div key={section.label} className="space-y-0.5">
+              {!collapsed && (
+                <div className="px-2.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  {section.label}
+                </div>
+              )}
+              {section.items.map((item) => (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.to === '/' || item.to === '/settings'}
+                  title={collapsed ? item.label : undefined}
+                  className={({ isActive }) =>
+                    cn(
+                      'flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium transition-colors',
+                      collapsed && 'justify-center px-0',
+                      isActive
+                        ? 'bg-accent text-white shadow-xs'
+                        : 'text-slate-300 hover:bg-white/10 hover:text-white',
+                    )
+                  }
+                >
+                  <item.icon className="h-4 w-4 shrink-0" />
+                  {!collapsed && <span className="truncate">{item.label}</span>}
+                </NavLink>
+              ))}
+            </div>
           ))}
         </nav>
-        <div className="p-2 border-t border-white/10 flex items-center gap-1">
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-8 w-8 text-white hover:bg-white/10"
-            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            onClick={() => setCollapsed((v) => !v)}
-          >
-            {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-8 w-8 text-white hover:bg-white/10"
-            title={dark ? 'Light theme' : 'Dark theme'}
-            onClick={() => setDark((v) => !v)}
-          >
-            {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-8 w-8 text-white hover:bg-white/10"
-            title="Knowledge Base"
-            asChild
-          >
-            <Link to="/settings">
-              <Settings className="h-4 w-4" />
-            </Link>
-          </Button>
+
+        <div className="p-2.5 border-t border-white/10 flex items-center justify-between gap-1 shrink-0">
+          <div className="flex items-center gap-1">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8 text-slate-300 hover:text-white hover:bg-white/10"
+              title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              onClick={() => setCollapsed((v) => !v)}
+            >
+              {collapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8 text-slate-300 hover:text-white hover:bg-white/10"
+              title={dark ? 'Switch to light theme' : 'Switch to dark theme'}
+              onClick={() => setDark((v) => !v)}
+            >
+              {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </Button>
+          </div>
+          {!collapsed && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-8 text-xs text-slate-300 hover:text-white hover:bg-white/10"
+              onClick={onSignOut}
+              title="Sign out"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span>Sign out</span>
+            </Button>
+          )}
         </div>
       </aside>
-      <main className="flex-1 min-w-0">
-        <header className="h-16 border-b border-border bg-surface/80 backdrop-blur sticky top-0 z-10 flex items-center justify-between px-6">
-          <div>
-            <div className="font-display text-lg font-bold text-navy-900 dark:text-white">Mobile Automation Portal</div>
-            <div className="text-xs text-muted">Local-first Appium testing for Android & iOS</div>
-          </div>
-          <div className="flex items-center gap-3">
-            {session && (
-              <span className="text-xs text-muted hidden sm:block">
-                {session.user.display_name}
-                {session.role_label ? ` · ${session.role_label}` : ''}
-              </span>
-            )}
+
+      <main className="flex-1 min-w-0 flex flex-col">
+        <header className="h-16 border-b border-border bg-surface/90 backdrop-blur sticky top-0 z-10 flex items-center justify-between gap-4 px-6 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
             {project && (
-              <div className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-border bg-surface px-3 py-1.5 text-sm">
-                <FolderOpen className="h-4 w-4 text-accent" />
-                <span className="text-muted">Project:</span>
-                <span className="font-semibold text-navy-900 dark:text-white">{project.name}</span>
+              <Link
+                to="/projects"
+                className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-border bg-slate-50 dark:bg-slate-900/60 px-3 py-1.5 text-xs hover:border-accent/60 transition-colors"
+              >
+                <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                <span className="text-muted">Active Project:</span>
+                <span className="font-semibold text-navy-950 dark:text-white">{project.name}</span>
+              </Link>
+            )}
+            <span className="hidden lg:inline-block text-xs text-muted truncate">
+              Appium Python · Deterministic Figma-to-Execution QA Platform
+            </span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <Button variant="secondary" size="sm" asChild className="hidden md:inline-flex">
+              <Link to="/workflow">
+                <GitBranch className="h-3.5 w-3.5" />
+                Workflow
+              </Link>
+            </Button>
+            {session && (
+              <div className="flex items-center gap-2.5 pl-2 border-l border-border">
+                <div className="h-8 w-8 rounded-full bg-accent/15 text-accent font-display font-bold text-xs grid place-items-center">
+                  {(session.user.display_name || session.user.email || 'U').slice(0, 2).toUpperCase()}
+                </div>
+                <div className="hidden sm:block leading-tight">
+                  <div className="text-xs font-semibold text-navy-950 dark:text-white">
+                    {session.user.display_name}
+                  </div>
+                  <div className="text-[11px] text-muted">{session.role_label || 'User'}</div>
+                </div>
               </div>
             )}
           </div>
         </header>
-        <div className="p-6">
-          {error && <div className="text-fail">Could not load project: {error}</div>}
+        <div className="p-6 max-w-[1600px] w-full mx-auto flex-1">
+          {error && (
+            <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-200">
+              Could not load project workspace: {error}
+            </div>
+          )}
           {project ? (
             <div key={project.id}>
               <Outlet />
             </div>
           ) : (
-            !error && <div className="text-muted">Loading project…</div>
+            !error && <div className="text-sm text-muted py-12 text-center">Loading active project workspace…</div>
           )}
         </div>
       </main>

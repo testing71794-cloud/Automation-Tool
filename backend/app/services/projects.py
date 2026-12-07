@@ -9,12 +9,16 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import (
+    AppConfig,
+    Element,
     ElementCheck,
     Execution,
     GeneratedScript,
     Locator,
+    NavFlow,
     Project,
     RequirementMapping,
+    Screen,
     TestCase,
     TestSuiteImport,
 )
@@ -128,18 +132,97 @@ def resolve_project(db: Session, project_id: int | None = None) -> Project:
     return get_active_project(db)
 
 
+def update_project(
+    db: Session,
+    project_id: int,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    app_package: str | None = None,
+    bundle_id: str | None = None,
+    figma_file_url: str | None = None,
+    figma_file_key: str | None = None,
+    archived: bool | None = None,
+) -> Project:
+    project = db.get(Project, project_id)
+    if not project:
+        raise ProjectNotFound(project_id)
+    if name is not None:
+        cleaned = name.strip()
+        if not cleaned:
+            raise ValueError("Project name cannot be empty")
+        conflict = db.scalar(
+            select(Project.id).where(func.lower(Project.name) == cleaned.lower(), Project.id != project_id)
+        )
+        if conflict:
+            raise ValueError(f"Project '{cleaned}' already exists")
+        project.name = cleaned
+    if description is not None:
+        project.description = description
+    if app_package is not None:
+        project.app_package = app_package or None
+    if bundle_id is not None:
+        project.bundle_id = bundle_id or None
+    if figma_file_url is not None:
+        project.figma_file_url = figma_file_url or None
+    if figma_file_key is not None:
+        project.figma_file_key = figma_file_key or None
+    if archived is not None:
+        cfg = db.scalar(
+            select(AppConfig).where(AppConfig.project_id == project_id, AppConfig.key == "project_archived")
+        )
+        val = "true" if archived else "false"
+        if cfg:
+            cfg.value = val
+        else:
+            db.add(AppConfig(project_id=project_id, key="project_archived", value=val))
+    db.commit()
+    db.refresh(project)
+    return project
+
+
+def is_project_archived(db: Session, project_id: int) -> bool:
+    cfg = db.scalar(
+        select(AppConfig).where(AppConfig.project_id == project_id, AppConfig.key == "project_archived")
+    )
+    return bool(cfg and cfg.value.strip().lower() == "true")
+
+
 def project_counts(db: Session, project_id: int) -> dict[str, int]:
     def count(model) -> int:  # noqa: ANN001
         return db.scalar(select(func.count()).select_from(model).where(model.project_id == project_id)) or 0
 
+    verified_locators = (
+        db.scalar(
+            select(func.count())
+            .select_from(Locator)
+            .where(Locator.project_id == project_id, Locator.verification_status == "verified")
+        )
+        or 0
+    )
+    approved_cases = (
+        db.scalar(
+            select(func.count())
+            .select_from(TestCase)
+            .where(TestCase.project_id == project_id, TestCase.approval_status == "approved")
+        )
+        or 0
+    )
+
     return {
+        "screens": count(Screen),
+        "elements": count(Element),
+        "nav_flows": count(NavFlow),
         "test_cases": count(TestCase),
+        "approved_cases": int(approved_cases),
         "element_checks": count(ElementCheck),
         "requirements": count(RequirementMapping),
         "locators": count(Locator),
+        "verified_locators": int(verified_locators),
         "scripts": count(GeneratedScript),
         "executions": count(Execution),
         "imports": count(TestSuiteImport),
+        "archived": 1 if is_project_archived(db, project_id) else 0,
     }
 
 

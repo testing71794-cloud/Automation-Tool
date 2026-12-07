@@ -546,6 +546,9 @@ def _exact_figma_locator_value(el: Element) -> str | None:
             return tid[:512]
     if key and not key.startswith(("uic-", "scr-")) and not re.fullmatch(r"\d+:\d+", key):
         return key[:512]
+    if re.fullmatch(r"\d+:\d+(#\d+)?", key):
+        # Parser v2 keys elements without a TestID/accessibility ID by node id: report as missing.
+        return None
     return _draft_a11y_value(el, None)
 
 
@@ -911,7 +914,15 @@ def discover_and_map(
     link_screens: bool = True,
     map_elements: bool = True,
     flag_stale: bool = True,
+    allow_legacy_cache: bool = False,
 ) -> dict[str, Any]:
+    """Strict Figma-first locator synchronization.
+
+    Appium runtime caches MUST NOT auto-create production locators or remap screens (§3).
+    Delegates to figma_locator_sync.sync_locators_strict_from_figma by default.
+    """
+    from app.services.figma_locator_sync import sync_locators_strict_from_figma
+
     before_cases = db.scalar(select(func.count()).select_from(TestCase).where(TestCase.project_id == project_id)) or 0
     before_locators = db.scalar(select(func.count()).select_from(Locator).where(Locator.project_id == project_id)) or 0
     before_loc_linked = (
@@ -931,35 +942,17 @@ def discover_and_map(
         or 0
     )
 
-    import_stats = import_cache_locators(db, project_id, platform=platform)
-    link_stats = link_screen_ids(db, project_id) if link_screens else {"cases_linked": 0, "locators_linked": 0}
-    figma_sync_stats = sync_figma_extracted_locators(db, project_id, platform=platform)
-
-    auto_ui_total = (
-        db.scalar(
-            select(func.count())
-            .select_from(TestCase)
-            .where(TestCase.project_id == project_id, TestCase.case_id.like("AUTO-UI-%"))
-        )
-        or 0
+    import_stats = (
+        import_cache_locators(db, project_id, platform=platform)
+        if allow_legacy_cache
+        else {"created": 0, "updated": 0, "skipped": 0, "policy": "disabled_figma_single_source_of_truth"}
     )
-    auto_ui_with_locators = (
-        db.scalar(
-            select(func.count(func.distinct(Locator.case_id))).where(
-                Locator.project_id == project_id,
-                Locator.case_id.like("AUTO-UI-%"),
-            )
-        )
-        or 0
-    )
-    cache_empty = len(load_cache_screens()) == 0
+    link_stats = link_screen_ids(db, project_id) if (link_screens and allow_legacy_cache) else {"cases_linked": 0, "locators_linked": 0}
+    figma_sync_stats = sync_locators_strict_from_figma(db, project_id, platform=platform)
     draft_stats: dict[str, int] = {"created": 0, "updated": 0, "skipped": 0, "cases_touched": 0}
-    if auto_ui_total and (cache_empty or auto_ui_with_locators == 0):
-        draft_stats = propose_figma_draft_locators(db, project_id, platform=platform)
-
-    map_stats = map_figma_elements(db, project_id) if map_elements else {"locators_mapped": 0, "element_checks_mapped": 0}
-    stale_stats = flag_stale_locators(db, project_id, platform=platform) if flag_stale else {
-        "stale_marked": 0,
+    map_stats = {"locators_mapped": 0, "element_checks_mapped": 0}
+    stale_stats = {
+        "stale_marked": figma_sync_stats.get("marked_stale_count", 0),
         "verified_stale_candidates": 0,
     }
 
