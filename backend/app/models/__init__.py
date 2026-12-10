@@ -34,6 +34,8 @@ from app.models.entities import (
     WorkerDevice,
     WorkflowJob,
 )
+from app.models.device_capture import DeviceCapture, DeviceCapturedElement
+from app.models import removal_filter  # noqa: F401  (registers the soft-removed screen filter)
 
 __all__ = [
     "AiJob",
@@ -42,6 +44,8 @@ __all__ = [
     "AiSuggestion",
     "AppConfig",
     "DeploymentGateApproval",
+    "DeviceCapture",
+    "DeviceCapturedElement",
     "DfdDocument",
     "DfdNavigationEdge",
     "DfdScreenMapping",

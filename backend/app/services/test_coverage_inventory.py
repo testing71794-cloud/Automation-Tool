@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Element, NavFlow, RequirementMapping, Screen, TestCase
+from app.models import Element, Locator, NavFlow, RequirementMapping, Screen, TestCase
 from app.services.nav_flows import action_label_from_steps_json
 
 _DECORATIVE = frozenset(
@@ -56,6 +56,9 @@ def _screen_prefix(screen: Screen) -> str:
 
 
 def _is_decorative(el: Element) -> bool:
+    from app.services.figma_locator_sync import extract_exact_figma_locator
+    if extract_exact_figma_locator(el):
+        return False
     et = (el.type or "").strip().lower()
     return et in _DECORATIVE
 
@@ -70,11 +73,13 @@ def _is_actionable(el: Element) -> bool:
 
 
 def _hardware_blocked_hint(screen: Screen, elements: list[Element]) -> str | None:
-    blob = " | ".join(
-        [screen.name or "", screen.screen_code or ""]
-        + [f"{el.name} {el.type}" for el in elements]
-    )
-    if re.search(r"\b(printer|firmware|bluetooth\s*pair)\b", blob, re.IGNORECASE):
+    """Hardware gate only when the SCREEN itself is a hardware step (name/code), never from copy.
+
+    Onboarding slides mention "printer" in marketing text (e.g. ON_06B); that is not a hardware dependency.
+    """
+    del elements  # element copy is not evidence of a hardware-only screen
+    blob = f"{screen.name or ''} | {screen.screen_code or ''}"
+    if re.search(r"\b(printer\s+setup|pair(?:ing)?\s+(?:a\s+)?printer|firmware|bluetooth\s*pair)\b", blob, re.IGNORECASE):
         return "Hardware-dependent screen; navigation may be blocked without device fixture."
     return None
 
@@ -114,6 +119,10 @@ def _flatten_nav_steps(steps_payload: Any, *, max_items: int = 24) -> list[str]:
 
 CATEGORIES = ("navigation", "functional", "ui", "additional")
 
+_FUNCTIONAL_TYPES = frozenset(
+    {"button", "checkbox", "dropdown", "gesture_region", "input", "link", "list_item", "tab", "toggle", "control", "component"}
+)
+# Functional coverage denominator: interactive controls only (copy/labels/headings are UI-verified, not functional).
 _GESTURE_RE = re.compile(r"\b(swipe|gesture|drag|long\s*press)\b", re.IGNORECASE)
 _OVERLAY_RE = re.compile(r"\b(overlay|dialog|modal|dismiss|popup|alert)\b", re.IGNORECASE)
 
@@ -285,9 +294,15 @@ def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) ->
     ).all()
     for row in rows:
         sid = row.screen_id
-        if sid is None:
+        if sid is None or row.approval_status == "rejected":
             continue
         td = _loads(row.test_data)
+        if isinstance(td, dict):
+            meta = td.get("metadata") or {}
+            if td.get("clarification_required") or (isinstance(meta, dict) and (meta.get("nav_path_status") not in (None, "resolved", "complete") or meta.get("clarification_required"))):
+                continue
+        if "BLOCKED —" in (row.steps or ""):
+            continue
         explicit_ids = (td.get("inventory_item_ids") or []) if isinstance(td, dict) else []
         explicit_single = td.get("inventory_item_id") if isinstance(td, dict) else None
         if explicit_ids or explicit_single:
@@ -304,6 +319,60 @@ def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) ->
             if cat:
                 covered.add(f"{cat}:{sid}")
                 covered.add(f"legacy:{cat}:{sid}")
+
+    # Element keys that carry a Figma Automation ID (non-removed locator rows), for automation-level coverage.
+    automatable_keys = {
+        str(loc.element_key)
+        for loc in db.scalars(select(Locator).where(Locator.project_id == project_id)).all()
+        if loc.element_key and not loc.screen_removed
+    }
+    # Structured evidence from the current generator format (APPROVED, NAV-PATH-resolved cases only):
+    # locator_refs -> element UI coverage; quoted locator in steps -> functional (interaction) coverage;
+    # navigation_path -> verified journey screens and exact transition (flow) coverage.
+    for row in rows:
+        if (row.approval_status or "").lower() != "approved" or row.screen_id is None:
+            continue
+        td = _loads(row.test_data)
+        if not isinstance(td, dict):
+            continue
+        meta = td.get("metadata") or {}
+        if isinstance(meta, dict) and meta.get("nav_path_status") not in (None, "resolved", "complete"):
+            continue
+        sid = row.screen_id
+        steps_txt = row.steps or ""
+        nav_steps = [s for s in (td.get("navigation_path") or []) if isinstance(s, dict)]
+        actioned = {
+            str(s["locator_key"])
+            for s in nav_steps
+            if s.get("kind") in {"tap", "input", "toggle"} and s.get("locator_key")
+        }
+        for ref in td.get("locator_refs") or []:
+            eid = ref.get("element_id") if isinstance(ref, dict) else None
+            if not eid:
+                continue
+            ekey = str(ref.get("element_key") or "")
+            if ekey not in automatable_keys:
+                continue  # no Figma Automation ID: listed as blocked for automation, never counted as covered
+            covered.add(f"ui:{sid}:el:{eid}")
+            key = str(ref.get("locator_key") or "")
+            if key and (key in actioned or f"'{key}'" in steps_txt or ekey in actioned):
+                covered.add(f"functional:{sid}:el:{eid}")
+        for ver in td.get("tc_seq_element_verification") or []:
+            if (
+                isinstance(ver, dict)
+                and ver.get("element_id")
+                and ver.get("automation") in {"figma_locator", "developer_locator"}
+            ):
+                covered.add(f"ui:{sid}:el:{ver['element_id']}")
+        for st in td.get("navigation_path") or []:
+            if not isinstance(st, dict):
+                continue
+            if st.get("kind") == "verify_screen" and st.get("screen_id"):
+                covered.add(f"navigation:{st['screen_id']}:journey")
+            fid = st.get("flow_id")
+            if fid and st.get("from_screen_id") and st.get("to_screen_id"):
+                covered.add(f"navigation:{st['from_screen_id']}:outgoing:{fid}")
+                covered.add(f"navigation:{st['to_screen_id']}:incoming:{fid}")
     return covered
 
 
@@ -441,6 +510,8 @@ def build_coverage_inventory(
 
         for el in actionable:
             et = (el.type or "").lower()
+            if et not in _FUNCTIONAL_TYPES:
+                continue  # functional items are interactive controls only
             items.append(
                 {
                     "item_id": f"functional:{screen.id}:el:{el.id}",
@@ -513,8 +584,13 @@ def build_coverage_inventory(
     for item in items:
         iid = item["item_id"]
         legacy_key = f"legacy:{item['category']}:{item['screen_id']}"
-        if iid in already_covered or legacy_key in already_covered:
+        if item.get("blocked") or item.get("clarification_required"):
+            item["status"] = "pending"
+        elif iid in already_covered:
             item["status"] = "covered"
+        elif item.get("status") == "covered":
+            # A category-level legacy claim is not exact item-level evidence.
+            item["status"] = "pending"
 
     metrics: dict[str, dict[str, Any]] = {}
     for cat in CATEGORIES:
@@ -553,6 +629,9 @@ def build_coverage_report(
 ) -> dict[str, Any]:
     proposed_ids: set[str] = set()
     for c in candidates:
+        meta = c.get("metadata") or {}
+        if c.get("blocked") or c.get("blocked_reason") or c.get("clarification_required") or meta.get("clarification_required") or meta.get("nav_path_status") not in (None, "resolved", "complete"):
+            continue
         if c.get("inventory_item_id"):
             proposed_ids.add(str(c["inventory_item_id"]))
         for iid in c.get("inventory_item_ids") or []:
@@ -566,13 +645,12 @@ def build_coverage_report(
 
     for item in inventory.get("items") or []:
         iid = item["item_id"]
-        if item.get("status") == "covered" or iid in proposed_ids:
-            covered.append(iid)
-            continue
         if item.get("blocked"):
             blocked.append(iid)
         elif item.get("clarification_required"):
             clarification_required.append(iid)
+        elif item.get("status") == "covered":
+            covered.append(iid)
         elif item.get("verification") == "visual_check":
             clarification_required.append(iid)
         else:
@@ -586,6 +664,7 @@ def build_coverage_report(
     )
     return {
         "covered": covered,
+        "proposed": sorted(set(uncovered) & proposed_ids),
         "uncovered": uncovered,
         "duplicates": duplicates,
         "unsupported": unsupported,
@@ -637,14 +716,14 @@ def _dimension_breakdown(
     per_dim: dict[str, list[dict[str, Any]]] = {d: [] for d in DIMENSIONS}
     for item in items:
         iid = item["item_id"]
-        if item.get("status") == "covered":
-            state = "covered"
-        elif iid in proposed_ids:
-            state = "proposed"
-        elif iid in blocked:
+        if iid in blocked:
             state = "blocked"
         elif iid in clarification:
             state = "clarification_required"
+        elif item.get("status") == "covered":
+            state = "covered"
+        elif iid in proposed_ids:
+            state = "proposed"
         else:
             state = "uncovered"
         row = {

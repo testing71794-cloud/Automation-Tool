@@ -2,9 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { DfdNavigationSection } from '@/components/DfdNavigationSection'
+import { FigmaHierarchyTree } from '@/components/FigmaHierarchyTree'
+import { ScreenRemovalDialog, type ScreenRemovalMode, useScreenRemovalAccess } from '@/components/ScreenRemovalDialog'
 import {
   api,
   type FigmaConfig,
+  type FigmaFetchProgress,
+  type FigmaHierarchyResponse,
   type FigmaVersion,
   type NavFlow,
   type NavFlowGraph,
@@ -104,6 +108,11 @@ export function FigmaFlowPage() {
   const [versions, setVersions] = useState<FigmaVersion[]>([])
   const [screens, setScreens] = useState<ScreenRow[]>([])
   const [screenTotal, setScreenTotal] = useState(0)
+  const [removedScreens, setRemovedScreens] = useState<ScreenRow[]>([])
+  const [removedTotal, setRemovedTotal] = useState(0)
+  const [showRemoved, setShowRemoved] = useState(false)
+  const [removal, setRemoval] = useState<{ mode: ScreenRemovalMode; ids: number[] } | null>(null)
+  const { canRemove, canDelete } = useScreenRemovalAccess()
   const [flows, setFlows] = useState<NavFlow[]>([])
   const [flowGraph, setFlowGraph] = useState<NavFlowGraph | null>(null)
   const [navDiag, setNavDiag] = useState<any | null>(null)
@@ -113,6 +122,10 @@ export function FigmaFlowPage() {
   const [flowGraphZoom, setFlowGraphZoom] = useState(1)
   const [config, setConfig] = useState<FigmaConfig | null>(null)
   const [figmaConn, setFigmaConn] = useState<Record<string, unknown> | null>(null)
+  const [figmaReadiness, setFigmaReadiness] = useState<Record<string, unknown> | null>(null)
+  const [figmaHierarchy, setFigmaHierarchy] = useState<FigmaHierarchyResponse | null>(null)
+  const [fetchProgress, setFetchProgress] = useState<FigmaFetchProgress | null>(null)
+  const [parentNodeInput, setParentNodeInput] = useState('')
   const [figmaUrl, setFigmaUrl] = useState('')
   const [figmaToken, setFigmaToken] = useState('')
   const [connectionTest, setConnectionTest] = useState<Record<string, unknown> | null>(null)
@@ -137,6 +150,7 @@ export function FigmaFlowPage() {
   const cancelConvertRef = useRef(false)
   const [nowTick, setNowTick] = useState(() => Date.now())
   const pollRef = useRef<number | null>(null)
+  const fetchPollRef = useRef<number | null>(null)
 
   const screenById = useMemo(() => {
     const map = new Map<number, ScreenRow>()
@@ -151,11 +165,18 @@ export function FigmaFlowPage() {
     }
   }
 
+  const stopFetchPoll = () => {
+    if (fetchPollRef.current != null) {
+      window.clearInterval(fetchPollRef.current)
+      fetchPollRef.current = null
+    }
+  }
+
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
-      const [v, s, f, graph, cfg, connDry, diag] = await Promise.all([
+      const [v, s, f, graph, cfg, connDry, diag, removedList, readyRep, hierData] = await Promise.all([
         api.figmaVersions(),
         api.screens({ q: search || undefined, limit: 500 }),
         api.navFlows(),
@@ -163,15 +184,22 @@ export function FigmaFlowPage() {
         api.figmaConfig(),
         api.figmaConnectionStatus(false),
         api.navFlowDiagnostics().catch(() => null),
+        api.screens({ q: search || undefined, limit: 500, removed: true }).catch(() => ({ total: 0, items: [] })),
+        api.figmaReadiness(false).catch(() => null),
+        api.figmaHierarchy().catch(() => null),
       ])
       setVersions(v)
       setScreens(s.items)
       setScreenTotal(s.total)
+      setRemovedScreens(removedList.items)
+      setRemovedTotal(removedList.total)
       setFlows(f)
       setFlowGraph(graph)
       setNavDiag(diag)
       setConfig(cfg)
       setFigmaConn(connDry)
+      setFigmaReadiness(readyRep)
+      setFigmaHierarchy(hierData)
       setFigmaUrl((prev) => prev || cfg.figma_file_url || cfg.figma_file_key || '')
       setSelectedScreen((prev) => {
         if (!prev) return null
@@ -193,7 +221,13 @@ export function FigmaFlowPage() {
     return () => window.clearTimeout(t)
   }, [query])
 
-  useEffect(() => () => stopPoll(), [])
+  useEffect(
+    () => () => {
+      stopPoll()
+      stopFetchPoll()
+    },
+    [],
+  )
 
   // Tick every 60s so the 90-day reverse countdown stays fresh without refetching.
   useEffect(() => {
@@ -268,11 +302,19 @@ export function FigmaFlowPage() {
       const cfg = await api.updateFigmaConfig({ figma_access_token: value })
       setConfig(cfg)
       setFigmaToken('')
+      const acct = cfg.account?.email || cfg.account?.handle || null
       setMessage(
-        cfg.token_masked
-          ? `Figma token saved (${cfg.token_masked}) · 90-day validity started`
-          : 'Figma token saved · 90-day validity started',
+        [
+          cfg.token_masked ? `Figma token saved (${cfg.token_masked})` : 'Figma token saved',
+          '90-day validity started',
+          'Provider rate limits remain applicable',
+          acct ? `account ${acct}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · '),
       )
+      const conn = await api.figmaConnectionStatus(false)
+      setFigmaConn(conn)
     } catch (e: unknown) {
       setError(errText(e))
     } finally {
@@ -288,6 +330,7 @@ export function FigmaFlowPage() {
     try {
       const dry = await api.figmaConnectionStatus(false)
       setConnectionTest(dry)
+      setFigmaConn(dry)
       const ok = Boolean(dry.ok)
       if (!ok) {
         setMessage(String(dry.message || 'Connection check failed'))
@@ -296,6 +339,9 @@ export function FigmaFlowPage() {
       if (config?.token_configured && !config?.token_expired) {
         const ping = await api.figmaConnectionStatus(true)
         setConnectionTest(ping)
+        setFigmaConn(ping)
+        const cfg = await api.figmaConfig()
+        setConfig(cfg)
         setMessage(String(ping.message || (ping.ok ? 'Figma API reachable' : 'Connection check failed')))
       } else {
         setMessage(String(dry.message || 'Dry validation OK'))
@@ -328,27 +374,91 @@ export function FigmaFlowPage() {
     setBusy('fetch')
     setMessage(null)
     setError(null)
-    try {
-      if (figmaUrl.trim()) {
-        await api.updateFigmaConfig({ figma_file_url: figmaUrl.trim() })
+    stopFetchPoll()
+    const fetchStartedAt = Date.now()
+    setFetchProgress({
+      project_id: project?.id ?? 0,
+      status: 'running',
+      stage: 'starting',
+      label: 'Starting Figma fetch…',
+      percent: 5,
+      elapsed_ms: 0,
+    })
+    fetchPollRef.current = window.setInterval(async () => {
+      try {
+        const snap = await api.figmaFetchProgress()
+        if (snap && snap.status !== 'idle') {
+          setFetchProgress({
+            ...snap,
+            elapsed_ms: snap.elapsed_ms || Date.now() - fetchStartedAt,
+          })
+        } else {
+          setFetchProgress((prev) =>
+            prev ? { ...prev, elapsed_ms: Date.now() - fetchStartedAt } : prev,
+          )
+        }
+      } catch {
+        setFetchProgress((prev) =>
+          prev ? { ...prev, elapsed_ms: Date.now() - fetchStartedAt } : prev,
+        )
       }
+    }, 600)
+    try {
+      // Explicit Fetch honors the provider cooldown and reuses a matching snapshot.
       const result = await api.fetchFigma({
         file_url: figmaUrl.trim() || undefined,
         persist_config: true,
         ingest_after_fetch: true,
         seed_nav_flows: true,
+        force_live_fetch: false,
       })
       const ds = result.data_source ? ` · source=${String(result.data_source)}` : ''
       const rl = result.rate_limit as Record<string, unknown> | undefined
       const rlHint =
         rl?.limited && rl.limited_until
-          ? ` · rate-limited until ${String(rl.limited_until)}`
+          ? ` · Figma retry after ${new Date(String(rl.limited_until)).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST`
           : ''
-      setMessage(String(result.message || JSON.stringify(result)) + ds + rlHint)
+      const ok = Boolean(result.ok)
+      const scopeHint = result.scope_node_id ? ` · selected node ${String(result.scope_node_id)}` : ''
+      const msg = String(result.message || JSON.stringify(result)) + ds + scopeHint + rlHint
+      if (ok) {
+        setMessage(msg)
+      } else {
+        setError(msg)
+      }
+      const finalProgress = await api.figmaFetchProgress().catch(() => null)
+      if (finalProgress && finalProgress.status !== 'idle') {
+        setFetchProgress(finalProgress)
+      } else {
+        setFetchProgress({
+          project_id: project?.id ?? 0,
+          status: ok ? 'completed' : 'failed',
+          stage: ok ? 'completed' : 'failed',
+          label: ok ? 'Figma fetch complete' : 'Figma fetch did not complete',
+          detail: msg,
+          percent: 100,
+          elapsed_ms: Date.now() - fetchStartedAt,
+        })
+      }
+      const cfg = await api.figmaConfig()
+      setConfig(cfg)
+      const conn = await api.figmaConnectionStatus(false)
+      setFigmaConn(conn)
       await load()
     } catch (e: unknown) {
-      setError(errText(e))
+      const errMsg = errText(e)
+      setError(errMsg)
+      setFetchProgress({
+        project_id: project?.id ?? 0,
+        status: 'failed',
+        stage: 'failed',
+        label: 'Figma fetch failed',
+        detail: errMsg,
+        percent: 100,
+        elapsed_ms: Date.now() - fetchStartedAt,
+      })
     } finally {
+      stopFetchPoll()
       setBusy(null)
     }
   }
@@ -569,7 +679,13 @@ export function FigmaFlowPage() {
       }
       current = { ...current, status: 'completed', finishedAt: new Date().toISOString() }
       setConvertJob(current)
-      setMessage(`${fixGapsOnly ? 'Fix coverage gaps' : 'Convert'} complete · inserted ${current.inserted} case(s) across ${current.screenIds.length} screen(s)`)
+      const skipHint =
+        current.inserted === 0 && current.candidates === 0
+          ? ' · no new drafts (categories already covered, screens lack elements, or navigation still needs QA path)'
+          : ''
+      setMessage(
+        `${fixGapsOnly ? 'Fix coverage gaps' : 'Convert'} complete · inserted ${current.inserted} case(s) · ${current.candidates} candidate(s) across ${current.screenIds.length} screen(s)${skipHint}`,
+      )
       await refreshCoverage(current.screenIds)
     } catch (e: unknown) {
       current = { ...current, status: 'failed', error: errText(e), finishedAt: new Date().toISOString() }
@@ -626,11 +742,26 @@ export function FigmaFlowPage() {
         : it.state !== 'covered',
   )
 
-  const modules = useMemo(() => [...new Set(screens.map(screenModule))].sort(), [screens])
+  const listedScreens = showRemoved ? removedScreens : screens
+  const modules = useMemo(() => [...new Set(listedScreens.map(screenModule))].sort(), [listedScreens])
   const visibleScreens = useMemo(
-    () => (moduleFilter ? screens.filter((s) => screenModule(s) === moduleFilter) : screens),
-    [screens, moduleFilter],
+    () => (moduleFilter ? listedScreens.filter((s) => screenModule(s) === moduleFilter) : listedScreens),
+    [listedScreens, moduleFilter],
   )
+  const checkedListedIds = listedScreens.filter((s) => checkedScreenIds.has(s.id)).map((s) => s.id)
+  const toggleRemovedView = (next: boolean) => {
+    setShowRemoved(next)
+    setModuleFilter('')
+    clearSelection()
+  }
+  const closeRemoval = async (changed: boolean) => {
+    setRemoval(null)
+    if (changed) {
+      clearSelection()
+      setSelectedScreen(null)
+      await load()
+    }
+  }
   const selectedRows = useMemo(() => screens.filter((s) => checkedScreenIds.has(s.id)), [screens, checkedScreenIds])
   const selectedElementCount = selectedRows.reduce((n, s) => n + (s.element_count ?? 0), 0)
   const selectedLocatorCount = selectedRows.reduce((n, s) => n + (s.locator_count ?? 0), 0)
@@ -750,8 +881,26 @@ export function FigmaFlowPage() {
     )
   }
 
-  const resolvedFlowCount = flows.filter((f) => f.from_screen_id != null && f.to_screen_id != null).length
-  const unresolvedFlowCount = Math.max(0, flows.length - resolvedFlowCount)
+  // KPI must count Figma prototype / clarified navigation edges only — not DFD seed stubs
+  // (dfd1.*, dfd2.*, meta.*, runtime.*) that lack endpoints and inflate "Unresolved Flows".
+  const prototypeFlows = flows.filter((f) => {
+    const key = (f.flow_key || '').toLowerCase()
+    if (key.startsWith('figma.nav.') || key.startsWith('figma.nav')) return true
+    let kind = ''
+    try {
+      const body = f.steps_json ? (JSON.parse(f.steps_json) as { kind?: string; evidence?: string }) : null
+      kind = String(body?.kind || body?.evidence || '')
+    } catch {
+      kind = ''
+    }
+    if (['resolved_edge', 'unresolved', 'interaction', 'reaction'].includes(kind)) return true
+    if (['figma_reaction', 'rest_interactions', 'plugin_reactions', 'qa_clarification', 'human_clarification'].includes(kind))
+      return true
+    return false
+  })
+  const resolvedFlowCount = prototypeFlows.filter((f) => f.from_screen_id != null && f.to_screen_id != null).length
+  const unresolvedFlowCount = Math.max(0, prototypeFlows.length - resolvedFlowCount)
+  const stubFlowCount = Math.max(0, flows.length - prototypeFlows.length)
 
   return (
     <div className="space-y-6">
@@ -767,7 +916,9 @@ export function FigmaFlowPage() {
         badge={
           config?.token_configured ? (
             <Badge className="bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-200 dark:border-emerald-900">
-              Token Configured
+              {config.account?.email || config.account?.handle
+                ? `Token · ${config.account.email || config.account.handle}`
+                : 'Token Configured'}
             </Badge>
           ) : (
             <Badge className="bg-amber-50 text-amber-800 border border-amber-200 dark:bg-amber-950/50 dark:text-amber-200">
@@ -783,7 +934,7 @@ export function FigmaFlowPage() {
             <Button size="sm" variant="accent" onClick={() => onPipeline(false)} disabled={!!busy}>
               {busy === 'pipeline' ? 'Running Pipeline…' : 'Run End-to-End Pipeline'}
             </Button>
-            <ClearModuleDataButton module="figma_flow" />
+            <ClearModuleDataButton module="figma_inventory" alternatives={['figma_flow']} />
           </>
         }
       />
@@ -793,13 +944,25 @@ export function FigmaFlowPage() {
         <KpiCard
           label="Resolved Nav Flows"
           value={resolvedFlowCount}
-          hint={`of ${flows.length} total prototype flows`}
+          hint={
+            prototypeFlows.length > 0
+              ? `of ${prototypeFlows.length} Figma prototype flows${stubFlowCount ? ` · ${stubFlowCount} DFD/meta stubs excluded` : ''}`
+              : stubFlowCount > 0
+                ? `No Figma prototype edges yet · ${stubFlowCount} DFD/meta stubs not counted`
+                : 'No navigation flows yet — Fetch/Ingest full Figma file'
+          }
           tone={resolvedFlowCount > 0 ? 'pass' : 'default'}
         />
         <KpiCard
           label="Unresolved Flows"
           value={unresolvedFlowCount}
-          hint={unresolvedFlowCount > 0 ? 'Needs destination clarification' : 'All flows resolved'}
+          hint={
+            unresolvedFlowCount > 0
+              ? 'Needs destination clarification'
+              : prototypeFlows.length === 0
+                ? 'Ingest full Figma (not screens-summary) to extract prototype nav'
+                : 'All Figma prototype flows resolved'
+          }
           tone={unresolvedFlowCount > 0 ? 'blocked' : 'pass'}
         />
         <KpiCard label="Figma Snapshots" value={versions.length} hint="Tracked version history" />
@@ -962,15 +1125,6 @@ export function FigmaFlowPage() {
       <section className="rounded-xl border border-border bg-surface">
         <div className="border-b border-border px-4 py-3">
           <h2 className="font-display font-semibold">Figma configuration</h2>
-          {(figmaConn?.rate_limit as Record<string, unknown> | undefined)?.limited ? (
-            <p className="text-xs text-amber-800 dark:text-amber-200">
-              Figma REST rate-limited until{' '}
-              {String((figmaConn?.rate_limit as Record<string, unknown>).limited_until)} (
-              tier {String((figmaConn?.rate_limit as Record<string, unknown>).plan_tier || '?')},{' '}
-              {String((figmaConn?.rate_limit as Record<string, unknown>).rate_limit_type || 'low')}).
-              Fetch uses cache / incremental strategy; live calls blocked until window ends.
-            </p>
-          ) : null}
           <p className="text-xs text-muted">
             Project URL / file_key stored in DB. Personal access token is stored in{' '}
             <span className="font-mono">app_configs</span> (masked on GET, never logged). Optional env:{' '}
@@ -978,6 +1132,29 @@ export function FigmaFlowPage() {
             {config
               ? ` · token ${config.token_configured ? `yes (${config.token_source})` : 'not set'}`
               : ''}
+            {config?.account?.email || config?.account?.handle
+              ? ` · Figma account ${config.account.email || config.account.handle}${
+                  config.account.handle && config.account.email ? ` (@${config.account.handle})` : ''
+                }`
+              : config?.token_configured
+                ? ' · Figma account unknown — click Test connection'
+                : ''}
+          </p>
+          <p className="text-xs text-muted mt-1">
+            Fetch follows{' '}
+            <a
+              className="underline"
+              href="https://developers.figma.com/docs/rest-api/rate-limits/"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Figma official rate limits
+            </a>
+            : Starter file reads are Tier-1 <span className="font-semibold">monthly</span> quotas. This portal
+            uses <span className="font-semibold">one full-file GET + disk cache</span> (never dozens of{' '}
+            <span className="font-mono">/nodes</span> calls). No sticky portal lock. If Figma still returns
+            429, use <span className="font-semibold">Ingest</span> with a JSON export or upgrade the Figma
+            seat (Dev/Full on Pro+).
           </p>
         </div>
         <div className="flex flex-wrap items-end gap-3 px-4 py-3">
@@ -1006,6 +1183,158 @@ export function FigmaFlowPage() {
             {busy === 'ingest' ? 'Ingesting…' : 'Ingest'}
           </Button>
         </div>
+        {fetchProgress && fetchProgress.status !== 'idle' && (
+          <div
+            className="mx-4 mb-3 rounded-lg border border-border bg-slate-50 px-4 py-3 text-xs space-y-2"
+            data-testid="figma-fetch-progress"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={fetchProgress.percent}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-medium text-navy-900">
+                <span
+                  className={cn(
+                    'inline-block h-2 w-2 rounded-full',
+                    fetchProgress.status === 'running'
+                      ? 'animate-pulse bg-navy-700'
+                      : fetchProgress.status === 'completed'
+                        ? 'bg-pass'
+                        : fetchProgress.status === 'warning' || fetchProgress.status === 'rate_limited'
+                          ? 'bg-amber-500'
+                          : 'bg-fail',
+                  )}
+                />
+                <span>{fetchProgress.label}</span>
+                {fetchProgress.scope_node_id ? (
+                  <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-muted border border-border">
+                    node {fetchProgress.scope_node_id}
+                  </span>
+                ) : null}
+              </div>
+              <div className="flex items-center gap-3 font-mono text-[11px] text-muted">
+                {typeof fetchProgress.bytes_received === 'number' && fetchProgress.bytes_received > 0 ? (
+                  <span>
+                    {fetchProgress.bytes_received >= 1024 * 1024
+                      ? `${(fetchProgress.bytes_received / (1024 * 1024)).toFixed(1)} MB`
+                      : `${Math.max(1, Math.round(fetchProgress.bytes_received / 1024))} KB`}
+                  </span>
+                ) : null}
+                <span>{(fetchProgress.elapsed_ms / 1000).toFixed(1)}s</span>
+                <span className="font-semibold text-navy-900">{fetchProgress.percent}%</span>
+                {fetchProgress.status !== 'running' ? (
+                  <button
+                    type="button"
+                    className="text-muted hover:text-navy-900 underline"
+                    onClick={() => setFetchProgress(null)}
+                  >
+                    Dismiss
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className={cn(
+                  'h-full rounded-full transition-all duration-300',
+                  fetchProgress.status === 'running'
+                    ? 'bg-navy-700 animate-pulse'
+                    : fetchProgress.status === 'completed'
+                      ? 'bg-pass'
+                      : fetchProgress.status === 'warning' || fetchProgress.status === 'rate_limited'
+                        ? 'bg-amber-500'
+                        : 'bg-fail',
+                )}
+                style={{ width: `${Math.max(0, Math.min(100, fetchProgress.percent))}%` }}
+              />
+            </div>
+            {fetchProgress.detail && fetchProgress.status !== 'running' ? (
+              <p className="text-[11px] text-muted truncate" title={fetchProgress.detail}>
+                {fetchProgress.detail}
+              </p>
+            ) : null}
+          </div>
+        )}
+        {(() => {
+          const sv = (figmaReadiness?.scope_validation || null) as Record<string, unknown> | null
+          const overall = String(figmaReadiness?.overall_status || '')
+          const isBadScope =
+            overall === 'navigation_only_scope' ||
+            sv?.status === 'navigation_only_scope' ||
+            sv?.status === 'invalid_scope'
+          if (!isBadScope) return null
+          const routeCount = Number(
+            sv?.navigationRouteCandidates ??
+              ((figmaReadiness?.summary as Record<string, unknown> | undefined)?.navigation_route_candidates ?? 0),
+          )
+          const applyParentNode = () => {
+            const raw = parentNodeInput.trim()
+            if (!raw) return
+            const normalized = raw.replace(':', '-')
+            try {
+              const u = new URL(figmaUrl.trim())
+              u.searchParams.set('node-id', normalized)
+              setFigmaUrl(u.toString())
+              setMessage(
+                `Updated Figma URL to parent node ${normalized.replace('-', ':')}. Click Fetch when ready (no automatic API call was made).`,
+              )
+            } catch {
+              if (config?.figma_file_key) {
+                setFigmaUrl(`https://www.figma.com/design/${config.figma_file_key}/?node-id=${encodeURIComponent(normalized)}`)
+                setMessage(
+                  `Updated Figma URL to parent node ${normalized.replace('-', ':')}. Click Fetch when ready (no automatic API call was made).`,
+                )
+              }
+            }
+          }
+          const clearNodeScope = () => {
+            try {
+              const u = new URL(figmaUrl.trim())
+              u.searchParams.delete('node-id')
+              setFigmaUrl(u.toString())
+              setMessage(
+                'Removed node-id from URL (full file scope). Click Save URL / Fetch only when you want to use a Tier-1 API call, or use Ingest JSON.',
+              )
+            } catch {
+              if (config?.figma_file_key) {
+                setFigmaUrl(`https://www.figma.com/design/${config.figma_file_key}/`)
+              }
+            }
+          }
+          return (
+            <div
+              className="mx-4 mb-3 rounded-lg border border-amber-400/60 bg-amber-50 px-4 py-3 text-xs text-amber-950 space-y-2"
+              data-testid="figma-scope-warning"
+            >
+              <div className="font-semibold">
+                {sv?.status === 'navigation_only_scope' || overall === 'navigation_only_scope'
+                  ? `Navigation-only scope detected (${routeCount} visual navigation route candidate${routeCount === 1 ? '' : 's'} preserved; 0 mobile screens)`
+                  : 'Invalid Figma node scope (0 mobile screens)'}
+              </div>
+              <p>
+                {String(
+                  sv?.warning ||
+                    'Navigation-only scope; import actual screen frames. Select the parent section or page containing actual mobile screens. Full file is never auto-fetched to preserve API quota.',
+                )}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Input
+                  value={parentNodeInput}
+                  onChange={(e) => setParentNodeInput(e.target.value)}
+                  placeholder="Parent section / page node-id (e.g. 40000059:12345)"
+                  className="h-8 max-w-xs bg-white font-mono text-xs"
+                />
+                <Button variant="secondary" onClick={applyParentNode} disabled={!parentNodeInput.trim()}>
+                  Select parent / page node
+                </Button>
+                <Button variant="secondary" onClick={clearNodeScope}>
+                  Use full file URL (no auto-fetch)
+                </Button>
+              </div>
+            </div>
+          )
+        })()}
         <div className="border-t border-border px-4 py-3 space-y-3">
           <h3 className="text-sm font-semibold">Configure Figma token</h3>
           <p className="text-xs text-muted">
@@ -1069,6 +1398,18 @@ export function FigmaFlowPage() {
                   Token {config.token_masked ? `(${config.token_masked})` : 'configured'}
                   {config.token_source ? ` · source ${config.token_source}` : ''}
                   {config.token_validity_days ? ` · ${config.token_validity_days}-day validity` : ''}
+                </div>
+                <div className="font-medium">
+                  Figma account:{' '}
+                  {config.account?.email || config.account?.handle
+                    ? [
+                        config.account.email || null,
+                        config.account.handle ? `@${config.account.handle}` : null,
+                        config.account.id ? `id ${config.account.id}` : null,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    : 'not resolved yet — click Test connection'}
                 </div>
                 {tokenCountdown ? (
                   <div className={cn('font-medium', config.token_expired || tokenCountdown.startsWith('Expired') ? 'text-fail' : '')}>
@@ -1284,6 +1625,7 @@ export function FigmaFlowPage() {
           <div className="text-xs text-muted">
             Coverage inventory (deterministic, from SQLite). Covered = existing test cases; proposed = dry-run candidates
             not yet inserted. Percentages are floored — never 100% while items remain unresolved.
+            {!dimensionMetrics ? ' Click Preview coverage to load metrics for the current selection.' : ''}
           </div>
           <div className="flex flex-wrap gap-2">
             {COVERAGE_DIMENSIONS.map((key) => {
@@ -1365,17 +1707,59 @@ export function FigmaFlowPage() {
         )}
       </section>
 
+      {!showRemoved && figmaHierarchy && figmaHierarchy.modules.length > 0 && (
+        <FigmaHierarchyTree
+          hierarchy={figmaHierarchy}
+          selectedScreenId={selectedScreen?.id ?? null}
+          checkedScreenIds={[...checkedScreenIds]}
+          onSelectScreen={(id) => {
+            const row = screenById.get(id)
+            if (row) openScreen(row)
+          }}
+          onToggleScreenCheck={(id) => {
+            setCheckedScreenIds((prev) => {
+              const next = new Set(prev)
+              if (next.has(id)) next.delete(id)
+              else next.add(id)
+              return next
+            })
+          }}
+          onSelectFlowScreens={(ids) => {
+            setCheckedScreenIds((prev) => {
+              const next = new Set(prev)
+              const allIn = ids.length > 0 && ids.every((id) => next.has(id))
+              for (const id of ids) {
+                if (allIn) next.delete(id)
+                else next.add(id)
+              }
+              return next
+            })
+          }}
+        />
+      )}
+
       <section className="grid gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(280px,0.9fr)]">
         <div className="rounded-xl border border-border bg-surface min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
             <div>
-              <h2 className="font-display font-semibold">Screens</h2>
+              <h2 className="font-display font-semibold">{showRemoved ? 'Removed screens' : 'Screens'}</h2>
               <p className="text-xs text-muted">
-                {screenTotal} screen{screenTotal === 1 ? '' : 's'} · name · node id · element count
+                {showRemoved
+                  ? `${removedTotal} removed screen${removedTotal === 1 ? '' : 's'} · hidden everywhere until restored`
+                  : `${screenTotal} screen${screenTotal === 1 ? '' : 's'} · name · node id · element count`}
                 {search ? ` matching “${search}”` : ''}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <select
+                className="h-9 rounded-md border border-border bg-surface px-2 text-sm"
+                value={showRemoved ? 'removed' : 'active'}
+                onChange={(e) => toggleRemovedView(e.target.value === 'removed')}
+                aria-label="Screen status filter"
+              >
+                <option value="active">Active screens</option>
+                <option value="removed">Removed screens ({removedTotal})</option>
+              </select>
               <Input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -1402,11 +1786,52 @@ export function FigmaFlowPage() {
               <Button size="sm" variant="secondary" onClick={clearSelection} disabled={checkedScreenIds.size === 0}>
                 Clear Selection
               </Button>
+              {canRemove && !showRemoved && (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={!checkedListedIds.length}
+                  onClick={() => setRemoval({ mode: 'remove', ids: checkedListedIds })}
+                >
+                  Remove selected ({checkedListedIds.length})
+                </Button>
+              )}
+              {canRemove && showRemoved && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!checkedListedIds.length}
+                  onClick={() => setRemoval({ mode: 'restore', ids: checkedListedIds })}
+                >
+                  Restore selected ({checkedListedIds.length})
+                </Button>
+              )}
+              {canDelete && showRemoved && (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={!checkedListedIds.length}
+                  onClick={() => setRemoval({ mode: 'delete', ids: checkedListedIds })}
+                >
+                  Delete permanently ({checkedListedIds.length})
+                </Button>
+              )}
             </div>
           </div>
-          {screens.length === 0 ? (
+          {removal && project && (
+            <ScreenRemovalDialog
+              projectId={project.id}
+              projectName={project.name}
+              screenIds={removal.ids}
+              mode={removal.mode}
+              onClose={closeRemoval}
+            />
+          )}
+          {listedScreens.length === 0 ? (
             <div className="px-4 py-8 text-sm text-muted">
-              No screens for this project. Run ingest to populate from a Figma export.
+              {showRemoved
+                ? 'No removed screens.'
+                : 'No screens for this project. Run ingest to populate from a Figma export.'}
             </div>
           ) : (
             <div className="overflow-auto max-h-[420px]">
@@ -1419,13 +1844,14 @@ export function FigmaFlowPage() {
                     <th className="px-4 py-2 font-medium">Code</th>
                     <th className="px-4 py-2 font-medium text-right">Elements</th>
                     <th className="px-4 py-2 font-medium text-right">Locators</th>
+                    {canRemove && <th className="px-4 py-2 font-medium text-right">Actions</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {visibleScreens.map((row) => (
                     <tr
                       key={row.id}
-                      onClick={() => openScreen(row)}
+                      onClick={() => !showRemoved && openScreen(row)}
                       className={cn(
                         'border-b border-border/70 cursor-pointer hover:bg-slate-50/70 dark:hover:bg-slate-900/40',
                         selectedScreen?.id === row.id && 'bg-accent/5',
@@ -1444,6 +1870,19 @@ export function FigmaFlowPage() {
                       <td className="px-4 py-2 text-muted">{row.screen_code}</td>
                       <td className="px-4 py-2 text-right tabular-nums">{row.element_count ?? 0}</td>
                       <td className="px-4 py-2 text-right tabular-nums">{row.locator_count ?? 0}</td>
+                      {canRemove && (
+                        <td className="px-4 py-2 text-right" onClick={(e) => e.stopPropagation()}>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            aria-label={`${showRemoved ? 'Restore' : 'Remove'} ${row.screen_code}`}
+                            title={row.removed_reason ? `Reason: ${row.removed_reason}` : undefined}
+                            onClick={() => setRemoval({ mode: showRemoved ? 'restore' : 'remove', ids: [row.id] })}
+                          >
+                            {showRemoved ? 'Restore' : 'Remove'}
+                          </Button>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
@@ -1499,6 +1938,12 @@ export function FigmaFlowPage() {
                     'No Figma prototype connections in archived export (never inferred).'}
                 </p>
               )}
+            </div>
+          ) : null}
+          {selectedScreen?.design_notes ? (
+            <div className="border-b border-border px-4 py-3 text-xs bg-amber-500/5 space-y-1">
+              <div className="font-medium text-foreground text-sm">Figma UX Design Notes</div>
+              <p className="whitespace-pre-wrap text-muted leading-relaxed">{selectedScreen.design_notes}</p>
             </div>
           ) : null}
           <div className="border-b border-border px-4 py-3">

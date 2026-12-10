@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import re
 import shutil
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, inspect, select, text, update
 from sqlalchemy.orm import Session
 
-from app.config import settings
+from app.config import DATA_DIR, settings
 from app.models import (
     AppConfig,
     Element,
@@ -26,6 +28,15 @@ from app.models import (
 
 class ProjectNotFound(LookupError):
     pass
+
+
+class ProjectHasActiveJob(RuntimeError):
+    def __init__(self, table: str, job_id: str) -> None:
+        self.table = table
+        self.job_id = job_id
+        super().__init__(
+            f"A job is running for this project ({table} {job_id}); wait for it to finish or cancel it first."
+        )
 
 
 def slugify(name: str) -> str:
@@ -208,6 +219,33 @@ def project_counts(db: Session, project_id: int) -> dict[str, int]:
         )
         or 0
     )
+    cases_with_scripts = (
+        db.scalar(
+            select(func.count(func.distinct(GeneratedScript.case_id))).where(
+                GeneratedScript.project_id == project_id
+            )
+        )
+        or 0
+    )
+    android_scripts = (
+        db.scalar(
+            select(func.count(func.distinct(GeneratedScript.case_id))).where(
+                GeneratedScript.project_id == project_id,
+                GeneratedScript.platform == "android",
+            )
+        )
+        or 0
+    )
+    ios_scripts = (
+        db.scalar(
+            select(func.count(func.distinct(GeneratedScript.case_id))).where(
+                GeneratedScript.project_id == project_id,
+                GeneratedScript.platform == "ios",
+            )
+        )
+        or 0
+    )
+    total_script_files = count(GeneratedScript)
 
     return {
         "screens": count(Screen),
@@ -219,7 +257,12 @@ def project_counts(db: Session, project_id: int) -> dict[str, int]:
         "requirements": count(RequirementMapping),
         "locators": count(Locator),
         "verified_locators": int(verified_locators),
-        "scripts": count(GeneratedScript),
+        # Separate unique cases with scripts from per-platform and total generated files
+        "scripts": int(cases_with_scripts),
+        "cases_with_scripts": int(cases_with_scripts),
+        "android_scripts": int(android_scripts),
+        "ios_scripts": int(ios_scripts),
+        "total_script_files": int(total_script_files),
         "executions": count(Execution),
         "imports": count(TestSuiteImport),
         "archived": 1 if is_project_archived(db, project_id) else 0,
@@ -267,3 +310,186 @@ def relocate_legacy_scripts(db: Session, project: Project) -> int:
     if moved:
         db.commit()
     return moved
+
+
+def _project_disk_dirs(slug: str) -> list[Path]:
+    """Return existing project-scoped artifact directories strictly contained under DATA_DIR / scripts_dir."""
+    safe_slug = (slug or "").strip()
+    if not safe_slug or "/" in safe_slug or "\\" in safe_slug or ".." in safe_slug:
+        return []
+    candidates = [
+        DATA_DIR / "figma" / safe_slug,
+        DATA_DIR / "dfd" / safe_slug,
+        DATA_DIR / "reference_docs" / safe_slug,
+        DATA_DIR / "device_evidence" / safe_slug,
+        DATA_DIR / "uploads" / safe_slug,
+        settings.scripts_dir / "projects" / safe_slug,
+    ]
+    allowed_roots = (DATA_DIR.resolve(), settings.scripts_dir.resolve())
+    out: list[Path] = []
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if not any(resolved == root or root in resolved.parents for root in allowed_roots):
+            continue
+        if resolved.exists() and resolved.is_dir():
+            out.append(resolved)
+    return out
+
+
+def _project_scoped_tables_reverse_fk(db: Session) -> list[str]:
+    """Return all DB tables with a project_id column in reverse FK order (children before parents)."""
+    from app.database import Base
+    import app.models  # noqa: F401
+
+    insp = inspect(db.get_bind())
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for table in reversed(Base.metadata.sorted_tables):
+        if table.name == "projects":
+            continue
+        if "project_id" in table.c and insp.has_table(table.name):
+            ordered.append(table.name)
+            seen.add(table.name)
+    for tname in insp.get_table_names():
+        if tname == "projects" or tname in seen or tname.startswith("sqlite_"):
+            continue
+        cols = {c["name"] for c in insp.get_columns(tname)}
+        if "project_id" in cols:
+            ordered.append(tname)
+            seen.add(tname)
+    return ordered
+
+
+def _backup_sqlite_before_hard_delete(db: Session, project_id: int, slug: str) -> str | None:
+    bind = db.get_bind()
+    if bind.dialect.name != "sqlite":
+        return None
+    db_file = bind.url.database
+    if not db_file or db_file == ":memory:":
+        return None
+    src_path = Path(db_file)
+    if not src_path.is_file():
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    safe_slug = re.sub(r"[^a-z0-9_-]+", "-", (slug or "project").lower()).strip("-")[:40] or "project"
+    settings.backups_dir.mkdir(parents=True, exist_ok=True)
+    dst_path = settings.backups_dir / f"portal.pre-hard-delete-p{project_id}-{safe_slug}-{stamp}.db"
+    src_conn = sqlite3.connect(str(src_path))
+    dst_conn = sqlite3.connect(str(dst_path))
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+    return str(dst_path)
+
+
+def preview_hard_delete_project(db: Session, project_id: int) -> dict[str, object]:
+    from app.services.project_data_clear import find_active_job
+
+    project = db.get(Project, project_id)
+    if not project:
+        raise ProjectNotFound(project_id)
+    row_counts: dict[str, int] = {}
+    for table in _project_scoped_tables_reverse_fk(db):
+        cnt = int(
+            db.execute(text(f'SELECT COUNT(*) FROM "{table}" WHERE project_id = :pid'), {"pid": project_id}).scalar()
+            or 0
+        )
+        if cnt > 0:
+            row_counts[table] = cnt
+    active = find_active_job(db, project_id)
+    disk_dirs = [str(p) for p in _project_disk_dirs(project.slug)]
+    return {
+        "project_id": project.id,
+        "project_name": project.name,
+        "slug": project.slug,
+        "is_active": bool(project.is_active),
+        "row_counts": row_counts,
+        "total_rows": sum(row_counts.values()) + 1,
+        "disk_dirs": disk_dirs,
+        "active_job": {"table": active.table, "job_id": active.job_id} if active else None,
+    }
+
+
+def hard_delete_project(
+    db: Session,
+    project_id: int,
+    *,
+    delete_files: bool = True,
+    create_backup: bool = True,
+) -> dict[str, object]:
+    """Permanently delete a project row, every DB record associated with its project_id,
+    and its project-scoped disk folders. Preserves all other projects and global KB records.
+    """
+    from app.services.dashboard_cache import invalidate_dashboard_cache
+    from app.services.project_data_clear import find_active_job
+
+    project = db.get(Project, project_id)
+    if not project:
+        raise ProjectNotFound(project_id)
+    active = find_active_job(db, project_id)
+    if active:
+        raise ProjectHasActiveJob(active.table, active.job_id)
+
+    proj_name = project.name
+    proj_slug = project.slug
+    was_active = bool(project.is_active)
+
+    backup_path = _backup_sqlite_before_hard_delete(db, project_id, proj_slug) if create_backup else None
+
+    deleted_rows: dict[str, int] = {}
+    tables = _project_scoped_tables_reverse_fk(db)
+    try:
+        for table in tables:
+            res = db.execute(text(f'DELETE FROM "{table}" WHERE project_id = :pid'), {"pid": project_id})
+            cnt = int(res.rowcount or 0)
+            if cnt > 0:
+                deleted_rows[table] = cnt
+        res_proj = db.execute(text('DELETE FROM "projects" WHERE id = :pid'), {"pid": project_id})
+        deleted_rows["projects"] = int(res_proj.rowcount or 0)
+
+        next_active_id: int | None = None
+        if was_active:
+            remaining = list(db.scalars(select(Project).order_by(Project.id)).all())
+            if remaining:
+                non_archived = [p for p in remaining if not is_project_archived(db, p.id)]
+                chosen = non_archived[0] if non_archived else remaining[0]
+                chosen.is_active = True
+                next_active_id = chosen.id
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    removed_dirs: list[str] = []
+    if delete_files:
+        for d in _project_disk_dirs(proj_slug):
+            try:
+                shutil.rmtree(d)
+                removed_dirs.append(str(d))
+            except OSError:
+                pass
+
+    invalidate_dashboard_cache(project_id)
+    if next_active_id is not None:
+        invalidate_dashboard_cache(next_active_id)
+
+    return {
+        "deleted_project_id": project_id,
+        "deleted_project_name": proj_name,
+        "slug": proj_slug,
+        "deleted_rows": deleted_rows,
+        "total_deleted_rows": sum(deleted_rows.values()),
+        "removed_dirs": removed_dirs,
+        "backup_path": backup_path,
+        "next_active_project_id": next_active_id,
+        "message": (
+            f"Permanently deleted project '{proj_name}' and {sum(deleted_rows.values())} database record(s)"
+            + (f" (+ {len(removed_dirs)} artifact folder(s))." if removed_dirs else ".")
+        ),
+    }

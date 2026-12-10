@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { AlertBanner, EmptyState, PageHeader, SectionCard } from '@/components/ui/card'
+import { FigmaReferenceDocsSection } from '@/components/FigmaReferenceDocsSection'
 import { cn } from '@/lib/utils'
 
 export function KnowledgeBasePage() {
@@ -58,6 +59,8 @@ export function KnowledgeBasePage() {
       />
 
       {error && <AlertBanner tone="error" message={error} />}
+
+      <FigmaReferenceDocsSection projectId={project?.id} />
 
       <SectionCard bodyClassName="p-4">
         <div className="flex flex-wrap gap-2.5 items-center">

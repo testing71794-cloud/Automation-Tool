@@ -1,0 +1,769 @@
+Spreadsheet runtime warmup failed during python startup
+Traceback (most recent call last):
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/patches/warm_spreadsheet_runtime_on_startup.py", line 26, in warm_spreadsheet_runtime_on_startup
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/spreadsheet_warmup.py", line 785, in warm_spreadsheet_runtime
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/spreadsheet_warmup.py", line 718, in _warm_feature_flows
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/spreadsheet_warmup.py", line 509, in _warm_drawing_and_image_flows
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/generated/interface/models.py", line 32861, in bring_to_front
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/rpc/remote.py", line 764, in __call__
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/rpc/client.py", line 175, in call
+artifact_tool.rpc.client.RemoteError: Element ordering requires an owning element collection.
+Figma pipeline migration: backup written to /tmp/map_tests_6xqieotl/backups_dir/portal_test.pre-figma-pipeline-20261208-181941.db
+Figma pipeline migration complete: {'created_tables': [], 'added_columns': [], 'backup': '/tmp/map_tests_6xqieotl/backups_dir/portal_test.pre-figma-pipeline-20261208-181941.db'}
+Auth migration: backup written to /tmp/map_tests_6xqieotl/backups_dir/portal_test.pre-auth-20261208-181941.db
+Auth migration complete: {'created_tables': [], 'backup': '/tmp/map_tests_6xqieotl/backups_dir/portal_test.pre-auth-20261208-181941.db', 'seeded_roles': True}
+LOCAL_AUTH_BOOTSTRAP created administrator admin@test.local — rotate password before sharing this environment
+...........................................F..............FF..F......... [ 29%]
+...................................................s.................... [ 59%]
+.....................FFFF.....FF........................................ [ 89%]
+.........................                                                [100%]
+=================================== FAILURES ===================================
+______________ test_unreachable_answer_rejects_non_figma_locator _______________
+tests/test_answer_approve_feedback.py:273: in test_unreachable_answer_rejects_non_figma_locator
+    assert "not a Figma locator" in out["propagation"]["message"]
+E   assert 'not a Figma locator' in "'tid:invented' is not a Figma/developer locator on 'Screen/Login'."
+___________ test_recursive_figma_parser_v2_and_nav_v2_clarification ____________
+tests/test_batch1_db_figma_nav.py:211: in test_recursive_figma_parser_v2_and_nav_v2_clarification
+    assert summary["parserVersion"] == "2"
+E   AssertionError: assert '3' == '2'
+E     
+E     - 2
+E     + 3
+__________________ test_element_level_coverage_and_approvals ___________________
+tests/test_batch2_coverage_approvals.py:97: in test_element_level_coverage_and_approvals
+    assert any(i["element_key"] == "tid:email_input" and i["status"] == "covered" for i in func_items)
+E   assert False
+E    +  where False = any(<generator object test_element_level_coverage_and_approvals.<locals>.<genexpr> at 0x7efe5ef1fdb0>)
+------------------------------ Captured log setup ------------------------------
+WARNING  app.migrations:migrations.py:883 Auth migration: backup written to /tmp/map_tests_6xqieotl/backups_dir/portal_test.pre-auth-20261208-181957.db
+WARNING  app.migrations:migrations.py:907 Auth migration complete: {'created_tables': [], 'backup': '/tmp/map_tests_6xqieotl/backups_dir/portal_test.pre-auth-20261208-181957.db', 'seeded_roles': True}
+WARNING  app.auth.bootstrap:bootstrap.py:44 LOCAL_AUTH_BOOTSTRAP created administrator admin@test.local — rotate password before sharing this environment
+______ test_execution_adapter_auth_gate_apk_upload_run_reports_and_retry _______
+tests/test_batch4_scripts_adapter_reports.py:217: in test_execution_adapter_auth_gate_apk_upload_run_reports_and_retry
+    assert r_up.status_code == 200, r_up.text
+E   AssertionError: {"detail":"Invalid APK archive"}
+E   assert 400 == 200
+E    +  where 400 = <Response [400 Bad Request]>.status_code
+_______________ test_parse_frames_navigation_and_platform_errors _______________
+tests/test_figma_reference_docs.py:127: in test_parse_frames_navigation_and_platform_errors
+    parsed = frd.parse_reference_bytes("Signup.pdf", "pdf", _pdf(SIGNUP))
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/services/figma_reference_docs.py:301: in parse_reference_bytes
+    pages, runs = _pdf_runs(data)
+                  ^^^^^^^^^^^^^^^
+app/services/figma_reference_docs.py:156: in _pdf_runs
+    from pypdf import apply_configuration
+E   ImportError: cannot import name 'apply_configuration' from 'pypdf' (/opt/pyvenv/lib/python3.13/site-packages/pypdf/__init__.py)
+__________________ test_store_versioning_dedupe_and_sections ___________________
+tests/test_figma_reference_docs.py:155: in test_store_versioning_dedupe_and_sections
+    r1 = frd.store_reference_upload(db, p, filename="ON_02_Log In (3).pdf", data=_pdf(SIGNUP, stamp="1"), actor="qa@x")
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/services/figma_reference_docs.py:421: in store_reference_upload
+    parsed = parse_reference_bytes(filename, file_type, data) if do_parse else None
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/services/figma_reference_docs.py:301: in parse_reference_bytes
+    pages, runs = _pdf_runs(data)
+                  ^^^^^^^^^^^^^^^
+app/services/figma_reference_docs.py:156: in _pdf_runs
+    from pypdf import apply_configuration
+E   ImportError: cannot import name 'apply_configuration' from 'pypdf' (/opt/pyvenv/lib/python3.13/site-packages/pypdf/__init__.py)
+_____ test_apply_maps_frames_creates_qa_and_enriches_cases_with_isolation ______
+tests/test_figma_reference_docs.py:182: in test_apply_maps_frames_creates_qa_and_enriches_cases_with_isolation
+    frd.store_reference_upload(db, p, filename="Signup.pdf", data=_pdf(SIGNUP))
+app/services/figma_reference_docs.py:421: in store_reference_upload
+    parsed = parse_reference_bytes(filename, file_type, data) if do_parse else None
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/services/figma_reference_docs.py:301: in parse_reference_bytes
+    pages, runs = _pdf_runs(data)
+                  ^^^^^^^^^^^^^^^
+app/services/figma_reference_docs.py:156: in _pdf_runs
+    from pypdf import apply_configuration
+E   ImportError: cannot import name 'apply_configuration' from 'pypdf' (/opt/pyvenv/lib/python3.13/site-packages/pypdf/__init__.py)
+_____________________ test_api_upload_list_report_and_rbac _____________________
+  + Exception Group Traceback (most recent call last):
+  |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_utils.py", line 79, in collapse_excgroups
+  |     yield
+  |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 192, in __call__
+  |     async with anyio.create_task_group() as task_group:
+  |                ~~~~~~~~~~~~~~~~~~~~~~~^^
+  |   File "/opt/pyvenv/lib/python3.13/site-packages/anyio/_backends/_asyncio.py", line 799, in __aexit__
+  |     raise BaseExceptionGroup(
+  |         "unhandled errors in a TaskGroup", self._exceptions
+  |     ) from None
+  | ExceptionGroup: unhandled errors in a TaskGroup (1 sub-exception)
+  +-+---------------- 1 ----------------
+    | Traceback (most recent call last):
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/_pytest/runner.py", line 353, in from_call
+    |     result: TResult | None = func()
+    |                              ~~~~^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/_pytest/runner.py", line 245, in <lambda>
+    |     lambda: runtest_hook(item=item, **kwds),
+    |             ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_hooks.py", line 512, in __call__
+    |     return self._hookexec(self.name, self._hookimpls.copy(), kwargs, firstresult)
+    |            ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_manager.py", line 120, in _hookexec
+    |     return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+    |            ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_callers.py", line 167, in _multicall
+    |     raise exception
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_callers.py", line 139, in _multicall
+    |     teardown.throw(exception)
+    |     ~~~~~~~~~~~~~~^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/_pytest/logging.py", line 850, in pytest_runtest_call
+    |     yield
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_callers.py", line 139, in _multicall
+    |     teardown.throw(exception)
+    |     ~~~~~~~~~~~~~~^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/_pytest/capture.py", line 900, in pytest_runtest_call
+    |     return (yield)
+    |             ^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_callers.py", line 139, in _multicall
+    |     teardown.throw(exception)
+    |     ~~~~~~~~~~~~~~^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/_pytest/skipping.py", line 268, in pytest_runtest_call
+    |     return (yield)
+    |             ^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_callers.py", line 121, in _multicall
+    |     res = hook_impl.function(*args)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/_pytest/runner.py", line 179, in pytest_runtest_call
+    |     item.runtest()
+    |     ~~~~~~~~~~~~^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/_pytest/python.py", line 1720, in runtest
+    |     self.ihook.pytest_pyfunc_call(pyfuncitem=self)
+    |     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_hooks.py", line 512, in __call__
+    |     return self._hookexec(self.name, self._hookimpls.copy(), kwargs, firstresult)
+    |            ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_manager.py", line 120, in _hookexec
+    |     return self._inner_hookexec(hook_name, methods, kwargs, firstresult)
+    |            ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_callers.py", line 167, in _multicall
+    |     raise exception
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_callers.py", line 139, in _multicall
+    |     teardown.throw(exception)
+    |     ~~~~~~~~~~~~~~^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_callers.py", line 53, in run_old_style_hookwrapper
+    |     return result.get_result()
+    |            ~~~~~~~~~~~~~~~~~^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_result.py", line 103, in get_result
+    |     raise exc.with_traceback(tb)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_callers.py", line 38, in run_old_style_hookwrapper
+    |     res = yield
+    |           ^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/pluggy/_callers.py", line 121, in _multicall
+    |     res = hook_impl.function(*args)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/_pytest/python.py", line 166, in pytest_pyfunc_call
+    |     result = testfunction(**testargs)
+    |   File "/mnt/data/Cursor_Portal_Hardened/backend/tests/test_figma_reference_docs.py", line 235, in test_api_upload_list_report_and_rbac
+    |     res = client.post(f"/api/reference-docs/upload?project_id={pid}", files={"file": ("Signup.pdf", _pdf(SIGNUP), "application/pdf")})
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py", line 546, in post
+    |     return super().post(
+    |            ~~~~~~~~~~~~^
+    |         url,
+    |         ^^^^
+    |     ...<10 lines>...
+    |         extensions=extensions,
+    |         ^^^^^^^^^^^^^^^^^^^^^^
+    |     )
+    |     ^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 1144, in post
+    |     return self.request(
+    |            ~~~~~~~~~~~~^
+    |         "POST",
+    |         ^^^^^^^
+    |     ...<11 lines>...
+    |         extensions=extensions,
+    |         ^^^^^^^^^^^^^^^^^^^^^^
+    |     )
+    |     ^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py", line 445, in request
+    |     return super().request(
+    |            ~~~~~~~~~~~~~~~^
+    |         method,
+    |         ^^^^^^^
+    |     ...<11 lines>...
+    |         extensions=extensions,
+    |         ^^^^^^^^^^^^^^^^^^^^^^
+    |     )
+    |     ^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 825, in request
+    |     return self.send(request, auth=auth, follow_redirects=follow_redirects)
+    |            ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 914, in send
+    |     response = self._send_handling_auth(
+    |         request,
+    |     ...<2 lines>...
+    |         history=[],
+    |     )
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 942, in _send_handling_auth
+    |     response = self._send_handling_redirects(
+    |         request,
+    |         follow_redirects=follow_redirects,
+    |         history=history,
+    |     )
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 979, in _send_handling_redirects
+    |     response = self._send_single_request(request)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 1014, in _send_single_request
+    |     response = transport.handle_request(request)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py", line 348, in handle_request
+    |     raise exc
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py", line 345, in handle_request
+    |     portal.call(self.app, scope, receive, send)
+    |     ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/anyio/from_thread.py", line 334, in call
+    |     return cast(T_Retval, self.start_task_soon(func, *args).result())
+    |                           ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+    |   File "/usr/lib/python3.13/concurrent/futures/_base.py", line 456, in result
+    |     return self.__get_result()
+    |            ~~~~~~~~~~~~~~~~~^^
+    |   File "/usr/lib/python3.13/concurrent/futures/_base.py", line 401, in __get_result
+    |     raise self._exception
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/anyio/from_thread.py", line 259, in _call_func
+    |     retval = await retval_or_awaitable
+    |              ^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/applications.py", line 1138, in __call__
+    |     await super().__call__(scope, receive, send)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/applications.py", line 107, in __call__
+    |     await self.middleware_stack(scope, receive, send)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/errors.py", line 186, in __call__
+    |     raise exc
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/errors.py", line 164, in __call__
+    |     await self.app(scope, receive, _send)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/sessions.py", line 85, in __call__
+    |     await self.app(scope, receive, send_wrapper)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/cors.py", line 85, in __call__
+    |     await self.app(scope, receive, send)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 191, in __call__
+    |     with recv_stream, send_stream, collapse_excgroups():
+    |                                    ~~~~~~~~~~~~~~~~~~^^
+    |   File "/usr/lib/python3.13/contextlib.py", line 162, in __exit__
+    |     self.gen.throw(value)
+    |     ~~~~~~~~~~~~~~^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_utils.py", line 85, in collapse_excgroups
+    |     raise exc
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 193, in __call__
+    |     response = await self.dispatch_func(request, call_next)
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/mnt/data/Cursor_Portal_Hardened/backend/app/middleware/login_rate_limit.py", line 56, in dispatch
+    |     return await call_next(request)
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 168, in call_next
+    |     raise app_exc from app_exc.__cause__ or app_exc.__context__
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 144, in coro
+    |     await self.app(scope, receive_or_disconnect, send_no_error)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 191, in __call__
+    |     with recv_stream, send_stream, collapse_excgroups():
+    |                                    ~~~~~~~~~~~~~~~~~~^^
+    |   File "/usr/lib/python3.13/contextlib.py", line 162, in __exit__
+    |     self.gen.throw(value)
+    |     ~~~~~~~~~~~~~~^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_utils.py", line 85, in collapse_excgroups
+    |     raise exc
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 193, in __call__
+    |     response = await self.dispatch_func(request, call_next)
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/mnt/data/Cursor_Portal_Hardened/backend/app/middleware/api_path_normalize.py", line 16, in dispatch
+    |     return await call_next(request)
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 168, in call_next
+    |     raise app_exc from app_exc.__cause__ or app_exc.__context__
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 144, in coro
+    |     await self.app(scope, receive_or_disconnect, send_no_error)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/exceptions.py", line 63, in __call__
+    |     await wrap_app_handling_exceptions(self.app, conn)(scope, receive, send)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py", line 53, in wrapped_app
+    |     raise exc
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py", line 42, in wrapped_app
+    |     await app(scope, receive, sender)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/middleware/asyncexitstack.py", line 18, in __call__
+    |     await self.app(scope, receive, send)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/routing.py", line 716, in __call__
+    |     await self.middleware_stack(scope, receive, send)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/routing.py", line 736, in app
+    |     await route.handle(scope, receive, send)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/routing.py", line 290, in handle
+    |     await self.app(scope, receive, send)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py", line 115, in app
+    |     await wrap_app_handling_exceptions(app, request)(scope, receive, send)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py", line 53, in wrapped_app
+    |     raise exc
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py", line 42, in wrapped_app
+    |     await app(scope, receive, sender)
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py", line 101, in app
+    |     response = await f(request)
+    |                ^^^^^^^^^^^^^^^^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py", line 355, in app
+    |     raw_response = await run_endpoint_function(
+    |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |     ...<3 lines>...
+    |     )
+    |     ^
+    |   File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py", line 243, in run_endpoint_function
+    |     return await dependant.call(**values)
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/mnt/data/Cursor_Portal_Hardened/backend/app/api/reference_doc_routes.py", line 47, in post_reference_doc_upload
+    |     res = store_reference_upload(db, project, filename=file.filename or "reference", data=data, actor=user.email)
+    |   File "/mnt/data/Cursor_Portal_Hardened/backend/app/services/figma_reference_docs.py", line 421, in store_reference_upload
+    |     parsed = parse_reference_bytes(filename, file_type, data) if do_parse else None
+    |              ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |   File "/mnt/data/Cursor_Portal_Hardened/backend/app/services/figma_reference_docs.py", line 301, in parse_reference_bytes
+    |     pages, runs = _pdf_runs(data)
+    |                   ~~~~~~~~~^^^^^^
+    |   File "/mnt/data/Cursor_Portal_Hardened/backend/app/services/figma_reference_docs.py", line 156, in _pdf_runs
+    |     from pypdf import apply_configuration
+    | ImportError: cannot import name 'apply_configuration' from 'pypdf' (/opt/pyvenv/lib/python3.13/site-packages/pypdf/__init__.py)
+    +------------------------------------
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/mnt/data/Cursor_Portal_Hardened/backend/tests/test_figma_reference_docs.py", line 235, in test_api_upload_list_report_and_rbac
+    res = client.post(f"/api/reference-docs/upload?project_id={pid}", files={"file": ("Signup.pdf", _pdf(SIGNUP), "application/pdf")})
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py", line 546, in post
+    return super().post(
+           ~~~~~~~~~~~~^
+        url,
+        ^^^^
+    ...<10 lines>...
+        extensions=extensions,
+        ^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 1144, in post
+    return self.request(
+           ~~~~~~~~~~~~^
+        "POST",
+        ^^^^^^^
+    ...<11 lines>...
+        extensions=extensions,
+        ^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py", line 445, in request
+    return super().request(
+           ~~~~~~~~~~~~~~~^
+        method,
+        ^^^^^^^
+    ...<11 lines>...
+        extensions=extensions,
+        ^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+  File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 825, in request
+    return self.send(request, auth=auth, follow_redirects=follow_redirects)
+           ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 914, in send
+    response = self._send_handling_auth(
+        request,
+    ...<2 lines>...
+        history=[],
+    )
+  File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 942, in _send_handling_auth
+    response = self._send_handling_redirects(
+        request,
+        follow_redirects=follow_redirects,
+        history=history,
+    )
+  File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 979, in _send_handling_redirects
+    response = self._send_single_request(request)
+  File "/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py", line 1014, in _send_single_request
+    response = transport.handle_request(request)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py", line 348, in handle_request
+    raise exc
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py", line 345, in handle_request
+    portal.call(self.app, scope, receive, send)
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/anyio/from_thread.py", line 334, in call
+    return cast(T_Retval, self.start_task_soon(func, *args).result())
+                          ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/concurrent/futures/_base.py", line 456, in result
+    return self.__get_result()
+           ~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/concurrent/futures/_base.py", line 401, in __get_result
+    raise self._exception
+  File "/opt/pyvenv/lib/python3.13/site-packages/anyio/from_thread.py", line 259, in _call_func
+    retval = await retval_or_awaitable
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/applications.py", line 1138, in __call__
+    await super().__call__(scope, receive, send)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/applications.py", line 107, in __call__
+    await self.middleware_stack(scope, receive, send)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/errors.py", line 186, in __call__
+    raise exc
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/errors.py", line 164, in __call__
+    await self.app(scope, receive, _send)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/sessions.py", line 85, in __call__
+    await self.app(scope, receive, send_wrapper)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/cors.py", line 85, in __call__
+    await self.app(scope, receive, send)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 191, in __call__
+    with recv_stream, send_stream, collapse_excgroups():
+                                   ~~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/contextlib.py", line 162, in __exit__
+    self.gen.throw(value)
+    ~~~~~~~~~~~~~~^^^^^^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_utils.py", line 85, in collapse_excgroups
+    raise exc
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 193, in __call__
+    response = await self.dispatch_func(request, call_next)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data/Cursor_Portal_Hardened/backend/app/middleware/login_rate_limit.py", line 56, in dispatch
+    return await call_next(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 168, in call_next
+    raise app_exc from app_exc.__cause__ or app_exc.__context__
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 144, in coro
+    await self.app(scope, receive_or_disconnect, send_no_error)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 191, in __call__
+    with recv_stream, send_stream, collapse_excgroups():
+                                   ~~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/contextlib.py", line 162, in __exit__
+    self.gen.throw(value)
+    ~~~~~~~~~~~~~~^^^^^^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_utils.py", line 85, in collapse_excgroups
+    raise exc
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 193, in __call__
+    response = await self.dispatch_func(request, call_next)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data/Cursor_Portal_Hardened/backend/app/middleware/api_path_normalize.py", line 16, in dispatch
+    return await call_next(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 168, in call_next
+    raise app_exc from app_exc.__cause__ or app_exc.__context__
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py", line 144, in coro
+    await self.app(scope, receive_or_disconnect, send_no_error)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/exceptions.py", line 63, in __call__
+    await wrap_app_handling_exceptions(self.app, conn)(scope, receive, send)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py", line 53, in wrapped_app
+    raise exc
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py", line 42, in wrapped_app
+    await app(scope, receive, sender)
+  File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/middleware/asyncexitstack.py", line 18, in __call__
+    await self.app(scope, receive, send)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/routing.py", line 716, in __call__
+    await self.middleware_stack(scope, receive, send)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/routing.py", line 736, in app
+    await route.handle(scope, receive, send)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/routing.py", line 290, in handle
+    await self.app(scope, receive, send)
+  File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py", line 115, in app
+    await wrap_app_handling_exceptions(app, request)(scope, receive, send)
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py", line 53, in wrapped_app
+    raise exc
+  File "/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py", line 42, in wrapped_app
+    await app(scope, receive, sender)
+  File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py", line 101, in app
+    response = await f(request)
+               ^^^^^^^^^^^^^^^^
+  File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py", line 355, in app
+    raw_response = await run_endpoint_function(
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    ...<3 lines>...
+    )
+    ^
+  File "/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py", line 243, in run_endpoint_function
+    return await dependant.call(**values)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data/Cursor_Portal_Hardened/backend/app/api/reference_doc_routes.py", line 47, in post_reference_doc_upload
+    res = store_reference_upload(db, project, filename=file.filename or "reference", data=data, actor=user.email)
+  File "/mnt/data/Cursor_Portal_Hardened/backend/app/services/figma_reference_docs.py", line 421, in store_reference_upload
+    parsed = parse_reference_bytes(filename, file_type, data) if do_parse else None
+             ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/mnt/data/Cursor_Portal_Hardened/backend/app/services/figma_reference_docs.py", line 301, in parse_reference_bytes
+    pages, runs = _pdf_runs(data)
+                  ~~~~~~~~~^^^^^^
+  File "/mnt/data/Cursor_Portal_Hardened/backend/app/services/figma_reference_docs.py", line 156, in _pdf_runs
+    from pypdf import apply_configuration
+ImportError: cannot import name 'apply_configuration' from 'pypdf' (/opt/pyvenv/lib/python3.13/site-packages/pypdf/__init__.py)
+
+The above exception was the direct cause of the following exception:
+tests/test_figma_reference_docs.py:235: in test_api_upload_list_report_and_rbac
+    res = client.post(f"/api/reference-docs/upload?project_id={pid}", files={"file": ("Signup.pdf", _pdf(SIGNUP), "application/pdf")})
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py:546: in post
+    return super().post(
+/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py:1144: in post
+    return self.request(
+/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py:445: in request
+    return super().request(
+/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py:825: in request
+    return self.send(request, auth=auth, follow_redirects=follow_redirects)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py:914: in send
+    response = self._send_handling_auth(
+/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py:942: in _send_handling_auth
+    response = self._send_handling_redirects(
+/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py:979: in _send_handling_redirects
+    response = self._send_single_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/pyvenv/lib/python3.13/site-packages/httpx/_client.py:1014: in _send_single_request
+    response = transport.handle_request(request)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py:348: in handle_request
+    raise exc
+/opt/pyvenv/lib/python3.13/site-packages/starlette/testclient.py:345: in handle_request
+    portal.call(self.app, scope, receive, send)
+/opt/pyvenv/lib/python3.13/site-packages/anyio/from_thread.py:334: in call
+    return cast(T_Retval, self.start_task_soon(func, *args).result())
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/concurrent/futures/_base.py:456: in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/concurrent/futures/_base.py:401: in __get_result
+    raise self._exception
+/opt/pyvenv/lib/python3.13/site-packages/anyio/from_thread.py:259: in _call_func
+    retval = await retval_or_awaitable
+             ^^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/pyvenv/lib/python3.13/site-packages/fastapi/applications.py:1138: in __call__
+    await super().__call__(scope, receive, send)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/applications.py:107: in __call__
+    await self.middleware_stack(scope, receive, send)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/errors.py:186: in __call__
+    raise exc
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/errors.py:164: in __call__
+    await self.app(scope, receive, _send)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/sessions.py:85: in __call__
+    await self.app(scope, receive, send_wrapper)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/cors.py:85: in __call__
+    await self.app(scope, receive, send)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py:191: in __call__
+    with recv_stream, send_stream, collapse_excgroups():
+                                   ^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/contextlib.py:162: in __exit__
+    self.gen.throw(value)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/_utils.py:85: in collapse_excgroups
+    raise exc
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py:193: in __call__
+    response = await self.dispatch_func(request, call_next)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/middleware/login_rate_limit.py:56: in dispatch
+    return await call_next(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py:168: in call_next
+    raise app_exc from app_exc.__cause__ or app_exc.__context__
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py:144: in coro
+    await self.app(scope, receive_or_disconnect, send_no_error)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py:191: in __call__
+    with recv_stream, send_stream, collapse_excgroups():
+                                   ^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/contextlib.py:162: in __exit__
+    self.gen.throw(value)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/_utils.py:85: in collapse_excgroups
+    raise exc
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py:193: in __call__
+    response = await self.dispatch_func(request, call_next)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/middleware/api_path_normalize.py:16: in dispatch
+    return await call_next(request)
+           ^^^^^^^^^^^^^^^^^^^^^^^^
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py:168: in call_next
+    raise app_exc from app_exc.__cause__ or app_exc.__context__
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/base.py:144: in coro
+    await self.app(scope, receive_or_disconnect, send_no_error)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/middleware/exceptions.py:63: in __call__
+    await wrap_app_handling_exceptions(self.app, conn)(scope, receive, send)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py:53: in wrapped_app
+    raise exc
+/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py:42: in wrapped_app
+    await app(scope, receive, sender)
+/opt/pyvenv/lib/python3.13/site-packages/fastapi/middleware/asyncexitstack.py:18: in __call__
+    await self.app(scope, receive, send)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/routing.py:716: in __call__
+    await self.middleware_stack(scope, receive, send)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/routing.py:736: in app
+    await route.handle(scope, receive, send)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/routing.py:290: in handle
+    await self.app(scope, receive, send)
+/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py:115: in app
+    await wrap_app_handling_exceptions(app, request)(scope, receive, send)
+/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py:53: in wrapped_app
+    raise exc
+/opt/pyvenv/lib/python3.13/site-packages/starlette/_exception_handler.py:42: in wrapped_app
+    await app(scope, receive, sender)
+/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py:101: in app
+    response = await f(request)
+               ^^^^^^^^^^^^^^^^
+/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py:355: in app
+    raw_response = await run_endpoint_function(
+/opt/pyvenv/lib/python3.13/site-packages/fastapi/routing.py:243: in run_endpoint_function
+    return await dependant.call(**values)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/api/reference_doc_routes.py:47: in post_reference_doc_upload
+    res = store_reference_upload(db, project, filename=file.filename or "reference", data=data, actor=user.email)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/services/figma_reference_docs.py:421: in store_reference_upload
+    parsed = parse_reference_bytes(filename, file_type, data) if do_parse else None
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+app/services/figma_reference_docs.py:301: in parse_reference_bytes
+    pages, runs = _pdf_runs(data)
+                  ^^^^^^^^^^^^^^^
+app/services/figma_reference_docs.py:156: in _pdf_runs
+    from pypdf import apply_configuration
+E   ImportError: cannot import name 'apply_configuration' from 'pypdf' (/opt/pyvenv/lib/python3.13/site-packages/pypdf/__init__.py)
+______________________ test_health_and_import_and_scripts ______________________
+tests/test_importer_and_api.py:25: in test_health_and_import_and_scripts
+    assert SUITE.exists(), "Workbook missing — copy into data/imports"
+E   AssertionError: Workbook missing — copy into data/imports
+E   assert False
+E    +  where False = exists()
+E    +    where exists = PosixPath('/mnt/data/Cursor_Portal_Hardened/data/imports/HP_Sprocket_Sense_E2E_Automation_Ready_Test_Suite.xlsx').exists
+------------------------------ Captured log setup ------------------------------
+WARNING  app.migrations:migrations.py:883 Auth migration: backup written to /tmp/map_tests_6xqieotl/backups_dir/portal_test.pre-auth-20261208-182030.db
+WARNING  app.migrations:migrations.py:907 Auth migration complete: {'created_tables': [], 'backup': '/tmp/map_tests_6xqieotl/backups_dir/portal_test.pre-auth-20261208-182030.db', 'seeded_roles': True}
+WARNING  app.auth.bootstrap:bootstrap.py:44 LOCAL_AUTH_BOOTSTRAP created administrator admin@test.local — rotate password before sharing this environment
+______________ test_projects_isolate_data_and_allow_same_case_ids ______________
+tests/test_importer_and_api.py:129: in test_projects_isolate_data_and_allow_same_case_ids
+    assert hp_case["project_id"] == hp["id"]
+           ^^^^^^^^^^^^^^^^^^^^^
+E   KeyError: 'project_id'
+=============================== warnings summary ===============================
+app/schemas.py:9
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:9: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ProjectOut(BaseModel):
+
+app/schemas.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:66: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class TestCaseOut(BaseModel):
+
+app/schemas.py:217
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:217: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ElementCheckOut(BaseModel):
+
+app/schemas.py:236
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:236: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class LocatorOut(BaseModel):
+
+app/schemas.py:345
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:345: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ScriptOut(BaseModel):
+
+app/schemas.py:411
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:411: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ExecutionOut(BaseModel):
+
+app/schemas.py:444
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:444: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ExecutionResultOut(BaseModel):
+
+app/schemas.py:607
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:607: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class FigmaVersionOut(BaseModel):
+
+app/schemas.py:749
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:749: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ScreenOut(BaseModel):
+
+app/schemas.py:774
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:774: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ElementOut(BaseModel):
+
+app/schemas.py:811
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:811: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class NavFlowOut(BaseModel):
+
+app/schemas.py:892
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:892: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class KnowledgeRecordOut(BaseModel):
+
+app/schemas.py:939
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:939: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class RoleOut(BaseModel):
+
+app/schemas.py:948
+  /mnt/data/Cursor_Portal_Hardened/backend/app/schemas.py:948: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class UserOut(BaseModel):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_ai_service.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_atp_reference.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_batch2_coverage_approvals.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_batch4_scripts_adapter_reports.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_clear_module_data.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_convert_selected_coverage.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_developer_locators.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_device_capture.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_figma_reference_docs.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_final_portal_spec.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_kb_error_nav_rule.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_nav_path_001.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_readiness_platform.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_screen_removal.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_strict_figma_locators.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_tc_seq_001.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_test_case_delete.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Hardened/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_test_generator.py)
+    class TestCase(Base):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_answer_approve_feedback.py::test_unreachable_answer_rejects_non_figma_locator - assert 'not a Figma locator' in "'tid:invented' is not a Figma/developer locator on 'Screen/Login'."
+FAILED tests/test_batch1_db_figma_nav.py::test_recursive_figma_parser_v2_and_nav_v2_clarification - AssertionError: assert '3' == '2'
+  
+  - 2
+  + 3
+FAILED tests/test_batch2_coverage_approvals.py::test_element_level_coverage_and_approvals - assert False
+ +  where False = any(<generator object test_element_level_coverage_and_approvals.<locals>.<genexpr> at 0x7efe5ef1fdb0>)
+FAILED tests/test_batch4_scripts_adapter_reports.py::test_execution_adapter_auth_gate_apk_upload_run_reports_and_retry - AssertionError: {"detail":"Invalid APK archive"}
+assert 400 == 200
+ +  where 400 = <Response [400 Bad Request]>.status_code
+FAILED tests/test_figma_reference_docs.py::test_parse_frames_navigation_and_platform_errors - ImportError: cannot import name 'apply_configuration' from 'pypdf' (/opt/pyvenv/lib/python3.13/site-packages/pypdf/__init__.py)
+FAILED tests/test_figma_reference_docs.py::test_store_versioning_dedupe_and_sections - ImportError: cannot import name 'apply_configuration' from 'pypdf' (/opt/pyvenv/lib/python3.13/site-packages/pypdf/__init__.py)
+FAILED tests/test_figma_reference_docs.py::test_apply_maps_frames_creates_qa_and_enriches_cases_with_isolation - ImportError: cannot import name 'apply_configuration' from 'pypdf' (/opt/pyvenv/lib/python3.13/site-packages/pypdf/__init__.py)
+FAILED tests/test_figma_reference_docs.py::test_api_upload_list_report_and_rbac - ImportError: cannot import name 'apply_configuration' from 'pypdf' (/opt/pyvenv/lib/python3.13/site-packages/pypdf/__init__.py)
+FAILED tests/test_importer_and_api.py::test_health_and_import_and_scripts - AssertionError: Workbook missing — copy into data/imports
+assert False
+ +  where False = exists()
+ +    where exists = PosixPath('/mnt/data/Cursor_Portal_Hardened/data/imports/HP_Sprocket_Sense_E2E_Automation_Ready_Test_Suite.xlsx').exists
+FAILED tests/test_importer_and_api.py::test_projects_isolate_data_and_allow_same_case_ids - KeyError: 'project_id'

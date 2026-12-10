@@ -173,7 +173,9 @@ def test_fresh_project_end_to_end_workflow_gates_resume_isolation_and_dashboard(
         dash_p2 = build_dashboard(db, p2, platform="android")
         assert dash_p1.figma_screens == 2
         assert dash_p1.total_cases >= 4
-        assert dash_p1.meta["workflow_counts"]["approved_test_cases"] == dash_p1.total_cases
+        # Non-speculative cases are approved; speculative grouped drafts stay unapproved per generation_evidence
+        assert dash_p1.meta["workflow_counts"]["approved_test_cases"] >= 4
+        assert dash_p1.meta["workflow_counts"]["approved_test_cases"] <= dash_p1.total_cases
         assert dash_p1.meta["workflow_counts"]["resolved_nav_edges"] >= 1
         assert dash_p1.meta["workflow_counts"]["locator_tiers"]["figma_extracted"] >= 3
         assert dash_p2.figma_screens == 0

@@ -1,24 +1,79 @@
 """Authoritative unified device, ADB, Appium & worker connectivity service.
 
-Reads from protected devices.py helpers without modifying them, parses raw Appium /status JSON
-into readable driver/version fields, and clearly separates local USB execution from optional
-remote workers so Dashboard, Workflow, Execution, and Settings never show contradictory counts.
+Reads from protected devices.py helpers without modifying them, probes only the active platform
+to avoid multi-second cross-platform timeouts (e.g. Windows probing unreachable macOS iOS host
+on Android calls), parses Appium /status JSON into readable driver/version fields, and surfaces
+actionable diagnostics for missing ADB, offline Appium, and unauthorized/offline USB devices.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import re
+import urllib.error
+import urllib.request
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.services.devices import (
-    device_connectivity_summary,
+    adb_available,
     list_android_devices,
     list_ios_devices_via_host,
+    _run as _devices_run,
 )
 from app.services.worker_registry import list_workers
+
+
+def _probe_appium_fast(url: str, timeout: float = 2.0) -> dict[str, Any]:
+    """Read-only GET /status probe with short timeout. Never creates an Appium session."""
+    base = (url or "").rstrip("/")
+    if not base:
+        return {
+            "url": "",
+            "reachable": False,
+            "detail": "Appium URL not configured",
+            "version": None,
+            "driver": "UiAutomator2",
+            "ready": False,
+        }
+    status_url = f"{base}/status"
+    try:
+        req = urllib.request.Request(status_url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="ignore")
+            parsed = _parse_appium_detail(raw, resp.status == 200)
+            return {
+                "url": base,
+                "reachable": resp.status == 200 and parsed["ready"],
+                "detail": parsed["summary"],
+                "readable_status": parsed["summary"],
+                "version": parsed["version"],
+                "driver": parsed["driver"],
+                "ready": parsed["ready"],
+            }
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        return {
+            "url": base,
+            "reachable": False,
+            "detail": f"Appium unreachable at {base} ({reason}). Start Appium server on port 4723.",
+            "readable_status": f"Offline ({base})",
+            "version": None,
+            "driver": "UiAutomator2",
+            "ready": False,
+        }
+    except Exception as exc:
+        return {
+            "url": base,
+            "reachable": False,
+            "detail": f"Appium probe failed for {base}: {exc}",
+            "readable_status": f"Offline ({base})",
+            "version": None,
+            "driver": "UiAutomator2",
+            "ready": False,
+        }
 
 
 def _parse_appium_detail(raw_detail: str | None, reachable: bool) -> dict[str, Any]:
@@ -32,7 +87,6 @@ def _parse_appium_detail(raw_detail: str | None, reachable: bool) -> dict[str, A
             "ready": reachable,
         }
 
-    # Attempt to extract embedded JSON payload if raw /status JSON was included
     parsed: dict[str, Any] | None = None
     json_match = re.search(r"\{.*\}", text, re.DOTALL)
     if json_match:
@@ -64,7 +118,6 @@ def _parse_appium_detail(raw_detail: str | None, reachable: bool) -> dict[str, A
             "ready": ready,
         }
 
-    # Plain-text response (e.g. "HTTP 200 (ready=true)" or connection error)
     clean = re.sub(r"\s+", " ", text)
     if len(clean) > 120:
         clean = clean[:117] + "..."
@@ -76,6 +129,17 @@ def _parse_appium_detail(raw_detail: str | None, reachable: bool) -> dict[str, A
     }
 
 
+def _device_action_hint(status: str | None) -> str | None:
+    st = (status or "").lower()
+    if st == "unauthorized":
+        return "Device is unauthorized — unlock phone and accept the 'Allow USB debugging' prompt."
+    if st == "offline":
+        return "Device is offline — reconnect the USB cable or toggle USB debugging."
+    if st not in {"connected", "host_ready"}:
+        return f"Device status '{status}' is not ready for execution."
+    return None
+
+
 def get_unified_connectivity(
     db: Session,
     *,
@@ -83,49 +147,95 @@ def get_unified_connectivity(
     appium_url: str | None = None,
     app_package: str | None = None,
 ) -> dict[str, Any]:
-    """Single authoritative connectivity snapshot shared by Dashboard, Workflow, Execution & Settings."""
+    """Single authoritative connectivity snapshot shared by Dashboard, Workflow, Execution & Settings.
+
+    Probes only the requested platform so Android checks on Windows complete in <1.5s without
+    waiting on an unreachable macOS iOS Appium host. Never creates Appium sessions.
+    """
+    plat = (platform or "android").strip().lower()
     resolved_appium = appium_url or (
-        settings.default_appium_url if platform == "android" else settings.ios_appium_url
-    )
-    snapshot = device_connectivity_summary(
-        appium_url=resolved_appium,
-        android_app_package=app_package,
+        settings.default_appium_url if plat == "android" else settings.ios_appium_url
     )
 
-    android_devices = list_android_devices(app_package=app_package)
-    ios_devices = list_ios_devices_via_host(appium_url=settings.ios_appium_url) if platform == "ios" else []
-    active_devices = android_devices if platform == "android" else ios_devices
+    adb_ok = adb_available()
+    adb_detail = "adb not found on PATH — install Android Platform Tools and add adb to PATH."
+    if adb_ok:
+        try:
+            ver = _devices_run(["adb", "version"])
+            first_line = (ver.stdout or "").splitlines()[0].strip() if ver.stdout else ""
+            adb_detail = first_line or "adb available"
+        except Exception as exc:
+            adb_detail = f"adb available (version check warning: {exc})"
 
-    device_rows = [
-        {
-            "udid": d.udid,
-            "name": d.name or d.udid,
-            "model": d.name or d.udid,
-            "platform": d.platform,
-            "os_version": d.os_version or "Unknown",
-            "status": d.status,
-            "is_emulator": str(d.udid).startswith("emulator-"),
-            "app_installed": d.app_installed,
-            "execution_mode": "local_usb",
+    android_payload: list[dict[str, Any]] = []
+    ios_payload: list[dict[str, Any]] = []
+    ios_host_ready = False
+    ios_message = "Switch platform to iOS to probe macOS Appium / Xcode host."
+
+    if plat == "android":
+        android_rows = list_android_devices(app_package=app_package) if adb_ok else []
+        android_payload = [
+            {
+                "udid": d.udid,
+                "name": d.name or d.udid,
+                "model": d.name or d.udid,
+                "platform": d.platform or "android",
+                "os_version": d.os_version or "Unknown",
+                "status": d.status,
+                "is_emulator": str(d.udid).startswith("emulator-"),
+                "app_installed": d.app_installed,
+                "execution_mode": "local_usb",
+                "action_hint": _device_action_hint(d.status),
+            }
+            for d in android_rows
+        ]
+        android_appium = _probe_appium_fast(resolved_appium, timeout=2.0)
+        ios_appium = {
+            "url": settings.ios_appium_url.rstrip("/"),
+            "reachable": False,
+            "detail": "Not probed while Android platform is selected",
+            "readable_status": "Not probed (Android active)",
+            "version": None,
+            "driver": "XCUITest",
+            "ready": False,
         }
-        for d in active_devices
-    ]
-    connected_devices = [d for d in device_rows if d["status"] == "connected"]
-    physical_devices = [d for d in device_rows if not d["is_emulator"]]
-    physical_connected = [d for d in physical_devices if d["status"] == "connected"]
+        active_rows = android_payload
+        active_appium = android_appium
+    else:
+        ios_rows = list_ios_devices_via_host(appium_url=resolved_appium)
+        ios_host_ready = bool(ios_rows)
+        ios_payload = [
+            {
+                "udid": d.udid,
+                "name": d.name or d.udid,
+                "model": d.name or d.udid,
+                "platform": d.platform or "ios",
+                "os_version": d.os_version or "Unknown",
+                "status": d.status,
+                "is_emulator": False,
+                "app_installed": d.app_installed,
+                "execution_mode": "ios_host",
+                "action_hint": _device_action_hint(d.status),
+            }
+            for d in ios_rows
+            if d.status != "host_ready"
+        ]
+        ios_appium = _probe_appium_fast(resolved_appium, timeout=2.0)
+        android_appium = _probe_appium_fast(settings.default_appium_url, timeout=1.5)
+        if ios_host_ready and not ios_payload:
+            ios_message = "iOS Appium host reachable; connect an iOS device or simulator on macOS host."
+        elif ios_payload:
+            ios_message = f"{len(ios_payload)} iOS device(s) reported from host."
+        else:
+            ios_message = "iOS host unavailable from this portal machine (requires macOS Appium + Xcode)."
+        active_rows = ios_payload
+        active_appium = ios_appium
 
-    # Readable Appium info (never dump raw UiAutomator2 JSON to UI)
-    appium_raw = snapshot.get("appium") if isinstance(snapshot.get("appium"), dict) else {}
-    android_appium = appium_raw.get("android") if isinstance(appium_raw.get("android"), dict) else {}
-    parsed_appium = _parse_appium_detail(
-        android_appium.get("detail"),
-        bool(android_appium.get("reachable")),
-    )
-    if isinstance(android_appium, dict):
-        android_appium["readable_status"] = parsed_appium["summary"]
-        android_appium["version"] = parsed_appium["version"]
-        android_appium["driver"] = parsed_appium["driver"]
-        android_appium["detail"] = parsed_appium["summary"]
+    connected_devices = [d for d in active_rows if d["status"] == "connected"]
+    unauthorized_devices = [d for d in active_rows if d["status"] == "unauthorized"]
+    offline_devices = [d for d in active_rows if d["status"] == "offline"]
+    physical_devices = [d for d in active_rows if not d["is_emulator"]]
+    physical_connected = [d for d in physical_devices if d["status"] == "connected"]
 
     workers = list_workers(db)
     reservations = []
@@ -141,48 +251,104 @@ def get_unified_connectivity(
                     }
                 )
 
-    adb_available = bool((snapshot.get("adb") or {}).get("available"))
-    appium_reachable = bool(android_appium.get("reachable"))
+    appium_reachable = bool(active_appium.get("reachable")) and bool(active_appium.get("ready", True))
+    local_ready = (
+        (adb_ok and appium_reachable and bool(connected_devices))
+        if plat == "android"
+        else (ios_host_ready and appium_reachable and bool(connected_devices))
+    )
     workers_online = sum(1 for w in workers if w.get("status") in ("online", "busy"))
 
-    snapshot["execution_mode"] = {
-        "local_supported": True,
-        "local_ready": adb_available and len(connected_devices) > 0,
-        "remote_workers_required": False,
-        "summary": (
-            f"Local USB execution ready ({len(physical_connected)} physical device(s) connected)"
-            if physical_connected
+    # Actionable connectivity diagnostics
+    diagnostics: list[str] = []
+    if plat == "android" and not adb_ok:
+        diagnostics.append("ADB executable not found on PATH. Install Android Platform Tools.")
+    if not appium_reachable:
+        diagnostics.append(
+            f"Appium server is not reachable at {resolved_appium}. Start Appium (`appium --port 4723`)."
+        )
+    if unauthorized_devices:
+        diagnostics.append(
+            f"{len(unauthorized_devices)} device(s) unauthorized ({', '.join(d['udid'] for d in unauthorized_devices)}): accept the USB debugging prompt on the phone."
+        )
+    if offline_devices:
+        diagnostics.append(
+            f"{len(offline_devices)} device(s) offline ({', '.join(d['udid'] for d in offline_devices)}): reconnect USB cable."
+        )
+    if not active_rows and plat == "android" and adb_ok:
+        diagnostics.append("No USB devices detected by ADB. Connect an Android device with USB debugging enabled.")
+
+    summary_text = (
+        f"Local USB execution ready ({len(physical_connected)} physical device(s) connected)"
+        if physical_connected and local_ready
+        else (
+            f"Device(s) connected ({len(connected_devices)}); "
+            + ("execution ready" if local_ready else "Appium/host not ready")
+            if connected_devices
             else (
-                f"Local emulator connected ({len(connected_devices)})"
-                if connected_devices
+                diagnostics[0]
+                if diagnostics
                 else "Local execution supported — connect a USB device or register a remote worker"
             )
-        ),
+        )
+    )
+
+    return {
+        "platform": plat,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "adb": {"available": adb_ok, "detail": adb_detail},
+        "android": {
+            "connected_count": len([d for d in android_payload if d["status"] == "connected"]),
+            "devices": android_payload,
+        },
+        "ios": {
+            "host_ready": ios_host_ready,
+            "connected_count": len([d for d in ios_payload if d["status"] == "connected"]),
+            "devices": ios_payload,
+            "message": ios_message,
+        },
+        "appium": {
+            "android": android_appium,
+            "ios": ios_appium,
+        },
+        "driver_info": {
+            "summary": active_appium.get("readable_status") or active_appium.get("detail"),
+            "version": active_appium.get("version"),
+            "driver": active_appium.get("driver") or ("UiAutomator2" if plat == "android" else "XCUITest"),
+            "ready": appium_reachable,
+        },
+        "appium_ready": appium_reachable,
+        "devices": active_rows,
+        "device_counts": {
+            "total": len(active_rows),
+            "connected": len(connected_devices),
+            "unauthorized": len(unauthorized_devices),
+            "offline": len(offline_devices),
+            "physical_total": len(physical_devices),
+            "physical_connected": len(physical_connected),
+        },
+        "diagnostics": diagnostics,
+        "execution_mode": {
+            "local_supported": True,
+            "local_ready": local_ready,
+            "remote_workers_required": False,
+            "summary": summary_text,
+        },
+        "workers": {
+            "total": len(workers),
+            "online": workers_online,
+            "optional": True,
+            "mode_label": "Optional (local USB active)" if len(workers) == 0 else f"{workers_online}/{len(workers)} online",
+            "items": [
+                {
+                    "id": w.get("id"),
+                    "display_name": w.get("display_name"),
+                    "status": w.get("status"),
+                    "last_heartbeat": w.get("last_heartbeat"),
+                    "device_count": len(w.get("devices") or []),
+                }
+                for w in workers
+            ],
+            "reservations": reservations,
+        },
     }
-    snapshot["devices"] = device_rows
-    snapshot["device_counts"] = {
-        "total": len(device_rows),
-        "connected": len(connected_devices),
-        "physical_total": len(physical_devices),
-        "physical_connected": len(physical_connected),
-    }
-    snapshot["driver_info"] = parsed_appium
-    snapshot["appium_ready"] = appium_reachable
-    snapshot["workers"] = {
-        "total": len(workers),
-        "online": workers_online,
-        "optional": True,
-        "mode_label": "Optional (local USB active)" if len(workers) == 0 else f"{workers_online}/{len(workers)} online",
-        "items": [
-            {
-                "id": w.get("id"),
-                "display_name": w.get("display_name"),
-                "status": w.get("status"),
-                "last_heartbeat": w.get("last_heartbeat"),
-                "device_count": len(w.get("devices") or []),
-            }
-            for w in workers
-        ],
-        "reservations": reservations,
-    }
-    return snapshot

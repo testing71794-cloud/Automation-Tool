@@ -535,7 +535,19 @@ def _draft_a11y_value(el: Element, screen: Screen | None) -> str | None:
 
 
 def _exact_figma_locator_value(el: Element) -> str | None:
-    """Preserve exact tid:/test-tag values from Figma; never use Figma node ids as Appium values."""
+    """Use provenance-aware annotation and explicit locator parsing first."""
+    from app.services.figma_locator_sync import extract_exact_figma_locator
+    exact = extract_exact_figma_locator(el)
+    if exact:
+        return exact[1]
+    try:
+        bounds = json.loads(el.bounds or "{}")
+    except (ValueError, TypeError):
+        bounds = {}
+    if isinstance(bounds, dict) and isinstance(bounds.get("_portal"), dict):
+        # No explicit identifier in a modern export: do not invent one.
+        return None
+    # Legacy import fallback remains for historic unstructured exports only.
     key = (el.element_key or "").strip()
     if key.lower().startswith("tid:"):
         return key[:512]
@@ -544,9 +556,10 @@ def _exact_figma_locator_value(el: Element) -> str | None:
         tid = name.split()[0] if name.split() else name
         if tid.lower().startswith("tid:"):
             return tid[:512]
-    if key and not key.startswith(("uic-", "scr-")) and not re.fullmatch(r"\d+:\d+", key):
+    is_node_id = bool(re.fullmatch(r"I?\d+:\d+(;\d+:\d+)*(#\d+)?", key))
+    if key and not key.startswith(("uic-", "scr-")) and not is_node_id:
         return key[:512]
-    if re.fullmatch(r"\d+:\d+(#\d+)?", key):
+    if is_node_id:
         # Parser v2 keys elements without a TestID/accessibility ID by node id: report as missing.
         return None
     return _draft_a11y_value(el, None)
@@ -614,10 +627,32 @@ def sync_figma_extracted_locators(
             f"figma_node={el.figma_component_node or ''};"
             f"type={el.type or ''};never_appium_verified=1"
         )
+        try:
+            bounds_obj = json.loads(el.bounds or "{}")
+        except Exception:
+            bounds_obj = {}
+        portal_meta = bounds_obj.get("_portal") if isinstance(bounds_obj, dict) else None
+        if isinstance(portal_meta, dict):
+            if portal_meta.get("locatorScope"):
+                notes = _merge_notes(notes, f"locator_scope={portal_meta.get('locatorScope')}")
+            if portal_meta.get("locatorSource"):
+                notes = _merge_notes(notes, f"locator_source={portal_meta.get('locatorSource')}")
+            if portal_meta.get("sourceAnnotation"):
+                notes = _merge_notes(
+                    notes, f"source_annotation={str(portal_meta.get('sourceAnnotation'))[:180]}"
+                )
+            if portal_meta.get("automationId"):
+                notes = _merge_notes(notes, f"automation_id={portal_meta.get('automationId')}")
         if is_dup:
             notes = _merge_notes(notes, "duplicate=same_value_same_screen")
         elif value in shared_across_screens:
             notes = _merge_notes(notes, "shared_across_screens=1")
+        from app.services.runtime_locator_verifier import default_platform_strategy
+
+        plat_strat = default_platform_strategy(value, platform=platform)
+        notes = _merge_notes(notes, f"figma_id={value}")
+        if plat_strat["disable_id_locator_autocompletion"]:
+            notes = _merge_notes(notes, "disable_id_autocompletion=1")
         screen_label = (screen.name or screen.screen_code or "")[:512]
         action = _upsert_locator(
             existing,
@@ -625,7 +660,7 @@ def sync_figma_extracted_locators(
             case_id=case_id,
             element_key=element_key,
             platform=platform,
-            strategy="ACCESSIBILITY_ID",
+            strategy=plat_strat["strategy"],
             value=value,
             screen_state=screen_label or None,
             observed_content=(el.expected_copy or el.name or "")[:2000] or None,
@@ -637,11 +672,19 @@ def sync_figma_extracted_locators(
             db=db,
         )
         row = existing.get((case_id, element_key, platform))
-        if row and (row.verification_status or "").lower() not in PROTECTED_STATUSES:
-            if (row.source or "").lower() in {"figma_extract", "figma_draft"}:
-                row.verification_status = status
-                row.value = value
-                row.strategy = "ACCESSIBILITY_ID"
+        if row:
+            if not row.figma_screen_node_id and screen.figma_node_id:
+                row.figma_screen_node_id = screen.figma_node_id
+            if not row.figma_element_node_id and el.figma_component_node:
+                row.figma_element_node_id = el.figma_component_node
+            if not row.figma_element_name:
+                row.figma_element_name = value
+            if (row.verification_status or "").lower() not in PROTECTED_STATUSES:
+                if (row.source or "").lower() in {"figma_extract", "figma_draft"}:
+                    row.verification_status = status
+                    row.value = value
+                    row.strategy = plat_strat["strategy"]
+                    row.figma_element_name = value
         current_identities.add((case_id, element_key, platform))
         if action == "created":
             created += 1

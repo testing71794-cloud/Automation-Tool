@@ -1,15 +1,21 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
 import { AiActionButton } from '@/components/AiActionButton'
+import { GenerationProgressBanner } from '@/components/GenerationProgressBanner'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Download,
   FileSpreadsheet,
   Filter,
   ListChecks,
   Pencil,
+  Play,
   Search,
   Sparkles,
+  Trash2,
   Wrench,
   X,
   ArrowRight,
@@ -17,7 +23,7 @@ import {
   ShieldCheck,
   Clock,
 } from 'lucide-react'
-import { api, type TestCase } from '@/lib/api'
+import { api, withProject, type CaseSequenceStatus, type TestCase, type TestCasesSummary } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -30,7 +36,7 @@ import {
 } from '@/components/ui/card'
 import { cn, statusBadge } from '@/lib/utils'
 import { selectedCasesKey, useProject } from '@/lib/project'
-import { loadWorkflowContext, saveWorkflowContext } from '@/lib/workflowContext'
+import { buildExecutionNavState, loadWorkflowContext, saveWorkflowContext } from '@/lib/workflowContext'
 
 export function TestCasesPage() {
   const { project, refresh: refreshProjects } = useProject()
@@ -39,14 +45,18 @@ export function TestCasesPage() {
   const [items, setItems] = useState<TestCase[]>([])
   const [modules, setModules] = useState<string[]>([])
   const [total, setTotal] = useState(0)
-  const [coverageSummary, setCoverageSummary] = useState<any | null>(null)
+  const [projectSummary, setProjectSummary] = useState<TestCasesSummary | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
-  const [approvalFilter, setApprovalFilter] = useState<string>('')
+  const [execPlatform, setExecPlatform] = useState<'android' | 'ios'>('android')
   const [busy, setBusy] = useState(false)
   const [generating, setGenerating] = useState(false)
+  const [genProgress, setGenProgress] = useState<{ label: string; detail?: string } | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [rejections, setRejections] = useState<{ case_id: string; reasons: string[] }[]>([])
+  const [loadingCases, setLoadingCases] = useState(true)
+  const prevProjectIdRef = useRef<number | undefined>(undefined)
+  const loadSeqRef = useRef(0)
 
   const [detail, setDetail] = useState<TestCase | null>(null)
   const [editMode, setEditMode] = useState(false)
@@ -57,47 +67,108 @@ export function TestCasesPage() {
     () => ({
       q: params.get('q') || '',
       module: params.get('module') || '',
+      figma_flow: params.get('figma_flow') || '',
+      approval_status: params.get('approval_status') || '',
       status: params.get('status') || '',
       has_script: params.get('has_script') || '',
-      page: Number(params.get('page') || 1),
+      sequence_status: params.get('sequence_status') || '',
+      automation_eligible: params.get('automation_eligible') || '',
+      page: Math.max(1, Number(params.get('page') || 1) || 1),
+      page_size: Number(params.get('page_size') || 50),
     }),
     [params],
   )
+  const pageSize = [25, 50, 100].includes(filters.page_size) ? filters.page_size : 50
+  const totalPages = Math.max(1, Math.ceil(total / pageSize) || 1)
+  const [seqDetail, setSeqDetail] = useState<CaseSequenceStatus | null>(null)
 
   const load = async () => {
+    const seq = ++loadSeqRef.current
+    setLoadingCases(true)
     setError(null)
-    const [data, cov] = await Promise.all([
-      api.testCases({
+    try {
+      const data = await api.testCases({
         q: filters.q || undefined,
         module: filters.module || undefined,
+        figma_flow: filters.figma_flow || undefined,
+        approval_status: filters.approval_status || undefined,
         status: filters.status || undefined,
         has_script: filters.has_script === '' ? undefined : filters.has_script === 'true',
+        sequence_status: filters.sequence_status || undefined,
+        automation_eligible: filters.automation_eligible === '' ? undefined : filters.automation_eligible === 'true',
         page: filters.page,
-        page_size: 50,
-      }),
-      api.coverageReport().catch(() => null),
-    ])
-    setItems(data.items)
-    setModules(data.modules)
-    setTotal(data.total)
-    setCoverageSummary(cov)
+        page_size: pageSize,
+      })
+      if (seq !== loadSeqRef.current) return
+      setItems(data.items)
+      setModules(data.modules)
+      setTotal(data.total)
+      setProjectSummary(data.summary ?? null)
+    } finally {
+      if (seq === loadSeqRef.current) setLoadingCases(false)
+    }
   }
 
   useEffect(() => {
+    setSelected(new Set())
+    setDetail(null)
+    if (project?.id != null && prevProjectIdRef.current !== undefined && prevProjectIdRef.current !== project.id) {
+      // Clear stale project filters & reset pagination when switching projects
+      const next = new URLSearchParams()
+      if (params.get('page_size')) next.set('page_size', params.get('page_size')!)
+      setParams(next, { replace: true })
+    }
+    prevProjectIdRef.current = project?.id
+  }, [project?.id])
+
+  useEffect(() => {
+    if (!project?.id) return
     load().catch((e) => setError(String(e.message || e)))
-  }, [project?.id, filters.q, filters.module, filters.status, filters.has_script, filters.page])
+  }, [
+    project?.id,
+    filters.q,
+    filters.module,
+    filters.figma_flow,
+    filters.approval_status,
+    filters.status,
+    filters.has_script,
+    filters.sequence_status,
+    filters.automation_eligible,
+    filters.page,
+    pageSize,
+  ])
 
-  const visibleItems = useMemo(() => {
-    if (!approvalFilter) return items
-    return items.filter((row) => (row.approval_status || 'draft') === approvalFilter)
-  }, [items, approvalFilter])
+  useEffect(() => {
+    if (total > 0 && filters.page > totalPages) {
+      const next = new URLSearchParams(params)
+      next.set('page', '1')
+      setParams(next, { replace: true })
+    }
+  }, [total, filters.page, totalPages])
 
-  const pageStats = useMemo(() => {
-    const approved = items.filter((i) => i.approval_status === 'approved').length
-    const draft = items.filter((i) => (i.approval_status || 'draft') === 'draft').length
-    const scripted = items.filter((i) => i.has_script).length
-    return { approved, draft, scripted }
-  }, [items])
+  const onApplySequence = async () => {
+    setBusy(true)
+    setMessage(null)
+    setError(null)
+    try {
+      const res = await api.applySequence()
+      const blocked = res.after?.blocked_by_qa ?? 0
+      const incomplete = res.after?.incomplete ?? 0
+      setMessage(
+        `TC-SEQ-001: ${res.total_cases} case(s) sequenced (${res.resequenced} re-ordered), ` +
+          `${res.element_verifications_added} element verification(s) added, ` +
+          `${res.requires_reapproval_case_ids.length} sent to re-approval; ${blocked} blocked by QA, ` +
+          `${incomplete} incomplete; ${res.created_clarification_ids.length} new QA question(s).`,
+      )
+      await load()
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const visibleItems = items
 
   const updateParam = (key: string, value: string) => {
     const next = new URLSearchParams(params)
@@ -106,6 +177,44 @@ export function TestCasesPage() {
     if (key !== 'page') next.set('page', '1')
     setParams(next)
   }
+
+  const clearAllFilters = () => {
+    const next = new URLSearchParams()
+    if (params.get('page_size')) next.set('page_size', params.get('page_size')!)
+    setParams(next)
+  }
+
+  const activeFilterChips: { key: string; label: string; clear: () => void }[] = [
+    filters.q && { key: 'q', label: `Search: "${filters.q}"`, clear: () => updateParam('q', '') },
+    filters.approval_status && {
+      key: 'approval_status',
+      label: `Approval: ${filters.approval_status}`,
+      clear: () => updateParam('approval_status', ''),
+    },
+    filters.module && { key: 'module', label: `Module: ${filters.module}`, clear: () => updateParam('module', '') },
+    filters.figma_flow && {
+      key: 'figma_flow',
+      label: `Figma Flow: ${filters.figma_flow}`,
+      clear: () => updateParam('figma_flow', ''),
+    },
+    filters.status && { key: 'status', label: `Execution: ${filters.status}`, clear: () => updateParam('status', '') },
+    filters.has_script && {
+      key: 'has_script',
+      label: `Script: ${filters.has_script === 'true' ? 'Has script' : 'No script'}`,
+      clear: () => updateParam('has_script', ''),
+    },
+    filters.sequence_status && {
+      key: 'sequence_status',
+      label: `Sequence: ${filters.sequence_status}`,
+      clear: () => updateParam('sequence_status', ''),
+    },
+    filters.automation_eligible && {
+      key: 'automation_eligible',
+      label: `Eligibility: ${filters.automation_eligible === 'true' ? 'Automatable' : 'Manual only'}`,
+      clear: () => updateParam('automation_eligible', ''),
+    },
+  ].filter(Boolean) as { key: string; label: string; clear: () => void }[]
+  const hasActiveFilters = activeFilterChips.length > 0
 
   const openDetail = async (row: TestCase) => {
     setDetail(row)
@@ -120,12 +229,14 @@ export function TestCasesPage() {
       expected_result: row.expected_result || '',
     })
     setChecks([])
+    setSeqDetail(null)
     try {
       const ch = await api.elementChecks(row.case_id)
       setChecks(ch || [])
     } catch {
       setChecks([])
     }
+    api.caseSequence(row.case_id).then(setSeqDetail).catch(() => setSeqDetail(null))
   }
 
   const onSaveEdit = async () => {
@@ -168,6 +279,10 @@ export function TestCasesPage() {
 
   const onGeneratePreview = async () => {
     setGenerating(true)
+    setGenProgress({
+      label: 'Generating test case preview…',
+      detail: 'Analyzing Figma screens, elements, and navigation flows (dry run)',
+    })
     setMessage(null)
     setError(null)
     try {
@@ -182,11 +297,16 @@ export function TestCasesPage() {
       setError(String((e as Error).message || e))
     } finally {
       setGenerating(false)
+      setGenProgress(null)
     }
   }
 
   const onGenerateApply = async () => {
     setGenerating(true)
+    setGenProgress({
+      label: 'Scanning candidate test cases…',
+      detail: 'Computing coverage from Figma screens, elements, and navigation flows',
+    })
     setMessage(null)
     setError(null)
     try {
@@ -204,6 +324,10 @@ export function TestCasesPage() {
         setMessage(`Cancelled — preview had ${count} candidate(s).`)
         return
       }
+      setGenProgress({
+        label: `Generating ${count} draft test case(s)…`,
+        detail: 'Writing steps, navigation paths, and element checks to database',
+      })
       const result = await api.generateTestCases({ dry_run: false })
       const sampleId = result.inserted_case_ids[0]
       setMessage(sampleId ? `${result.message} · sample ${sampleId}` : result.message)
@@ -213,6 +337,7 @@ export function TestCasesPage() {
       setError(String((e as Error).message || e))
     } finally {
       setGenerating(false)
+      setGenProgress(null)
     }
   }
 
@@ -222,6 +347,12 @@ export function TestCasesPage() {
   const onGenerateSelected = async () => {
     const saved = loadWorkflowContext(project?.id)
     setGenerating(true)
+    setGenProgress({
+      label: saved.screenIds.length
+        ? `Generating test cases for ${saved.screenIds.length} selected screen(s)…`
+        : 'Generating test cases for selected scope…',
+      detail: 'Building UI, functional, and navigation test cases',
+    })
     setMessage(null)
     setError(null)
     try {
@@ -237,11 +368,16 @@ export function TestCasesPage() {
       setError(String((e as Error).message || e))
     } finally {
       setGenerating(false)
+      setGenProgress(null)
     }
   }
 
   const onFixGaps = async () => {
     setGenerating(true)
+    setGenProgress({
+      label: 'Generating missing test cases (Fix Gaps)…',
+      detail: 'Detecting uncovered screens, elements, and navigation branches',
+    })
     setMessage(null)
     setError(null)
     try {
@@ -257,6 +393,7 @@ export function TestCasesPage() {
       setError(String((e as Error).message || e))
     } finally {
       setGenerating(false)
+      setGenProgress(null)
     }
   }
 
@@ -270,9 +407,56 @@ export function TestCasesPage() {
         approveAll ? { approve_all_drafts: true, status: 'approved' } : { case_ids: [...selected], status: 'approved' },
       )
       const rejected = res.nav_path_rejected ?? []
-      setMessage(res.message)
+      if (res.updated === 0 && rejected.length === 0) setError(res.message)
+      else setMessage(res.message)
       setRejections(rejected.map((r) => ({ case_id: r.case_id, reasons: r.reasons })))
       if (!approveAll) setSelected(new Set(rejected.map((r) => r.case_id)))
+      await load()
+      await refreshProjects()
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onDeleteCases = async (caseIds: string[]) => {
+    const ids = [...new Set(caseIds.map((id) => id.trim()).filter(Boolean))]
+    if (!ids.length) return
+    if (
+      !window.confirm(
+        `Delete ${ids.length} test case(s)? Linked scripts and element checks are removed. Locators are unlinked, not wiped. Approved cases and cases with execution results stay blocked unless you confirm the follow-up prompt.`,
+      )
+    ) {
+      return
+    }
+    setBusy(true)
+    setMessage(null)
+    setError(null)
+    try {
+      let res = await api.deleteTestCases({ case_ids: ids })
+      if (res.blocked_case_ids.length) {
+        const force = window.confirm(
+          `${res.blocked_case_ids.length} case(s) blocked (approved and/or have execution results): ${res.blocked_case_ids.slice(0, 8).join(', ')}${res.blocked_case_ids.length > 8 ? '…' : ''}.\n\nDelete those too (including their execution result rows)?`,
+        )
+        if (force) {
+          res = await api.deleteTestCases({
+            case_ids: res.blocked_case_ids,
+            include_approved: true,
+            include_with_results: true,
+          })
+        }
+      }
+      setMessage(res.message)
+      setSelected((prev) => {
+        const next = new Set(prev)
+        for (const id of res.deleted_case_ids) next.delete(id)
+        return next
+      })
+      if (detail && res.deleted_case_ids.includes(detail.case_id)) setDetail(null)
+      if (res.blocked_case_ids.length && !res.deleted_case_ids.length) {
+        setError(res.message)
+      }
       await load()
       await refreshProjects()
     } catch (e: unknown) {
@@ -296,16 +480,135 @@ export function TestCasesPage() {
     else setSelected(new Set(visibleItems.map((i) => i.case_id)))
   }
 
-  const transferSelection = (goToScripts = false) => {
+  const transferToScripts = () => {
     const ids = [...selected]
     localStorage.setItem(selectedCasesKey(project?.id), JSON.stringify(ids))
     saveWorkflowContext(project?.id, { caseIds: ids })
-    setMessage(`Transferred ${ids.length} test case(s) to Scripts & Execution workflow context.`)
-    if (goToScripts) navigate('/scripts')
+    navigate('/scripts')
   }
 
-  const totalProjectCases = project?.counts?.test_cases ?? total
-  const totalProjectApproved = project?.counts?.approved_cases ?? pageStats.approved
+  const executeCases = async (
+    scope: 'selected' | 'module' | 'all',
+    explicitIds?: string[],
+    explicitModule?: string,
+  ) => {
+    if (!project) return
+    const targetIds = scope === 'selected' ? explicitIds || [...selected] : undefined
+    const targetModule = scope === 'module' ? explicitModule || filters.module : undefined
+    if (scope === 'selected' && (!targetIds || targetIds.length === 0)) {
+      setError('Select at least one test case to execute.')
+      return
+    }
+    if (scope === 'module' && !targetModule) {
+      setError('Select a module filter before running Execute Module.')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    setMessage(null)
+    try {
+      const prepared = await api.prepareExecution({
+        scope,
+        platform: execPlatform,
+        case_ids: targetIds,
+        module: targetModule,
+        auto_generate_missing: true,
+        require_approved: true,
+      })
+      if (prepared.auto_generated_case_ids?.length) {
+        await refreshProjects()
+      }
+      if (!prepared.executable_case_ids.length) {
+        setMessage(
+          `${prepared.message} No eligible Design Ready scripts are available for this selection yet.`,
+        )
+        return
+      }
+      navigate(
+        '/execution',
+        {
+          state: buildExecutionNavState({
+            projectId: project.id,
+            platform: execPlatform,
+            scope,
+            source: 'test_cases',
+            caseIds: prepared.executable_case_ids,
+            scriptIds: prepared.executable_script_ids,
+            module: targetModule,
+            summaryMessage: prepared.message,
+          }),
+        },
+      )
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const totalProjectCases = projectSummary?.total ?? project?.counts?.test_cases ?? total
+  const totalProjectApproved = projectSummary?.approved ?? project?.counts?.approved_cases ?? 0
+  const totalProjectDraft = projectSummary?.draft ?? Math.max(0, totalProjectCases - totalProjectApproved)
+  const totalProjectWithScripts =
+    projectSummary?.with_scripts ?? project?.counts?.cases_with_scripts ?? project?.counts?.scripts ?? 0
+  const totalProjectModules = projectSummary?.modules_count ?? modules.length
+  const figmaFlows = projectSummary?.figma_flows ?? []
+  const automatableApproved = projectSummary?.automatable_approved ?? 0
+  const rangeStart = total === 0 ? 0 : (Math.min(filters.page, totalPages) - 1) * pageSize + 1
+  const rangeEnd = total === 0 ? 0 : Math.min(Math.min(filters.page, totalPages) * pageSize, total)
+
+  const PaginationBar = ({ className }: { className?: string }) => (
+    <div className={cn('flex flex-wrap items-center justify-between gap-3 text-xs text-muted', className)}>
+      <div>
+        Showing{' '}
+        <span className="font-semibold text-navy-950 dark:text-white">
+          {rangeStart}–{rangeEnd}
+        </span>{' '}
+        of <span className="font-semibold text-navy-950 dark:text-white">{total}</span> matching · page{' '}
+        <span className="font-semibold text-navy-950 dark:text-white">
+          {Math.min(filters.page, totalPages)}
+        </span>{' '}
+        of <span className="font-semibold text-navy-950 dark:text-white">{totalPages}</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="inline-flex items-center gap-1.5">
+          <span>Rows</span>
+          <select
+            className="h-8 rounded-lg border border-border bg-surface px-2 text-xs"
+            value={pageSize}
+            onChange={(e) => updateParam('page_size', e.target.value)}
+            aria-label="Rows per page"
+          >
+            {[25, 50, 100].map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+          </select>
+        </label>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={filters.page <= 1}
+          onClick={() => updateParam('page', String(filters.page - 1))}
+          aria-label="Previous page"
+        >
+          <ChevronLeft className="h-3.5 w-3.5" />
+          Previous
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={filters.page >= totalPages}
+          onClick={() => updateParam('page', String(filters.page + 1))}
+          aria-label="Next page"
+        >
+          Next
+          <ChevronRight className="h-3.5 w-3.5" />
+        </Button>
+      </div>
+    </div>
+  )
 
   return (
     <div className="space-y-6">
@@ -335,6 +638,33 @@ export function TestCasesPage() {
                 {busy ? 'Importing…' : 'Import Suite'}
               </span>
             </label>
+            {(() => {
+              const qp = new URLSearchParams()
+              if (selected.size > 0) {
+                qp.set('case_ids', [...selected].join(','))
+              } else {
+                if (filters.module) qp.set('module', filters.module)
+                if (filters.approval_status) qp.set('approval_status', filters.approval_status)
+                if (filters.q) qp.set('q', filters.q)
+              }
+              const qs = qp.toString()
+              const href = withProject(`/api/test-cases/export/excel${qs ? `?${qs}` : ''}`)
+              const label =
+                selected.size > 0
+                  ? `Download Selected (${selected.size}) .xlsx`
+                  : filters.module || filters.approval_status || filters.q
+                    ? 'Download Filtered .xlsx'
+                    : 'Download Test Cases (.xlsx)'
+              return (
+                <a
+                  href={href}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border bg-surface px-3.5 text-xs font-semibold text-accent hover:border-accent/60 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {label}
+                </a>
+              )
+            })()}
             <Button size="sm" variant="secondary" disabled={generating || busy} onClick={onGeneratePreview}>
               Preview
             </Button>
@@ -349,20 +679,56 @@ export function TestCasesPage() {
               <Wrench className="h-3.5 w-3.5" />
               Fix Coverage Gaps
             </Button>
-            <Button size="sm" disabled={busy || generating} onClick={() => onApprove(selected.size === 0)}>
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              {selected.size ? `Approve Selected (${selected.size})` : 'Approve All Drafts'}
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || generating}
+              onClick={onApplySequence}
+              title="TC-SEQ-001: order cases by navigation sequence (Figma → approved DFD → QA) and verify every target-screen element"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              Apply Sequence
+            </Button>
+            {selected.size === 0 && (
+              <Button size="sm" disabled={busy || generating} onClick={() => onApprove(true)}>
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                Approve All Drafts
+              </Button>
+            )}
+            <select
+              aria-label="Execution target platform"
+              className="h-8 rounded-lg border border-border bg-surface px-2 text-xs font-medium"
+              value={execPlatform}
+              onChange={(e) => setExecPlatform(e.target.value as 'android' | 'ios')}
+            >
+              <option value="android">Android</option>
+              <option value="ios">iOS</option>
+            </select>
+            <Button
+              size="sm"
+              variant="accent"
+              disabled={busy || generating || totalProjectApproved === 0}
+              onClick={() => executeCases('all')}
+              title="Validate eligible approved cases, auto-generate missing/stale scripts, and hand off to Automation Execution"
+            >
+              <Play className="h-3.5 w-3.5" />
+              Execute All
             </Button>
           </>
         }
       />
 
+      <GenerationProgressBanner
+        active={generating && !!genProgress}
+        label={genProgress?.label || 'Generating test cases…'}
+        detail={genProgress?.detail}
+      />
       {error && <AlertBanner tone="error" message={error} />}
       {message && <AlertBanner tone={rejections.length ? 'warning' : 'info'} message={message} />}
       {rejections.length > 0 && (
         <AlertBanner
           tone="warning"
-          title={`${rejections.length} case(s) not approved — NAV-PATH-001 needs a complete launch-to-target path with no pending QA navigation questions`}
+          title={`${rejections.length} case(s) not approved — NAV-PATH-001 / TC-SEQ-001 need a complete launch-to-target path, a resolved navigation sequence and verification of every target-screen element`}
           message={
             <ul className="mt-1 max-h-40 overflow-y-auto space-y-0.5 text-xs">
               {rejections.slice(0, 50).map((r) => (
@@ -388,53 +754,47 @@ export function TestCasesPage() {
           value={totalProjectCases}
           hint={`${total} matching current filter`}
           icon={<ListChecks className="h-4 w-4" />}
-          onClick={() => {
-            setApprovalFilter('')
-            updateParam('status', '')
-          }}
+          onClick={clearAllFilters}
+          active={!hasActiveFilters}
         />
         <KpiCard
           label="Approved"
           value={totalProjectApproved}
-          hint="Cleared for automation pipeline"
+          hint={`${automatableApproved} eligible for Appium scripts`}
           tone="pass"
           icon={<ShieldCheck className="h-4 w-4" />}
-          onClick={() => setApprovalFilter(approvalFilter === 'approved' ? '' : 'approved')}
-          active={approvalFilter === 'approved'}
+          onClick={() => updateParam('approval_status', filters.approval_status === 'approved' ? '' : 'approved')}
+          active={filters.approval_status === 'approved'}
         />
         <KpiCard
-          label="Draft (Page)"
-          value={pageStats.draft}
+          label="Draft"
+          value={totalProjectDraft}
           hint="Pending QA review"
-          tone={pageStats.draft > 0 ? 'blocked' : 'default'}
+          tone={totalProjectDraft > 0 ? 'blocked' : 'default'}
           icon={<Clock className="h-4 w-4" />}
-          onClick={() => setApprovalFilter(approvalFilter === 'draft' ? '' : 'draft')}
-          active={approvalFilter === 'draft'}
+          onClick={() => updateParam('approval_status', filters.approval_status === 'draft' ? '' : 'draft')}
+          active={filters.approval_status === 'draft'}
         />
         <KpiCard
           label="With Scripts"
-          value={project?.counts?.scripts ?? pageStats.scripted}
-          hint="Linked Appium Python files"
+          value={totalProjectWithScripts}
+          hint={`${projectSummary?.android_scripts ?? project?.counts?.android_scripts ?? 0} Android · ${projectSummary?.ios_scripts ?? project?.counts?.ios_scripts ?? 0} iOS · ${projectSummary?.total_script_files ?? project?.counts?.total_script_files ?? 0} total files`}
           tone="accent"
           onClick={() => updateParam('has_script', filters.has_script === 'true' ? '' : 'true')}
           active={filters.has_script === 'true'}
         />
         <KpiCard
           label="Modules"
-          value={modules.length}
-          hint={
-            coverageSummary?.total_screens != null
-              ? `${coverageSummary.screens_with_cases ?? 0}/${coverageSummary.total_screens} screens covered`
-              : 'Distinct feature modules'
-          }
+          value={totalProjectModules}
+          hint={`${figmaFlows.length} Figma flows · Distinct feature modules`}
           icon={<Layers className="h-4 w-4" />}
         />
       </div>
 
       {/* Filters & Bulk Action Bar */}
       <SectionCard bodyClassName="p-4 space-y-3">
-        <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
-          <div className="relative lg:col-span-2">
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8 gap-2.5">
+          <div className="relative sm:col-span-2">
             <Search className="h-4 w-4 text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
               className="pl-9"
@@ -445,8 +805,20 @@ export function TestCasesPage() {
           </div>
           <select
             className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={filters.approval_status}
+            onChange={(e) => updateParam('approval_status', e.target.value)}
+            aria-label="Filter by approval status"
+          >
+            <option value="">All approvals</option>
+            <option value="approved">Approved ({totalProjectApproved})</option>
+            <option value="draft">Draft ({totalProjectDraft})</option>
+            <option value="rejected">Rejected ({projectSummary?.rejected ?? 0})</option>
+          </select>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
             value={filters.module}
             onChange={(e) => updateParam('module', e.target.value)}
+            aria-label="Filter by module"
           >
             <option value="">All modules ({modules.length})</option>
             {modules.map((m) => (
@@ -457,8 +829,22 @@ export function TestCasesPage() {
           </select>
           <select
             className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={filters.figma_flow}
+            onChange={(e) => updateParam('figma_flow', e.target.value)}
+            aria-label="Filter by Figma flow"
+          >
+            <option value="">All Figma flows ({figmaFlows.length})</option>
+            {figmaFlows.map((fl) => (
+              <option key={fl} value={fl}>
+                {fl}
+              </option>
+            ))}
+          </select>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
             value={filters.status}
             onChange={(e) => updateParam('status', e.target.value)}
+            aria-label="Filter by execution status"
           >
             <option value="">All execution statuses</option>
             {['pending', 'passed', 'failed', 'blocked', 'skipped', 'error'].map((s) => (
@@ -471,12 +857,79 @@ export function TestCasesPage() {
             className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
             value={filters.has_script}
             onChange={(e) => updateParam('has_script', e.target.value)}
+            aria-label="Filter by script presence"
           >
             <option value="">Script: Any</option>
             <option value="true">Has script</option>
             <option value="false">No script yet</option>
           </select>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={filters.sequence_status}
+            onChange={(e) => updateParam('sequence_status', e.target.value)}
+            aria-label="Filter by navigation sequence status"
+          >
+            <option value="">Sequence: Any</option>
+            <option value="resolved">Sequence resolved</option>
+            <option value="blocked_by_qa">Sequence blocked by QA</option>
+            <option value="unsequenced">Not sequenced yet</option>
+          </select>
         </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              className="h-7 rounded-md border border-border bg-surface px-2 text-xs"
+              value={filters.automation_eligible}
+              onChange={(e) => updateParam('automation_eligible', e.target.value)}
+              aria-label="Filter by script generation eligibility"
+            >
+              <option value="">Script eligibility: All ({totalProjectCases})</option>
+              <option value="true">Automation-eligible only</option>
+              <option value="false">Manual-only</option>
+            </select>
+            {activeFilterChips.map((chip) => (
+              <button
+                key={chip.key}
+                type="button"
+                onClick={chip.clear}
+                className="inline-flex items-center gap-1 rounded-full border border-accent/40 bg-accent/10 px-2.5 py-0.5 text-[11px] font-medium text-accent hover:bg-accent/20 transition"
+                title={`Remove ${chip.label} filter`}
+              >
+                <span>{chip.label}</span>
+                <X className="h-3 w-3" />
+              </button>
+            ))}
+          </div>
+          {hasActiveFilters && (
+            <Button size="sm" variant="ghost" onClick={clearAllFilters}>
+              <X className="h-3.5 w-3.5" />
+              Clear All Filters
+            </Button>
+          )}
+        </div>
+
+        {filters.module && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 dark:border-emerald-900/60 dark:bg-emerald-950/20 px-3.5 py-2 text-xs">
+            <span className="font-semibold text-emerald-950 dark:text-emerald-100">
+              Filtered by module: <span className="font-mono">{filters.module}</span> ({total} case(s))
+            </span>
+            <div className="flex items-center gap-2">
+              <Button
+                size="sm"
+                variant="accent"
+                disabled={busy || generating}
+                onClick={() => executeCases('module', undefined, filters.module)}
+              >
+                <Play className="h-3.5 w-3.5" />
+                Execute Module ({filters.module})
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => updateParam('module', '')}>
+                Clear Module
+              </Button>
+            </div>
+          </div>
+        )}
 
         {selected.size > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50/70 dark:border-blue-900/60 dark:bg-blue-950/30 px-3.5 py-2 text-xs">
@@ -484,15 +937,21 @@ export function TestCasesPage() {
               {selected.size} test case(s) selected
             </span>
             <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="accent" disabled={busy || generating} onClick={() => executeCases('selected')}>
+                <Play className="h-3.5 w-3.5" />
+                Execute Selected ({selected.size})
+              </Button>
               <Button size="sm" variant="secondary" disabled={busy} onClick={() => onApprove(false)}>
+                <CheckCircle2 className="h-3.5 w-3.5" />
                 Approve Selected
               </Button>
-              <Button size="sm" variant="secondary" onClick={() => transferSelection(false)}>
-                Save to Context
-              </Button>
-              <Button size="sm" variant="accent" onClick={() => transferSelection(true)}>
-                Generate Scripts for Selection
+              <Button size="sm" variant="secondary" disabled={busy} onClick={transferToScripts}>
+                Open in Scripts
                 <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+              <Button size="sm" variant="danger" disabled={busy} onClick={() => onDeleteCases([...selected])}>
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete Selected
               </Button>
               <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
                 Clear
@@ -502,20 +961,38 @@ export function TestCasesPage() {
         )}
       </SectionCard>
 
+      <PaginationBar />
+
       {/* Table */}
       <SectionCard bodyClassName="p-0">
-        {visibleItems.length === 0 ? (
+        {loadingCases && visibleItems.length === 0 ? (
+          <div className="p-8 text-center text-sm text-muted">Loading test cases…</div>
+        ) : visibleItems.length === 0 ? (
           <div className="p-6">
-            <EmptyState
-              icon={<Filter className="h-7 w-7" />}
-              title="No test cases match these filters"
-              description="Clear your search filters, import an Excel/CSV suite, or generate cases from Figma screens."
-              action={
-                <Button variant="accent" onClick={onGenerateApply} disabled={generating}>
-                  Generate Test Cases from Figma
-                </Button>
-              }
-            />
+            {totalProjectCases > 0 && hasActiveFilters ? (
+              <EmptyState
+                icon={<Filter className="h-7 w-7" />}
+                title="No test cases match these filters"
+                description={`Showing 0 of ${totalProjectCases} existing test case(s) in ${project?.name || 'this project'} because active filters (${activeFilterChips.map((c) => c.label).join(', ')}) exclude all rows.`}
+                action={
+                  <Button variant="accent" onClick={clearAllFilters}>
+                    <X className="h-3.5 w-3.5" />
+                    Clear All Filters
+                  </Button>
+                }
+              />
+            ) : (
+              <EmptyState
+                icon={<Filter className="h-7 w-7" />}
+                title="No test cases in this project yet"
+                description="Import an Excel/CSV suite or generate test cases from your imported Figma screens."
+                action={
+                  <Button variant="accent" onClick={onGenerateApply} disabled={generating}>
+                    Generate Test Cases from Figma
+                  </Button>
+                }
+              />
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -530,6 +1007,7 @@ export function TestCasesPage() {
                       onChange={toggleAll}
                     />
                   </th>
+                  <th className="py-3 pr-3" title="TC-SEQ-001 navigation sequence (default sort)">Seq</th>
                   <th className="py-3 pr-3">Case ID</th>
                   <th className="py-3 pr-3">Module</th>
                   <th className="py-3 pr-3">Title</th>
@@ -537,7 +1015,8 @@ export function TestCasesPage() {
                   <th className="py-3 pr-3">Approval</th>
                   <th className="py-3 pr-3">Readiness</th>
                   <th className="py-3 pr-3">Android</th>
-                  <th className="py-3 pr-4 text-right">Script</th>
+                  <th className="py-3 pr-3 text-right">Script</th>
+                  <th className="py-3 pr-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/70">
@@ -557,6 +1036,14 @@ export function TestCasesPage() {
                         onChange={() => toggle(row.case_id)}
                       />
                     </td>
+                    <td className="py-3 pr-3 text-xs whitespace-nowrap">
+                      <div className="font-mono font-semibold">{row.sequence_index ?? '—'}</div>
+                      {row.sequence_status && (
+                        <Badge className={statusBadge(row.sequence_status === 'resolved' ? 'passed' : 'blocked')}>
+                          {row.sequence_status === 'resolved' ? row.sequence_source : 'Blocked by QA'}
+                        </Badge>
+                      )}
+                    </td>
                     <td className="py-3 pr-3 font-mono text-xs font-semibold whitespace-nowrap">
                       <button
                         type="button"
@@ -566,7 +1053,12 @@ export function TestCasesPage() {
                         {row.case_id}
                       </button>
                     </td>
-                    <td className="py-3 pr-3 text-xs text-muted whitespace-nowrap">{row.module || '—'}</td>
+                    <td className="py-3 pr-3 text-xs text-muted whitespace-nowrap">
+                      <div>{row.module || '—'}</div>
+                      {row.figma_flow_name && (
+                        <div className="text-[10px] text-slate-500">{row.figma_flow_name}</div>
+                      )}
+                    </td>
                     <td className="py-3 pr-3 max-w-md">
                       <button
                         type="button"
@@ -598,15 +1090,53 @@ export function TestCasesPage() {
                       </Badge>
                     </td>
                     <td className="py-3 pr-3 text-xs text-muted whitespace-nowrap">
-                      {row.automation_readiness || (row.has_script ? 'Scripted' : 'Pending')}
+                      <div>{row.automation_readiness || (row.has_script ? 'Scripted' : 'Pending')}</div>
+                      {row.automation_tag && (
+                        <span
+                          className={cn(
+                            'text-[10px] font-medium',
+                            row.is_manual_only ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300',
+                          )}
+                        >
+                          {row.is_manual_only ? 'Manual only' : row.automation_tag}
+                        </span>
+                      )}
                     </td>
                     <td className="py-3 pr-3 whitespace-nowrap">
                       <Badge className={statusBadge(row.android_status)}>{row.android_status}</Badge>
                     </td>
-                    <td className="py-3 pr-4 text-right whitespace-nowrap">
+                    <td className="py-3 pr-3 text-right whitespace-nowrap">
                       <Badge className={statusBadge(row.has_script ? 'passed' : 'skipped')}>
                         {row.has_script ? 'Yes' : 'No'}
                       </Badge>
+                    </td>
+                    <td className="py-3 pr-4 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1">
+                        {row.approval_status === 'approved' && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={busy || generating}
+                            onClick={() => executeCases('selected', [row.case_id])}
+                            title={`Execute ${row.case_id} on ${execPlatform.toUpperCase()}`}
+                            aria-label={`Execute ${row.case_id}`}
+                          >
+                            <Play className="h-3.5 w-3.5 text-accent" />
+                            Run
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => onDeleteCases([row.case_id])}
+                          title={`Delete ${row.case_id}`}
+                          aria-label={`Delete ${row.case_id}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-fail" />
+                          Dlt
+                        </Button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -616,31 +1146,7 @@ export function TestCasesPage() {
         )}
       </SectionCard>
 
-      {/* Pagination */}
-      <div className="flex items-center justify-between text-xs text-muted">
-        <div>
-          Showing page <span className="font-semibold text-navy-950 dark:text-white">{filters.page}</span> ·{' '}
-          {total} total matching records
-        </div>
-        <div className="flex gap-2">
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={filters.page <= 1}
-            onClick={() => updateParam('page', String(filters.page - 1))}
-          >
-            Previous
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={filters.page * 50 >= total}
-            onClick={() => updateParam('page', String(filters.page + 1))}
-          >
-            Next
-          </Button>
-        </div>
-      </div>
+      <PaginationBar />
 
       {/* Test Case Detail & Editor Modal */}
       {detail && (
@@ -685,6 +1191,16 @@ export function TestCasesPage() {
                     </Button>
                   </>
                 )}
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={busy}
+                  onClick={() => onDeleteCases([detail.case_id])}
+                  title="Delete this test case"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </Button>
                 <Button size="icon" variant="ghost" onClick={() => setDetail(null)} aria-label="Close modal">
                   <X className="h-4 w-4" />
                 </Button>
@@ -790,6 +1306,41 @@ export function TestCasesPage() {
                       {detail.expected_result || 'No expected result recorded'}
                     </div>
                   </div>
+
+                  {seqDetail?.validation && (
+                    <div>
+                      <div className="text-xs font-semibold uppercase tracking-wide text-muted mb-1.5">
+                        TC-SEQ-001 — Sequence #{detail.sequence_index ?? '—'} ({seqDetail.validation.sequence_source}) ·{' '}
+                        {seqDetail.validation.element_total} element(s) to verify,{' '}
+                        {seqDetail.validation.elements_blocked_for_automation} blocked for automation
+                      </div>
+                      {seqDetail.reasons.length > 0 && (
+                        <ul className="mb-2 rounded-lg border border-amber-200 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/30 p-2.5 text-xs space-y-0.5">
+                          {seqDetail.reasons.map((r) => (
+                            <li key={r}>{r}</li>
+                          ))}
+                        </ul>
+                      )}
+                      <div className="max-h-56 overflow-y-auto space-y-1">
+                        {seqDetail.validation.element_verification.map((m) => (
+                          <div
+                            key={m.element_id}
+                            className="rounded-lg border border-border px-3 py-1.5 text-xs flex items-center justify-between gap-2"
+                          >
+                            <span className="font-medium truncate">
+                              {m.figma_element_name || m.element_key}
+                              <span className="ml-1.5 text-muted font-mono">{m.figma_node_id || ''}</span>
+                            </span>
+                            {m.automation === 'figma_locator' ? (
+                              <span className="font-mono text-muted truncate">{m.locator_key}</span>
+                            ) : (
+                              <Badge className={statusBadge('blocked')}>{m.note}</Badge>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {checks.length > 0 && (
                     <div>

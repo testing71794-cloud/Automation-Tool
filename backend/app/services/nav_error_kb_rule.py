@@ -281,7 +281,9 @@ def apply_kb_error_navigation_rule(
     for row in clarifs:
         if row.status != "open":
             continue
-        if row.category != "navigation":
+        if row.category != "navigation" or (row.question_key or "").startswith(("nav-path:", "tc-seq:")):
+            # NAV-PATH-001 / TC-SEQ-001 questions ask how a screen is reached or the branch order;
+            # an error-destination rule cannot answer them.
             kept_pending_ids.append(row.id)
             continue
 

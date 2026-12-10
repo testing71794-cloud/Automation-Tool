@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
 import { AiActionButton } from '@/components/AiActionButton'
+import { GenerationProgressBanner } from '@/components/GenerationProgressBanner'
 import { useNavigate } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -29,7 +30,7 @@ import {
 } from '@/components/ui/card'
 import { cn, statusBadge } from '@/lib/utils'
 import { selectedCasesKey, useProject } from '@/lib/project'
-import { saveWorkflowContext } from '@/lib/workflowContext'
+import { buildExecutionNavState } from '@/lib/workflowContext'
 
 const PY_KEYWORDS = new Set([
   'import',
@@ -125,67 +126,190 @@ export function ScriptsPage() {
   const navigate = useNavigate()
   const [platform, setPlatform] = useState<'android' | 'ios'>('android')
   const [scripts, setScripts] = useState<any[]>([])
+  const [summary, setSummary] = useState<any | null>(null)
   const [selected, setSelected] = useState<any | null>(null)
+  const [checkedIds, setCheckedIds] = useState<Set<number>>(new Set())
   const [content, setContent] = useState('')
   const [editorMode, setEditorMode] = useState<'preview' | 'edit'>('preview')
   const [search, setSearch] = useState('')
   const [readinessFilter, setReadinessFilter] = useState('')
-  const [caseIds, setCaseIds] = useState('SENSE-UI-0003,SENSE-UI-0004,SENSE-UI-0005,SENSE-UI-0006')
-  const [module, setModule] = useState('02 Onboarding')
+  const [moduleFilter, setModuleFilter] = useState('')
+  const [caseIds, setCaseIds] = useState('')
+  const [module, setModule] = useState('')
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [genProgress, setGenProgress] = useState<{ label: string; detail?: string } | null>(null)
   const [validation, setValidation] = useState<any | null>(null)
 
   const load = async (plat = platform) => {
     setError(null)
-    const rows = await api.scripts({ platform: plat })
+    const [rows, sum] = await Promise.all([
+      api.scripts({ platform: plat }),
+      api.scriptsSummary().catch(() => null),
+    ])
     setScripts(rows)
-    if (rows.length > 0 && !selected) {
-      setSelected(rows[0])
-      setContent(rows[0].content || '')
+    setSummary(sum)
+    if (rows.length > 0) {
+      setSelected((prev: any | null) => {
+        const match = prev ? rows.find((r) => r.id === prev.id) : null
+        const next = match || rows[0]
+        setContent(next.content || '')
+        return next
+      })
+    } else {
+      setSelected(null)
+      setContent('')
     }
   }
 
   useEffect(() => {
+    // Reset all selection & project-specific filters on project or platform change
+    setSelected(null)
+    setContent('')
+    setCheckedIds(new Set())
+    setModuleFilter('')
+    setReadinessFilter('')
+    setSearch('')
+    setModule('')
+    setValidation(null)
+    setMessage(null)
     const stored = localStorage.getItem(selectedCasesKey(project?.id))
     if (stored) {
       try {
         const ids = JSON.parse(stored)
-        if (Array.isArray(ids) && ids.length) setCaseIds(ids.join(','))
+        setCaseIds(Array.isArray(ids) && ids.length ? ids.join(',') : '')
       } catch {
-        /* ignore */
+        setCaseIds('')
       }
+    } else {
+      setCaseIds('')
     }
     load(platform).catch((e) => setError(String(e.message || e)))
   }, [project?.id, platform])
 
+  const availableModules = useMemo(() => {
+    const mods = new Set<string>()
+    for (const s of scripts) {
+      if (s.module) mods.add(String(s.module))
+    }
+    return [...mods].sort()
+  }, [scripts])
+
+  const isScriptExecutable = (s: any) =>
+    Boolean(s?.syntax_valid) &&
+    !s?.manual_only &&
+    s?.readiness_status !== 'Blocked' &&
+    (s?.readiness_status === 'Design Ready / Pending Runtime Validation' ||
+      s?.readiness_status === 'Ready for Execution' ||
+      s?.readiness_status === 'Runtime Verified')
+
   const counts = useMemo(() => {
+    let designReady = 0
     let ready = 0
     let draft = 0
+    let pendingDevId = 0
     let blocked = 0
     let runtimeVerified = 0
     for (const s of scripts) {
       if (s.readiness_status === 'Runtime Verified') runtimeVerified += 1
       else if (s.readiness_status === 'Ready for Execution') ready += 1
+      else if (s.readiness_status === 'Design Ready / Pending Runtime Validation') designReady += 1
+      else if (s.readiness_status === 'Pending Developer ID Implementation') pendingDevId += 1
       else if (s.readiness_status === 'Blocked' || !s.syntax_valid) blocked += 1
       else draft += 1
     }
-    return { total: scripts.length, ready, draft, blocked, runtimeVerified }
+    return { total: scripts.length, designReady, ready, draft, pendingDevId, blocked, runtimeVerified }
   }, [scripts])
 
   const filteredScripts = useMemo(() => {
     const q = search.trim().toLowerCase()
     return scripts.filter((s) => {
       if (readinessFilter && (s.readiness_status || 'Draft') !== readinessFilter) return false
+      if (moduleFilter && String(s.module || '') !== moduleFilter) return false
       if (!q) return true
       return (
         String(s.case_id || '').toLowerCase().includes(q) ||
+        String(s.case_title || '').toLowerCase().includes(q) ||
+        String(s.module || '').toLowerCase().includes(q) ||
         String(s.script_kind || '').toLowerCase().includes(q) ||
         String(s.file_path || '').toLowerCase().includes(q)
       )
     })
-  }, [scripts, search, readinessFilter])
+  }, [scripts, search, readinessFilter, moduleFilter])
+
+  const toggleChecked = (id: number) => {
+    setCheckedIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleAllVisible = () => {
+    const visibleEligible = filteredScripts.filter(isScriptExecutable).map((s) => s.id)
+    if (!visibleEligible.length) return
+    const allChecked = visibleEligible.every((id) => checkedIds.has(id))
+    setCheckedIds((prev) => {
+      const next = new Set(prev)
+      if (allChecked) visibleEligible.forEach((id) => next.delete(id))
+      else visibleEligible.forEach((id) => next.add(id))
+      return next
+    })
+  }
+
+  const executeHandoff = async (
+    scope: 'selected' | 'module' | 'all',
+    opts?: { scriptIds?: number[]; caseIds?: string[]; module?: string },
+  ) => {
+    if (!project) return
+    const sIds = scope === 'selected' ? opts?.scriptIds || [...checkedIds] : undefined
+    const cIds = scope === 'selected' ? opts?.caseIds : undefined
+    const mod = scope === 'module' ? opts?.module || moduleFilter || module : undefined
+    if (scope === 'selected' && (!sIds || sIds.length === 0) && (!cIds || cIds.length === 0)) {
+      setError('Select at least one script to execute.')
+      return
+    }
+    if (scope === 'module' && !mod) {
+      setError('Select a module first to run Execute Module.')
+      return
+    }
+    setBusy(true)
+    setError(null)
+    setMessage(null)
+    try {
+      const prepared = await api.prepareExecution({
+        scope,
+        platform,
+        script_ids: sIds,
+        case_ids: cIds,
+        module: mod,
+        auto_generate_missing: true,
+        require_approved: false,
+      })
+      if (!prepared.executable_case_ids.length) {
+        setMessage(`${prepared.message} No executable scripts matched this selection.`)
+        return
+      }
+      navigate('/execution', {
+        state: buildExecutionNavState({
+          projectId: project.id,
+          platform,
+          scope,
+          source: 'scripts',
+          caseIds: prepared.executable_case_ids,
+          scriptIds: prepared.executable_script_ids,
+          module: mod,
+          summaryMessage: prepared.message,
+        }),
+      })
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const generate = async (mode: 'selected' | 'module' | 'bulk' | 'invalid') => {
     setBusy(true)
@@ -193,9 +317,22 @@ export function ScriptsPage() {
     setError(null)
     try {
       const body: any = { platform }
-      if (mode === 'selected') body.case_ids = caseIds.split(',').map((s) => s.trim()).filter(Boolean)
-      if (mode === 'module') body.module = module
-      if (mode === 'bulk') body.bulk_all = true
+      let label = `Generating Appium Python scripts (${platform.toUpperCase()})…`
+      let detail = 'Compiling test steps, Figma locators, and assertions'
+      if (mode === 'selected') {
+        const ids = caseIds.split(',').map((s) => s.trim()).filter(Boolean)
+        body.case_ids = ids
+        label = `Generating ${ids.length} selected script(s) (${platform.toUpperCase()})…`
+      }
+      if (mode === 'module') {
+        body.module = module
+        label = `Generating scripts for module "${module}" (${platform.toUpperCase()})…`
+      }
+      if (mode === 'bulk') {
+        body.bulk_all = true
+        label = `Generating all eligible scripts (${platform.toUpperCase()})…`
+        detail = 'Compiling all approved cases and running static syntax + locator validation'
+      }
       if (mode === 'invalid') {
         const invalidIds = scripts.filter((s) => !s.syntax_valid).map((s) => s.case_id)
         if (!invalidIds.length) {
@@ -203,7 +340,9 @@ export function ScriptsPage() {
           return
         }
         body.case_ids = invalidIds
+        label = `Regenerating ${invalidIds.length} invalid script(s) (${platform.toUpperCase()})…`
       }
+      setGenProgress({ label, detail })
       const rows = await api.generateScripts(body)
       setMessage(`Generated ${rows.length} script(s) (${rows.filter((r) => r.syntax_valid).length} syntax-valid).`)
       await load(platform)
@@ -215,6 +354,7 @@ export function ScriptsPage() {
       setError(String((e as Error).message || e))
     } finally {
       setBusy(false)
+      setGenProgress(null)
     }
   }
 
@@ -261,18 +401,6 @@ export function ScriptsPage() {
 
   const issuesById = new Map<number, string[]>((validation?.items || []).map((i: any) => [i.script_id, i.issues]))
 
-  const sendToExecution = () => {
-    const ready = scripts.filter(
-      (s) => s.syntax_valid && (s.readiness_status === 'Ready for Execution' || s.readiness_status === 'Runtime Verified'),
-    )
-    const target = ready.length ? ready : scripts.filter((s) => s.syntax_valid)
-    saveWorkflowContext(project?.id, {
-      caseIds: target.map((s) => s.case_id),
-      scriptIds: target.map((s) => s.id),
-    })
-    navigate('/execution')
-  }
-
   const parseSemantic = (raw?: string | null) => {
     if (!raw) return null
     try {
@@ -308,8 +436,14 @@ export function ScriptsPage() {
         subtitle={
           <>
             Executable Appium Python suite for{' '}
-            <span className="font-semibold text-navy-950 dark:text-white">{project?.name}</span> · deterministic
-            actions, real assertions, and explicit blocker tracking.
+            <span className="font-semibold text-navy-950 dark:text-white">{project?.name}</span>
+            {summary && (
+              <>
+                {' '}
+                · {summary.unique_cases_with_scripts} unique case(s) with scripts ({summary.android_scripts} Android ·{' '}
+                {summary.ios_scripts} iOS · {summary.total_script_files} total files)
+              </>
+            )}
           </>
         }
         actions={
@@ -336,19 +470,35 @@ export function ScriptsPage() {
               <Sparkles className="h-3.5 w-3.5" />
               Generate All
             </Button>
-            <Button size="sm" variant="accent" disabled={busy || scripts.length === 0} onClick={sendToExecution}>
+            {checkedIds.size > 0 && (
+              <Button size="sm" variant="accent" disabled={busy} onClick={() => executeHandoff('selected')}>
+                <Play className="h-3.5 w-3.5" />
+                Execute Selected ({checkedIds.size})
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant={checkedIds.size > 0 ? 'secondary' : 'accent'}
+              disabled={busy || scripts.length === 0}
+              onClick={() => executeHandoff('all')}
+            >
               <Play className="h-3.5 w-3.5" />
-              Send to Execution
+              Execute All
             </Button>
           </>
         }
       />
 
+      <GenerationProgressBanner
+        active={busy && !!genProgress}
+        label={genProgress?.label || 'Generating scripts…'}
+        detail={genProgress?.detail}
+      />
       {error && <AlertBanner tone="error" message={error} />}
       {message && <AlertBanner tone="info" message={message} />}
 
       {/* Readiness KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
         <KpiCard
           label="Total Scripts"
           value={counts.total}
@@ -358,10 +508,24 @@ export function ScriptsPage() {
           active={readinessFilter === ''}
         />
         <KpiCard
+          label="Design Ready"
+          value={counts.designReady}
+          hint="Pending runtime validation (no device needed)"
+          tone="accent"
+          onClick={() =>
+            setReadinessFilter(
+              readinessFilter === 'Design Ready / Pending Runtime Validation'
+                ? ''
+                : 'Design Ready / Pending Runtime Validation',
+            )
+          }
+          active={readinessFilter === 'Design Ready / Pending Runtime Validation'}
+        />
+        <KpiCard
           label="Ready for Execution"
           value={counts.ready}
-          hint="Syntax OK + verified/mapped locators"
-          tone="accent"
+          hint="Syntax OK + runtime-verified locators"
+          tone="pass"
           onClick={() => setReadinessFilter(readinessFilter === 'Ready for Execution' ? '' : 'Ready for Execution')}
           active={readinessFilter === 'Ready for Execution'}
         />
@@ -374,16 +538,23 @@ export function ScriptsPage() {
           active={readinessFilter === 'Runtime Verified'}
         />
         <KpiCard
-          label="Draft"
-          value={counts.draft}
-          hint="Unverified locators"
-          onClick={() => setReadinessFilter(readinessFilter === 'Draft' ? '' : 'Draft')}
-          active={readinessFilter === 'Draft'}
+          label="Pending Dev ID"
+          value={counts.pendingDevId}
+          hint={counts.draft > 0 ? `${counts.draft} draft · awaiting Figma IDs` : 'Awaiting developer Automation IDs'}
+          tone={counts.pendingDevId > 0 ? 'warn' : 'default'}
+          onClick={() =>
+            setReadinessFilter(
+              readinessFilter === 'Pending Developer ID Implementation'
+                ? ''
+                : 'Pending Developer ID Implementation',
+            )
+          }
+          active={readinessFilter === 'Pending Developer ID Implementation'}
         />
         <KpiCard
           label="Blocked"
           value={counts.blocked}
-          hint="Missing locators or syntax error"
+          hint="Missing Figma IDs, path, or syntax error"
           tone={counts.blocked > 0 ? 'fail' : 'default'}
           onClick={() => setReadinessFilter(readinessFilter === 'Blocked' ? '' : 'Blocked')}
           active={readinessFilter === 'Blocked'}
@@ -395,13 +566,30 @@ export function ScriptsPage() {
         title="Targeted Script Generation & Exports"
         actions={
           <div className="flex items-center gap-2 text-xs">
-            <a
-              className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 font-medium text-accent hover:border-accent/60"
-              href={withProject(`/api/scripts/export/zip?platform=${platform}`)}
-            >
-              <Download className="h-3.5 w-3.5" />
-              Download ZIP
-            </a>
+            {(() => {
+              const qp = new URLSearchParams({ platform })
+              if (checkedIds.size > 0) {
+                qp.set('ids', [...checkedIds].join(','))
+              } else if (readinessFilter || moduleFilter || search.trim()) {
+                const vis = filteredScripts.map((s) => s.id)
+                if (vis.length > 0 && vis.length < scripts.length) {
+                  qp.set('ids', vis.join(','))
+                }
+              }
+              const label =
+                checkedIds.size > 0
+                  ? `Download Selected (${checkedIds.size}) ZIP`
+                  : 'Download Scripts (.zip)'
+              return (
+                <a
+                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 font-medium text-accent hover:border-accent/60"
+                  href={withProject(`/api/scripts/export/zip?${qp.toString()}`)}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {label}
+                </a>
+              )
+            })()}
             <a
               className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 font-medium text-accent hover:border-accent/60"
               href={withProject(`/api/reports/scripts/download?platform=${platform}`)}
@@ -416,20 +604,47 @@ export function ScriptsPage() {
         <div className="grid md:grid-cols-2 gap-3">
           <div className="flex items-end gap-2">
             <div className="flex-1 space-y-1">
-              <label className="text-xs font-semibold text-muted">Case IDs (comma-separated)</label>
-              <Input value={caseIds} onChange={(e) => setCaseIds(e.target.value)} />
+              <label className="text-xs font-semibold text-muted">Case IDs (optional for targeted regeneration)</label>
+              <Input
+                value={caseIds}
+                onChange={(e) => setCaseIds(e.target.value)}
+                placeholder="e.g. AUTO-UI-0001, AUTO-UI-0002"
+              />
             </div>
-            <Button disabled={busy} onClick={() => generate('selected')}>
+            <Button disabled={busy || !caseIds.trim()} onClick={() => generate('selected')}>
               Generate Selected
             </Button>
           </div>
           <div className="flex items-end gap-2">
             <div className="flex-1 space-y-1">
-              <label className="text-xs font-semibold text-muted">Module Name</label>
-              <Input value={module} onChange={(e) => setModule(e.target.value)} />
+              <label className="text-xs font-semibold text-muted">Module</label>
+              <select
+                aria-label="Select module for generation or execution"
+                className="h-9 w-full rounded-lg border border-border bg-surface px-3 text-sm"
+                value={module}
+                onChange={(e) => {
+                  setModule(e.target.value)
+                  setModuleFilter(e.target.value)
+                }}
+              >
+                <option value="">All modules ({availableModules.length})</option>
+                {availableModules.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
             </div>
-            <Button variant="secondary" disabled={busy} onClick={() => generate('module')}>
+            <Button variant="secondary" disabled={busy || !module} onClick={() => generate('module')}>
               Generate Module
+            </Button>
+            <Button
+              variant="accent"
+              disabled={busy || !module}
+              onClick={() => executeHandoff('module', { module })}
+            >
+              <Play className="h-3.5 w-3.5" />
+              Execute Module
             </Button>
           </div>
         </div>
@@ -441,49 +656,102 @@ export function ScriptsPage() {
           className="xl:col-span-5"
           title={`Scripts (${filteredScripts.length})`}
           actions={
-            <div className="relative w-44">
-              <Search className="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <Input
-                className="h-8 pl-8 text-xs"
-                placeholder="Filter scripts…"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleAllVisible}
+                className="text-[11px] font-semibold text-accent hover:underline whitespace-nowrap"
+              >
+                {checkedIds.size > 0 ? `Clear (${checkedIds.size})` : 'Select Eligible'}
+              </button>
+              <div className="relative w-40">
+                <Search className="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Input
+                  className="h-8 pl-8 text-xs"
+                  placeholder="Filter scripts…"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
             </div>
           }
           bodyClassName="p-0"
         >
           {filteredScripts.length === 0 ? (
             <div className="p-6">
-              <EmptyState
-                icon={<Code2 className="h-7 w-7" />}
-                title="No scripts available"
-                description="Generate Appium Python scripts from your approved test cases above."
-              />
+              {scripts.length > 0 && (search.trim() || readinessFilter || moduleFilter) ? (
+                <EmptyState
+                  icon={<Code2 className="h-7 w-7" />}
+                  title="No scripts match these filters"
+                  description={`This project has ${scripts.length} ${platform.toUpperCase()} script(s), but none match the active readiness, module, or search filter.`}
+                  action={
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        setSearch('')
+                        setReadinessFilter('')
+                        setModuleFilter('')
+                      }}
+                    >
+                      Clear All Filters
+                    </Button>
+                  }
+                />
+              ) : (
+                <EmptyState
+                  icon={<Code2 className="h-7 w-7" />}
+                  title="No scripts available"
+                  description="Generate Appium Python scripts from your approved test cases above."
+                />
+              )}
             </div>
           ) : (
             <div className="max-h-[68vh] overflow-y-auto divide-y divide-border/70">
               {filteredScripts.map((s) => {
                 const sem = parseSemantic(s.semantic_json)
                 const isSelected = selected?.id === s.id
+                const isChecked = checkedIds.has(s.id)
+                const canExec = isScriptExecutable(s)
                 const issueCount = issuesById.get(s.id)?.length
                 return (
-                  <button
+                  <div
                     key={s.id}
-                    type="button"
-                    onClick={() => viewScript(s)}
                     className={cn(
-                      'w-full px-4 py-3 text-left transition flex items-center justify-between gap-3 hover:bg-slate-50/70 dark:hover:bg-slate-900/40',
+                      'w-full px-3 py-2.5 transition flex items-center gap-2.5 hover:bg-slate-50/70 dark:hover:bg-slate-900/40',
                       isSelected && 'bg-blue-50/60 dark:bg-blue-950/30 border-l-2 border-l-accent',
                     )}
                   >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select script ${s.case_id}`}
+                      checked={isChecked}
+                      disabled={!canExec}
+                      onChange={() => toggleChecked(s.id)}
+                      className="shrink-0"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => viewScript(s)}
+                      className="min-w-0 flex-1 text-left space-y-1"
+                    >
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {s.sequence_index != null && (
+                          <span className="text-[10px] font-mono text-muted">#{s.sequence_index}</span>
+                        )}
                         <span className="font-mono text-xs font-bold text-navy-950 dark:text-white">{s.case_id}</span>
+                        {s.module && (
+                          <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium text-muted">
+                            {s.module}
+                          </span>
+                        )}
                         <span className="text-[11px] text-muted">{s.script_kind}</span>
                       </div>
+                      {s.case_title && (
+                        <div className="text-[11px] text-navy-900/80 dark:text-slate-300 truncate">{s.case_title}</div>
+                      )}
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted tabular-nums">
                         <span>{sem ? `${sem.action_count ?? 0} actions · ${sem.assertion_count ?? 0} assertions` : '—'}</span>
+                        {s.manual_only && <span className="text-amber-700 font-semibold">· Manual-only</span>}
                         {sem?.blocked && (
                           <span className="inline-flex items-center gap-0.5 text-fail font-semibold">
                             <AlertTriangle className="h-3 w-3" />
@@ -494,24 +762,49 @@ export function ScriptsPage() {
                           <span className="text-blocked font-semibold">· {issueCount} issue(s)</span>
                         )}
                       </div>
-                    </div>
+                    </button>
                     <div className="flex flex-col items-end gap-1 shrink-0">
-                      <Badge className={statusBadge(s.syntax_valid ? 'passed' : 'failed')}>
-                        {s.syntax_valid ? 'AST OK' : 'Invalid'}
-                      </Badge>
+                      <div className="flex items-center gap-1">
+                        <Badge className={statusBadge(s.syntax_valid ? 'passed' : 'failed')}>
+                          {s.syntax_valid ? 'AST OK' : 'Invalid'}
+                        </Badge>
+                        <Button
+                          size="sm"
+                          variant={canExec ? 'accent' : 'ghost'}
+                          disabled={busy || !canExec}
+                          onClick={() => executeHandoff('selected', { scriptIds: [s.id], caseIds: [s.case_id] })}
+                          title={
+                            canExec
+                              ? `Execute ${s.case_id} (${platform.toUpperCase()})`
+                              : s.manual_only
+                                ? 'Manual-only case (excluded from automation)'
+                                : 'Script is blocked; fix missing Figma IDs or syntax issues first'
+                          }
+                        >
+                          <Play className="h-3 w-3" />
+                          Execute
+                        </Button>
+                      </div>
                       <Badge
-                        className={statusBadge(
-                          s.readiness_status === 'Ready for Execution' || s.readiness_status === 'Runtime Verified'
-                            ? 'passed'
-                            : s.readiness_status === 'Blocked'
-                              ? 'failed'
-                              : 'blocked',
-                        )}
+                        className={
+                          s.readiness_status === 'Design Ready / Pending Runtime Validation'
+                            ? 'bg-sky-100 text-sky-900 dark:bg-sky-950 dark:text-sky-200 border border-sky-300/60'
+                            : statusBadge(
+                                s.readiness_status === 'Ready for Execution' ||
+                                  s.readiness_status === 'Runtime Verified'
+                                  ? 'passed'
+                                  : s.readiness_status === 'Blocked'
+                                    ? 'failed'
+                                    : 'blocked',
+                              )
+                        }
                       >
-                        {s.readiness_status || 'Draft'}
+                        {s.readiness_status === 'Design Ready / Pending Runtime Validation'
+                          ? 'Design Ready'
+                          : s.readiness_status || 'Draft'}
                       </Badge>
                     </div>
-                  </button>
+                  </div>
                 )
               })}
             </div>
@@ -581,6 +874,17 @@ export function ScriptsPage() {
                     Edit
                   </button>
                 </div>
+                <Button
+                  size="sm"
+                  variant="accent"
+                  disabled={busy || !isScriptExecutable(selected)}
+                  onClick={() =>
+                    executeHandoff('selected', { scriptIds: [selected.id], caseIds: [selected.case_id] })
+                  }
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Execute
+                </Button>
                 <Button size="sm" variant="secondary" onClick={validateSelected}>
                   Validate
                 </Button>
@@ -624,6 +928,12 @@ export function ScriptsPage() {
                       Semantic Blocker: {selectedSemantic.blocked_reason}
                     </div>
                   )}
+                  {Array.isArray(selectedSemantic?.blocked_reasons) &&
+                    selectedSemantic.blocked_reasons.map((br: string, idx: number) => (
+                      <div key={`br-${idx}`} className="text-amber-900 dark:text-amber-200">
+                        • {br}
+                      </div>
+                    ))}
                   {selectedIssues.map((iss, idx) => (
                     <div key={idx} className="text-amber-900 dark:text-amber-200">
                       • {iss}

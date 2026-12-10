@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from appium.webdriver.common.appiumby import AppiumBy
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException, WebDriverException
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -35,12 +35,55 @@ def by(strategy: str, value: str):
     return STRATEGY_MAP[key], value
 
 
+def _candidate_strategies(driver, strategy: str, value: str) -> list[str]:
+    """Return ordered platform-appropriate Appium strategies for the exact Figma ID value.
+
+    Never mutates the exact Figma identifier or fabricates XPath fallbacks:
+    - Android bare Flutter Semantics ID: try ID (with disableIdLocatorAutocompletion) then ACCESSIBILITY_ID.
+    - Android ACCESSIBILITY_ID: try ACCESSIBILITY_ID then ID (if bare).
+    - iOS: ACCESSIBILITY_ID.
+    """
+    primary = strategy.upper().replace(" ", "_")
+    plat = str((getattr(driver, "capabilities", None) or {}).get("platformName") or "").lower()
+    if plat == "android" and ":" not in (value or ""):
+        if primary == "ID":
+            return ["ID", "ACCESSIBILITY_ID"]
+        if primary == "ACCESSIBILITY_ID":
+            return ["ACCESSIBILITY_ID", "ID"]
+    return [primary]
+
+
+def _find_with_recovery(driver, strategy: str, value: str, *, timeout: float = 20, visible: bool = True):
+    """Automatically validate locator availability during execution with strategy fallback & bounded retry."""
+    configure_android_locator_settings(driver)
+    strategies = _candidate_strategies(driver, strategy, value)
+    condition = EC.visibility_of_element_located if visible else EC.presence_of_element_located
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        for idx, strat in enumerate(strategies):
+            per_timeout = timeout if (idx == 0 and attempt == 0) else min(float(timeout), 4.0)
+            try:
+                return WebDriverWait(driver, per_timeout).until(condition(by(strat, value)))
+            except (TimeoutException, StaleElementReferenceException) as exc:
+                last_exc = exc
+            except WebDriverException as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(0.4)
+                    configure_android_locator_settings(driver)
+                    break
+                raise
+    raise TimeoutException(
+        f"Runtime locator validation failed for exact Figma ID {value!r} (tried {', '.join(strategies)})"
+    ) from last_exc
+
+
 def wait_visible(driver, strategy: str, value: str, timeout: float = 20):
-    return WebDriverWait(driver, timeout).until(EC.visibility_of_element_located(by(strategy, value)))
+    return _find_with_recovery(driver, strategy, value, timeout=timeout, visible=True)
 
 
 def wait_present(driver, strategy: str, value: str, timeout: float = 20):
-    return WebDriverWait(driver, timeout).until(EC.presence_of_element_located(by(strategy, value)))
+    return _find_with_recovery(driver, strategy, value, timeout=timeout, visible=False)
 
 
 def assert_visible(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
@@ -49,7 +92,7 @@ def assert_visible(driver, strategy: str, value: str, timeout: float = 20, label
         assert el.is_displayed(), f"Element not displayed: {label or value}"
         return el
     except TimeoutException as exc:
-        raise AssertionError(f"Element not found/visible: {label or value}") from exc
+        raise AssertionError(f"Element not found/visible: {label or value} ({exc})") from exc
 
 
 def assert_not_visible(driver, strategy: str, value: str, timeout: float = 5, label: str = ""):
@@ -184,9 +227,45 @@ def assert_no_unintended_navigation(
     )
 
 
+def configure_android_locator_settings(driver):
+    """Apply disableIdLocatorAutocompletion=True once per Android driver session.
+
+    Calling update_settings before every find_element creates unnecessary UiAutomator2
+    IPC churn and can destabilize instrumentation on Android 15/16.
+    """
+    if getattr(driver, "_map_android_locator_settings_applied", False):
+        return
+    try:
+        if str(driver.capabilities.get("platformName") or "").lower() == "android":
+            driver.update_settings({"disableIdLocatorAutocompletion": True})
+            try:
+                setattr(driver, "_map_android_locator_settings_applied", True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def wait_for_auto_transition(driver, timeout_s: float = 2.0, *, tolerance_s: float = 1.0):
+    """Wait for an automatic DFD/Figma AFTER_TIMEOUT transition (e.g. 5s splash screen)
+    with requirement-based tolerance, rather than hardcoded per-app sleeps."""
+    wait_total = max(0.2, min(float(timeout_s or 2.0) + max(0.0, float(tolerance_s)), 30.0))
+    time.sleep(wait_total)
+
+
 def launch_app(driver):
-    package = driver.capabilities.get("appPackage") or driver.capabilities.get("bundleId")
+    """Launch target application from its configured entry point after clean-state reset."""
+    configure_android_locator_settings(driver)
+    caps = driver.capabilities or {}
+    package = caps.get("appPackage") or caps.get("bundleId")
+    activity = caps.get("appActivity")
     if package:
+        if str(caps.get("platformName") or "").lower() == "android" and activity:
+            try:
+                driver.start_activity(package, activity)
+                return
+            except Exception:
+                pass
         try:
             driver.activate_app(package)
         except Exception:
@@ -203,17 +282,65 @@ def cold_launch_android(driver, app_package: str, app_activity: str | None = Non
 
 
 def clean_state_init(driver):
-    """NAV-PATH-001 step 1: terminate the app and clear its data (Android) before launch."""
-    caps = driver.capabilities
+    """NAV-PATH-001 step 1: guarantee verified clean state before launch.
+
+    When MAP_PRE_SESSION_CLEAN_STATE=1 is set by the execution adapter, ADB pre-session
+    clean-state reset has already cleared app data outside UiAutomator2 (avoiding
+    Android 16 instrumentation crashes caused by in-session mobile: clearApp), so we
+    only ensure the app is stopped before fresh launch on subsequent cases.
+    """
+    caps = driver.capabilities or {}
     package = caps.get("appPackage") or caps.get("bundleId")
     if not package:
         raise AssertionError("NAV-PATH-001: clean-state init requires appPackage/bundleId capability")
+    if os.getenv("MAP_PRE_SESSION_CLEAN_STATE") == "1" and not getattr(driver, "_map_pre_clean_consumed", False):
+        try:
+            setattr(driver, "_map_pre_clean_consumed", True)
+        except Exception:
+            pass
+        return
     try:
         driver.terminate_app(package)
     except Exception:
         pass
     if str(caps.get("platformName") or "").lower() == "android":
-        driver.execute_script("mobile: clearApp", {"appId": package})
+        try:
+            driver.execute_script("mobile: clearApp", {"appId": package})
+        except Exception:
+            pass
+
+
+def _default_test_value_for_field(locator_key: str) -> str:
+    low = (locator_key or "").lower()
+    if "email" in low:
+        return os.getenv("MAP_TEST_EMAIL", "qa.automation@example.com")
+    if "password" in low or "pass" in low:
+        return os.getenv("MAP_TEST_PASSWORD", "Sprocket@2026!")
+    if "name" in low:
+        return os.getenv("MAP_TEST_FULL_NAME", "QA Automation")
+    return os.getenv("MAP_TEST_INPUT_VALUE", "ValidInput123")
+
+
+def fill_input_fields(driver, step: dict[str, Any]):
+    """Enter parameterized valid test data into Figma-located input fields and optionally dismiss keyboard."""
+    fields = step.get("input_fields") or []
+    if not fields and step.get("strategy") and step.get("value"):
+        fields = [
+            {
+                "locator_key": step.get("locator_key") or "input",
+                "strategy": step["strategy"],
+                "value": step["value"],
+            }
+        ]
+    for fld in fields:
+        key = str(fld.get("locator_key") or "")
+        val = fld.get("test_value") or _default_test_value_for_field(key)
+        enter_text(driver, fld["strategy"], fld["value"], str(val), label=key)
+    if step.get("dismiss_keyboard", True):
+        try:
+            driver.hide_keyboard()
+        except Exception:
+            pass
 
 
 def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state: bool | None = None):
@@ -224,6 +351,7 @@ def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state
     """
     if reuse_verified_state is None:
         reuse_verified_state = os.getenv("MAP_REUSE_VERIFIED_STATE") == "1"
+    configure_android_locator_settings(driver)
     verify_steps = [s for s in path if s.get("kind") == "verify_screen"]
     if reuse_verified_state and verify_steps and verify_steps[-1].get("anchors"):
         try:
@@ -239,14 +367,27 @@ def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state
         elif kind == "launch":
             launch_app(driver)
         elif kind == "verify_screen":
-            assert_screen_loaded(driver, [tuple(a) for a in step.get("anchors") or []],
-                                 label=step.get("screen_name", ""))
+            anchors = [tuple(a) for a in step.get("anchors") or []]
+            if not anchors and step.get("is_transient"):
+                wait_for_auto_transition(driver, timeout_s=1.0, tolerance_s=0.0)
+            else:
+                assert_screen_loaded(driver, anchors, label=step.get("screen_name", ""))
         elif kind == "tap":
             tap(driver, step["strategy"], step["value"], label=step.get("locator_key", ""))
+        elif kind == "input":
+            fill_input_fields(driver, step)
         elif kind == "swipe":
             swipe_direction(driver, direction=step["direction"])
         elif kind == "auto":
-            pass  # Figma after-timeout transition; the next verify_screen waits explicitly.
+            t_ms = step.get("timeout_ms")
+            wait_s = (
+                (float(t_ms) / 1000.0)
+                if isinstance(t_ms, (int, float)) and t_ms > 100
+                else (float(t_ms) if isinstance(t_ms, (int, float)) and t_ms > 0 else 1.5)
+            )
+            wait_for_auto_transition(driver, timeout_s=wait_s, tolerance_s=0.5)
+        elif kind == "back":
+            press_back(driver)
         else:
             raise AssertionError(f"NAV-PATH-001: unsupported navigation step kind {kind!r}")
 

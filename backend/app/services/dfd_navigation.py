@@ -16,7 +16,7 @@ import io
 import json
 import re
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -60,11 +60,37 @@ def _dumps(val: Any) -> str:
     return json.dumps(val, ensure_ascii=False, default=str)
 
 
+_SCREEN_CODE_PREFIX_RE = re.compile(r"^[a-z]{2,4}_\d{2,3}[a-z]?(?:\.\d+)?(?:[\s_-]+|$)", re.IGNORECASE)
+_PLATFORM_TAG_RE = re.compile(r"\(\s*(ios|android|web)\s*\)", re.IGNORECASE)
+
+
+def strip_screen_code_prefix(name: str | None) -> str:
+    raw = str(name or "").strip()
+    if not raw:
+        return ""
+    stripped = _SCREEN_CODE_PREFIX_RE.sub("", raw, count=1).strip()
+    return stripped or raw
+
+
 def normalize_screen_name(name: str | None) -> str:
     text = re.sub(r"\([^)]*\)", " ", str(name or ""))
     text = re.sub(r"^\s*(screen|state|map)\s*/", " ", text, flags=re.IGNORECASE)
     words = [w for w in re.split(r"[^a-z0-9]+", text.lower()) if w and w not in {"screen", "page", "the"}]
     return " ".join(words)
+
+
+def normalize_screen_name_with_platform(name: str | None) -> str:
+    raw = str(name or "")
+    plats = sorted({m.group(1).lower() for m in _PLATFORM_TAG_RE.finditer(raw)})
+    base = normalize_screen_name(raw)
+    if not base:
+        return ""
+    return f"{base} {' '.join(plats)}" if plats else base
+
+
+def _screen_code_token(name: str | None) -> str | None:
+    m = re.match(r"^\s*([a-z]{2,4}_\d{2,3}[a-z]?(?:\.\d+)?)\b", str(name or ""), re.IGNORECASE)
+    return m.group(1).lower() if m else None
 
 
 def _compact(norm: str) -> str:
@@ -90,7 +116,11 @@ def label_matches_trigger(label: str | None, trigger: dict[str, Any]) -> bool:
 
 
 def _screens(db: Session, project_id: int) -> dict[int, Screen]:
-    return {s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()}
+    return {
+        s.id: s
+        for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
+        if s.removed_at is None
+    }
 
 
 def _flow_rows(db: Session, project_id: int) -> list[NavFlow]:
@@ -102,8 +132,11 @@ def _flow_rows(db: Session, project_id: int) -> list[NavFlow]:
 # ---------------------------------------------------------------------------
 
 
-def _approved_kb_mappings(db: Session, project_id: int) -> dict[str, tuple[int, int]]:
-    """normalized compact name → (screen_id, knowledge_record_id) from approved project DFD knowledge."""
+def _approved_kb_mappings(db: Session, project_id: int, screens: dict[int, Screen]) -> dict[str, tuple[int, int]]:
+    """normalized compact name → (screen_id, knowledge_record_id) from approved project DFD knowledge.
+
+    Screen ids can be reused after a project data reset, so a recorded mapping only applies while the
+    recorded Figma screen name still matches the current screen with that id."""
     out: dict[str, tuple[int, int]] = {}
     for rec in db.scalars(
         select(KnowledgeRecord).where(
@@ -112,25 +145,102 @@ def _approved_kb_mappings(db: Session, project_id: int) -> dict[str, tuple[int, 
             KnowledgeRecord.approval_status.in_(("approved", "verified")),
         )
     ).all():
+        if (rec.revalidation_status or "current") != "current":
+            continue
         body = _loads(rec.body, {})
         for key, val in (body.get("figma_screen_mapping") or {}).items():
-            if isinstance(val, list) and val and isinstance(val[0], int):
-                out[_compact(normalize_screen_name(key))] = (val[0], rec.id)
+            if not (isinstance(val, list) and val and isinstance(val[0], int)):
+                continue
+            current = screens.get(val[0])
+            recorded_name = val[1] if len(val) > 1 else None
+            if current is None or not recorded_name or recorded_name not in (current.name, current.screen_code):
+                continue
+            out[_compact(normalize_screen_name(key))] = (val[0], rec.id)
     return out
+
+
+def reextract_dfd_version_from_storage(db: Session, version: DfdVersion) -> bool:
+    """Re-parse a deterministic JSON DFD version from its stored file without losing approvals."""
+    from pathlib import Path
+
+    from app.services.dfd_extraction import parse_json_dfd
+
+    if version.file_type != "json" or (version.extraction_method or "").startswith("gemini") or (version.extraction_method or "").startswith("cursor"):
+        return False
+    path = Path(version.storage_path or "")
+    if not path.is_file():
+        return False
+    data = path.read_bytes()
+    if version.sha256 and hashlib.sha256(data).hexdigest() != version.sha256:
+        return False
+    try:
+        result = parse_json_dfd(json.loads(data.decode("utf-8-sig")))
+    except (ValueError, UnicodeDecodeError):
+        return False
+
+    keep_names = set(result.get("screens") or []) | set(result.get("pseudo_nodes") or [])
+    old_edges = list(db.scalars(select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id)).all())
+    for oe in old_edges:
+        db.delete(oe)
+    db.flush()
+    for e in result["edges"]:
+        db.add(
+            DfdNavigationEdge(
+                project_id=version.project_id,
+                version_id=version.id,
+                seq=e["seq"],
+                source_name=e["source"][:512],
+                target_name=e["target"][:512],
+                action=e.get("action"),
+                direction=e.get("direction"),
+                label=e.get("label"),
+                edge_type=e.get("edge_type") or "navigation",
+                outcome=e.get("outcome") or "positive",
+                condition=e.get("condition"),
+                is_start=bool(e.get("is_start")),
+                status="extracted",
+            )
+        )
+    # Remove obsolete non-QA-confirmed duplicate alias mapping rows (preserve qa_confirmed).
+    for m in list(db.scalars(select(DfdScreenMapping).where(DfdScreenMapping.version_id == version.id)).all()):
+        if m.match_rule == "qa_confirmed":
+            continue
+        if m.dfd_screen_name not in keep_names:
+            db.delete(m)
+    version.extraction_json = _dumps(result | {"edge_count": len(result["edges"])})
+    db.flush()
+    return True
 
 
 def map_version_screens(db: Session, version: DfdVersion) -> dict[str, Any]:
     """Create/refresh DfdScreenMapping rows for every DFD node name in the version."""
     project_id = version.project_id
     screens = _screens(db, project_id)
+    enrich_edge_provenance(db, version)
     names: list[str] = []
     for e in db.scalars(select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id)).all():
         for n in (e.source_name, e.target_name):
             if n not in names:
                 names.append(n)
-    for n in (_loads(version.extraction_json, {}).get("screens") or []):
+    extraction = _loads(version.extraction_json, {})
+    for n in (extraction.get("screens") or []) + (extraction.get("pseudo_nodes") or []):
         if n not in names:
             names.append(n)
+    node_hints = extraction.get("figma_node_ids") if isinstance(extraction.get("figma_node_ids"), dict) else {}
+    screen_aliases = extraction.get("screen_aliases") if isinstance(extraction.get("screen_aliases"), dict) else {}
+    decision_nodes = extraction.get("decision_nodes") if isinstance(extraction.get("decision_nodes"), dict) else {}
+    external_nodes = extraction.get("external_nodes") if isinstance(extraction.get("external_nodes"), dict) else {}
+    # Names that differ only by a qualifier, e.g. "X" vs "X (Sense)", share one mapping row. Names with an exact
+    # Figma node id are resolved per edge (edge_endpoint_resolver), so the shared row is decided by the others only.
+    by_norm: dict[str, list[str]] = {}
+    for n in names:
+        by_norm.setdefault(normalize_screen_name(n), []).append(n)
+    node_resolved_only: set[str] = set()
+    for group in by_norm.values():
+        hinted = [n for n in group if node_hints.get(n)]
+        if hinted and len(hinted) < len(group):
+            node_resolved_only.update(hinted)
+    names = [n for n in names if n not in node_resolved_only]
     existing = {
         m.normalized_name: m
         for m in db.scalars(select(DfdScreenMapping).where(DfdScreenMapping.version_id == version.id)).all()
@@ -146,13 +256,31 @@ def map_version_screens(db: Session, version: DfdVersion) -> dict[str, Any]:
         .order_by(DfdScreenMapping.id)
     ).all():
         previous[m.normalized_name] = m
-    kb_maps = _approved_kb_mappings(db, project_id)
+    kb_maps = _approved_kb_mappings(db, project_id, screens)
     by_compact: dict[str, list[Screen]] = {}
     by_name: dict[str, list[Screen]] = {}
+    by_node: dict[str, list[Screen]] = {}
+    by_code: dict[str, list[Screen]] = {}
+    by_plat_title: dict[str, list[Screen]] = {}
+    by_title: dict[str, list[Screen]] = {}
     for s in screens.values():
+        if s.figma_node_id:
+            by_node.setdefault(s.figma_node_id, []).append(s)
+        for code_tok in (_screen_code_token(s.screen_code), _screen_code_token(s.name)):
+            if code_tok:
+                by_code.setdefault(code_tok, []).append(s)
         name_key = _compact(normalize_screen_name(s.name))
         if name_key:
             by_name.setdefault(name_key, []).append(s)
+        stripped = strip_screen_code_prefix(s.name)
+        plat_stripped = _compact(normalize_screen_name_with_platform(stripped))
+        plat_full = _compact(normalize_screen_name_with_platform(s.name))
+        for pk in {plat_stripped, plat_full}:
+            if pk:
+                by_plat_title.setdefault(pk, []).append(s)
+        title_key = _compact(normalize_screen_name(stripped))
+        if title_key:
+            by_title.setdefault(title_key, []).append(s)
         keys = {name_key, _compact(normalize_screen_name(s.screen_code))}
         for k in keys:
             if k:
@@ -165,19 +293,43 @@ def map_version_screens(db: Session, version: DfdVersion) -> dict[str, Any]:
             row = DfdScreenMapping(project_id=project_id, version_id=version.id, dfd_screen_name=name[:512], normalized_name=norm)
             db.add(row)
             existing[norm] = row
+        elif row.dfd_screen_name in node_resolved_only and row.status != "confirmed":
+            row.dfd_screen_name = name[:512]
         if row.match_rule == "qa_confirmed" or (row.status == "confirmed" and row.confirmed_by):
             counts["pseudo" if row.status == "pseudo" else "confirmed"] += 1
+            continue
+        if name in decision_nodes:
+            row.status, row.is_pseudo, row.match_rule, row.screen_id = "pseudo", True, "decision_node", None
+            row.confirmed_by, row.confirmed_at = "system:auto-resolver", _utcnow()
+            counts["pseudo"] += 1
+            continue
+        if name in external_nodes:
+            row.status, row.is_pseudo, row.match_rule, row.screen_id = "pseudo", True, "external_out_of_scope_node", None
+            row.confirmed_by, row.confirmed_at = "system:auto-resolver", _utcnow()
+            counts["pseudo"] += 1
             continue
         if is_pseudo_node(name):
             row.status, row.is_pseudo, row.match_rule, row.screen_id = "pseudo", True, "start_marker", None
             counts["pseudo"] += 1
             continue
         compact = _compact(norm)
+        alias_name = _clean_text_alias(screen_aliases.get(name))
         prev = previous.get(norm)
+        code_key = _screen_code_token(name) or _screen_code_token(alias_name)
+        code_exact = list({s.id: s for s in by_code.get(code_key or "", [])}.values())
+        plat_key = _compact(normalize_screen_name_with_platform(strip_screen_code_prefix(alias_name or name)))
+        plat_exact = list({s.id: s for s in by_plat_title.get(plat_key, [])}.values()) if _PLATFORM_TAG_RE.search(alias_name or name) else []
+        title_key = _compact(normalize_screen_name(strip_screen_code_prefix(alias_name or name)))
+        title_exact = list({s.id: s for s in by_title.get(title_key, [])}.values())
         exact = list({s.id: s for s in by_compact.get(compact, [])}.values())
         name_exact = by_name.get(compact, [])
         if len(exact) > 1 and len(name_exact) == 1:
             exact = name_exact
+        if not exact and len(title_exact) == 1:
+            exact = title_exact
+        elif not exact and len(plat_exact) == 1:
+            exact = plat_exact
+        node_exact = by_node.get(str(node_hints.get(name) or node_hints.get(alias_name or "") or ""), [])
         cands: list[Screen] = []
         if prev is not None and prev.screen_id in screens:
             row.screen_id, row.status = prev.screen_id, "confirmed"
@@ -190,6 +342,15 @@ def map_version_screens(db: Session, version: DfdVersion) -> dict[str, Any]:
             row.match_rule = f"approved_project_dfd_knowledge:#{rec_id}"
             row.confirmed_by = f"knowledge_record:{rec_id}"
             row.confirmed_at = _utcnow()
+        elif len(node_exact) == 1:
+            row.screen_id, row.status, row.match_rule = node_exact[0].id, "suggested", "exact_figma_node_id"
+            cands = node_exact
+        elif len(code_exact) == 1:
+            row.screen_id, row.status, row.match_rule = code_exact[0].id, "suggested", "exact_screen_code"
+            cands = code_exact
+        elif len(plat_exact) == 1:
+            row.screen_id, row.status, row.match_rule = plat_exact[0].id, "suggested", "exact_normalized_name_platform"
+            cands = plat_exact
         elif len(exact) == 1:
             row.screen_id, row.status, row.match_rule = exact[0].id, "suggested", "exact_normalized_name"
             cands = exact
@@ -203,7 +364,7 @@ def map_version_screens(db: Session, version: DfdVersion) -> dict[str, Any]:
                 )
                 and normalize_screen_name(s.name)
             ]
-            cands = exact or fuzzy
+            cands = exact or title_exact or fuzzy
             row.screen_id = None
             row.status = "ambiguous" if cands else "unmapped"
             row.match_rule = "multiple_exact_matches" if len(exact) > 1 else ("fuzzy_name_needs_qa" if fuzzy else "no_match")
@@ -218,6 +379,11 @@ def map_version_screens(db: Session, version: DfdVersion) -> dict[str, Any]:
     return {"version_id": version.id, "mapping_counts": counts, "total": len(names)}
 
 
+def _clean_text_alias(val: Any) -> str | None:
+    s = str(val or "").strip()
+    return s or None
+
+
 def _mapping_index(db: Session, version_id: int) -> dict[str, DfdScreenMapping]:
     return {
         m.normalized_name: m
@@ -225,10 +391,129 @@ def _mapping_index(db: Session, version_id: int) -> dict[str, DfdScreenMapping]:
     }
 
 
-def _refresh_edge_screens(db: Session, version: DfdVersion) -> None:
+_CITED_PROTOTYPE_RE = re.compile(r"Figma Prototype Connection\s*\(\s*(\d+:\d+)\s*(?:→|->)\s*(\d+:\d+)\s*\)")
+
+
+class EdgeEndpoint(NamedTuple):
+    """Edge endpoint resolved from an exact Figma node id carried by the approved DFD itself."""
+
+    status: str
+    screen_id: int
+    match_rule: str
+    figma_node_id: str
+
+
+def enrich_edge_provenance(db: Session, version: DfdVersion) -> int:
+    """Copy per-edge Figma node ids / evidence from the stored JSON file into an older extraction.
+
+    Only for deterministic JSON versions whose file still has the recorded SHA-256; edges are matched by
+    seq + source/target names, nothing else in the extraction changes. Returns the number of edges enriched."""
+    from pathlib import Path
+
+    from app.services.dfd_extraction import parse_json_dfd
+
+    extraction = _loads(version.extraction_json, {})
+    if version.file_type != "json" or extraction.get("method") != "deterministic_json" or extraction.get("edge_provenance"):
+        return 0
+    path = Path(version.storage_path or "")
+    if not path.is_file():
+        return 0
+    data = path.read_bytes()
+    if version.sha256 and hashlib.sha256(data).hexdigest() != version.sha256:
+        return 0
+    try:
+        parsed = parse_json_dfd(json.loads(data.decode("utf-8")))
+    except (ValueError, UnicodeDecodeError):
+        return 0
+    by_seq = {e["seq"]: e for e in parsed.get("edges") or []}
+    enriched = 0
+    for e in extraction.get("edges") or []:
+        p = by_seq.get(e.get("seq"))
+        if not p or p.get("source") != e.get("source") or p.get("target") != e.get("target"):
+            continue
+        for k in ("from_node_id", "to_node_id", "evidence_source"):
+            if p.get(k) and not e.get(k):
+                e[k] = p[k]
+                enriched += 1
+    extraction["edge_provenance"] = {"enriched_fields": enriched, "at": _utcnow().isoformat()}
+    version.extraction_json = _dumps(extraction)
+    return enriched
+
+
+def edge_provenance(version: DfdVersion) -> dict[int, dict[str, Any]]:
+    """seq → exact Figma node ids of both endpoints as stated by the DFD.
+
+    A register row that cites its Figma prototype connection ("Figma Prototype Connection (A → B)") is
+    authoritative over node ids the export resolved by (possibly duplicated) screen name."""
+    extraction = _loads(version.extraction_json, {})
+    hints = extraction.get("figma_node_ids") if isinstance(extraction.get("figma_node_ids"), dict) else {}
+    out: dict[int, dict[str, Any]] = {}
+    for e in extraction.get("edges") or []:
+        seq = e.get("seq")
+        if seq is None:
+            continue
+        info: dict[str, Any] = {"source": e.get("source"), "target": e.get("target")}
+        for side, name_key in (("from", "source"), ("to", "target")):
+            node = e.get(f"{side}_node_id") or hints.get(e.get(name_key) or "")
+            if node:
+                info[f"{side}_node_id"], info[f"{side}_rule"] = str(node), "exact_figma_node_id"
+        m = _CITED_PROTOTYPE_RE.search(str(e.get("evidence_source") or ""))
+        if m:
+            for side, cited in (("from", m.group(1)), ("to", m.group(2))):
+                if info.get(f"{side}_node_id") != cited:
+                    if info.get(f"{side}_node_id"):
+                        info.setdefault("node_id_corrections", []).append(
+                            {"side": side, "register_node_id": info[f"{side}_node_id"], "cited_prototype_node_id": cited}
+                        )
+                    info[f"{side}_node_id"], info[f"{side}_rule"] = cited, "dfd_cited_figma_prototype_connection"
+        if any(k in info for k in ("from_node_id", "to_node_id")):
+            out[int(seq)] = info
+    return out
+
+
+def edge_endpoint_resolver(db: Session, version: DfdVersion):
+    """Return ``resolve(edge) -> (source, target)``: exact Figma node id first, else the name mapping row.
+
+    A QA-confirmed mapping for exactly that DFD name still wins; a node id matching several screens is ignored."""
     idx = _mapping_index(db, version.id)
+    prov = edge_provenance(version)
+    by_node: dict[str, list[Screen]] = {}
+    for s in _screens(db, version.project_id).values():
+        if s.figma_node_id:
+            by_node.setdefault(s.figma_node_id, []).append(s)
+
+    def _side(name: str, node: str | None, rule: str | None) -> Any:
+        row = idx.get(normalize_screen_name(name))
+        if row is not None and row.match_rule == "qa_confirmed" and row.dfd_screen_name == name:
+            return row
+        hits = by_node.get(node or "") or []
+        if len(hits) == 1:
+            return EdgeEndpoint("confirmed", hits[0].id, rule or "exact_figma_node_id", str(node))
+        return row
+
+    def resolve(e: DfdNavigationEdge) -> tuple[Any, Any]:
+        p = prov.get(int(e.seq)) if e.seq is not None else None
+        if p and (p.get("source") != e.source_name or p.get("target") != e.target_name):
+            p = None
+        p = p or {}
+        return _side(e.source_name, p.get("from_node_id"), p.get("from_rule")), _side(e.target_name, p.get("to_node_id"), p.get("to_rule"))
+
+    resolve.provenance = prov  # type: ignore[attr-defined]
+    return resolve
+
+
+def _endpoint_detail(sm: Any, tm: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for side, ep in (("source", sm), ("target", tm)):
+        if isinstance(ep, EdgeEndpoint):
+            out[f"{side}_rule"], out[f"{side}_figma_node_id"] = ep.match_rule, ep.figma_node_id
+    return out
+
+
+def _refresh_edge_screens(db: Session, version: DfdVersion) -> None:
+    resolve = edge_endpoint_resolver(db, version)
     for e in db.scalars(select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id)).all():
-        sm, tm = idx.get(normalize_screen_name(e.source_name)), idx.get(normalize_screen_name(e.target_name))
+        sm, tm = resolve(e)
         e.source_screen_id = sm.screen_id if sm else None
         e.target_screen_id = tm.screen_id if tm else None
 
@@ -263,8 +548,35 @@ def confirm_mapping(
         q.answer_meta_json = _dumps({"to_screen_id": row.screen_id, "resolution_source": "Manual QA Approval", "dfd_mapping_id": row.id})
         q.status, q.approved_by, q.approved_at = "approved", actor, _utcnow()
     db.commit()
+    if version is not None and version.approval_status == "approved":
+        reapply_approved_version(db, version, actor=actor)
     db.refresh(row)
     return row
+
+
+def auto_confirm_unambiguous_mappings(db: Session, project_id: int, *, actor: str = "system:auto-resolver") -> dict[str, Any]:
+    """Confirm unambiguous DFD screen mappings (exact code / node ID / 1-to-1 normalized name) without forcing ambiguity."""
+    confirmed = 0
+    for version in db.scalars(
+        select(DfdVersion)
+        .where(DfdVersion.project_id == project_id, DfdVersion.extraction_status == "extracted")
+        .order_by(DfdVersion.id)
+    ).all():
+        changed = False
+        for m in db.scalars(select(DfdScreenMapping).where(DfdScreenMapping.version_id == version.id)).all():
+            if m.status == "suggested" and m.screen_id is not None:
+                m.status = "confirmed"
+                if m.match_rule and not m.match_rule.endswith("_auto_resolved"):
+                    m.match_rule = f"{m.match_rule}_auto_resolved"
+                m.confirmed_by = actor
+                m.confirmed_at = _utcnow()
+                confirmed += 1
+                changed = True
+        if changed:
+            _refresh_edge_screens(db, version)
+    if confirmed:
+        db.flush()
+    return {"confirmed_mappings": confirmed}
 
 
 def accept_suggested_mappings(db: Session, version: DfdVersion, actor: str) -> int:
@@ -272,7 +584,7 @@ def accept_suggested_mappings(db: Session, version: DfdVersion, actor: str) -> i
     for m in db.scalars(
         select(DfdScreenMapping).where(DfdScreenMapping.version_id == version.id, DfdScreenMapping.status == "suggested")
     ).all():
-        m.status, m.match_rule = "confirmed", "exact_normalized_name_accepted_by_qa"
+        m.status, m.match_rule = "confirmed", f"{m.match_rule or 'exact_normalized_name'}_accepted_by_qa"
         m.confirmed_by, m.confirmed_at = actor, _utcnow()
         n += 1
     _refresh_edge_screens(db, version)
@@ -338,10 +650,14 @@ def compare_version(db: Session, version: DfdVersion, *, create_questions: bool 
     conflicts: list[dict[str, Any]] = []
     dfd_pairs: set[tuple[int, int]] = set()
     edges = list(db.scalars(select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id).order_by(DfdNavigationEdge.seq)).all())
+    resolve = edge_endpoint_resolver(db, version)
     for e in edges:
-        sm = idx.get(normalize_screen_name(e.source_name))
-        tm = idx.get(normalize_screen_name(e.target_name))
-        detail: dict[str, Any] = {"source_mapping": sm.status if sm else None, "target_mapping": tm.status if tm else None}
+        sm, tm = resolve(e)
+        detail: dict[str, Any] = {"source_mapping": sm.status if sm else None, "target_mapping": tm.status if tm else None,
+                                  **_endpoint_detail(sm, tm)}
+        corrections = (resolve.provenance.get(int(e.seq)) or {}).get("node_id_corrections") if e.seq is not None else None
+        if corrections:
+            detail["node_id_corrections"] = corrections
         if e.is_start:
             if tm is None or tm.status not in ("confirmed", "suggested"):
                 result = "unmapped"
@@ -356,8 +672,13 @@ def compare_version(db: Session, version: DfdVersion, *, create_questions: bool 
         else:
             src, dst = sm.screen_id, tm.screen_id
             dfd_pairs.add((src, dst))
-            matches = pair_index.get((src, dst)) or []
-            if matches:
+            pair = pair_index.get((src, dst)) or []
+            own = [m for m in pair if m["evidence"] == "approved_dfd" and m["payload"].get("dfd_document_id") == version.document_id]
+            matches = [m for m in pair if m not in own]
+            if not matches and own:
+                result = "dfd_only"
+                detail["applied_flow_id"] = own[0]["id"]
+            elif matches:
                 result = "match"
                 detail["figma_flow_ids"] = [m["id"] for m in matches]
                 detail["figma_evidence"] = sorted({str(m["evidence"]) for m in matches})
@@ -509,26 +830,19 @@ def _edge_flow_key(doc_id: int, src: Screen, dst: Screen, label: str | None) -> 
     return f"dfd.d{doc_id}.{src.screen_code}->{dst.screen_code}.{h}"[:240]
 
 
-def approve_version(db: Session, version: DfdVersion, *, actor: str, accept_suggested: bool = False) -> dict[str, Any]:
+def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp: datetime) -> tuple[dict[str, int], set[str]]:
+    """Turn the version's mapped edges into nav flows (Figma match → confirm, DFD-only → approved_dfd edge)."""
     from app.services.nav_flows import _upsert_flow, clarify_nav_flow
 
-    if version.extraction_status != "extracted":
-        raise ValueError("Extract navigation before approving the DFD.")
-    if accept_suggested:
-        accept_suggested_mappings(db, version, actor)
-    map_version_screens(db, version)
-    compare = compare_version(db, version, create_questions=True)
     project_id = version.project_id
     screens = _screens(db, project_id)
-    idx = _mapping_index(db, version.id)
     doc = db.get(DfdDocument, version.document_id)
-    stamp = _utcnow()
     summary = {"applied_new": 0, "filled_unresolved": 0, "confirmed_figma": 0, "same_screen_error": 0,
-               "pending_mapping": 0, "conflicts_pending": 0, "start_edges": 0, "kept_figma": 0}
+               "pending_mapping": 0, "conflicts_pending": 0, "start_edges": 0, "kept_figma": 0, "already_applied": 0}
     applied_keys: set[str] = set()
+    resolve = edge_endpoint_resolver(db, version)
     for e in db.scalars(select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id).order_by(DfdNavigationEdge.seq)).all():
-        sm = idx.get(normalize_screen_name(e.source_name))
-        tm = idx.get(normalize_screen_name(e.target_name))
+        sm, tm = resolve(e)
         detail = _loads(e.comparison_json, {})
         if e.is_start:
             e.status = "approved" if tm is not None and tm.status == "confirmed" else "pending_mapping"
@@ -540,7 +854,15 @@ def approve_version(db: Session, version: DfdVersion, *, actor: str, accept_sugg
             continue
         src, dst = screens[sm.screen_id], screens[tm.screen_id]
         dfd_meta = {"dfd_document_id": doc.id, "dfd_version_id": version.id, "dfd_edge_id": e.id, "dfd_label": e.label,
-                    "dfd_edge_type": e.edge_type, "dfd_outcome": e.outcome}
+                    "dfd_edge_type": e.edge_type, "dfd_outcome": e.outcome, "dfd_action": e.action, "dfd_condition": e.condition}
+        swipe = e.action in ("swipe", "swipe_or_tap") and e.direction
+        expected_trigger: dict[str, Any] = {
+            "type": "SWIPE" if swipe else ("AFTER_TIMEOUT" if e.action == "auto" else ("ON_CLICK" if e.action == "tap" else "DFD_ACTION")),
+            "label": e.label,
+            "locatorId": None,
+        }
+        if swipe:
+            expected_trigger["direction"] = e.direction
         if e.comparison == "match":
             for fid in detail.get("figma_flow_ids") or []:
                 f = db.get(NavFlow, fid)
@@ -559,6 +881,22 @@ def approve_version(db: Session, version: DfdVersion, *, actor: str, accept_sugg
             e.status = "rejected"
             summary["kept_figma"] += 1
             continue
+        applied = db.get(NavFlow, int(detail["applied_flow_id"])) if detail.get("applied_flow_id") and e.comparison == "dfd_only" else None
+        if applied is not None:
+            ap = _loads(applied.steps_json, {})
+            cur_trig = ap.get("trigger") if isinstance(ap.get("trigger"), dict) else {}
+            if cur_trig.get("locatorId"):
+                expected_trigger["locatorId"] = cur_trig["locatorId"]
+            ap["trigger"] = expected_trigger
+            ap.update(dfd_meta)
+            if swipe:
+                ap["swipe_direction"] = e.direction
+            applied.steps_json = _dumps(ap)
+            e.nav_flow_id = applied.id
+            e.status = "approved"
+            applied_keys.add(applied.flow_key)
+            summary["already_applied"] += 1
+            continue
         fill_id = detail.get("fills_unresolved_flow_id")
         if fill_id and e.comparison == "dfd_only":
             edge = clarify_nav_flow(
@@ -572,14 +910,6 @@ def approve_version(db: Session, version: DfdVersion, *, actor: str, accept_sugg
             applied_keys.add(edge.flow_key)
             summary["filled_unresolved"] += 1
             continue
-        swipe = e.action in ("swipe", "swipe_or_tap") and e.direction
-        trigger: dict[str, Any] = {
-            "type": "SWIPE" if swipe else ("AFTER_TIMEOUT" if e.action == "auto" else "DFD_ACTION"),
-            "label": e.label,
-            "locatorId": None,
-        }
-        if swipe:
-            trigger["direction"] = e.direction
         key = _edge_flow_key(doc.id, src, dst, e.label)
         payload = {
             "kind": "resolved_edge",
@@ -587,7 +917,7 @@ def approve_version(db: Session, version: DfdVersion, *, actor: str, accept_sugg
             "confidence": "qa_approved_dfd",
             "resolution": "approved_dfd",
             "resolution_source": RESOLUTION_SOURCE_DFD,
-            "trigger": trigger,
+            "trigger": expected_trigger,
             "from_code": src.screen_code,
             "to_code": dst.screen_code,
             "same_screen_stay": src.id == dst.id,
@@ -604,6 +934,61 @@ def approve_version(db: Session, version: DfdVersion, *, actor: str, accept_sugg
         e.status = "approved"
         applied_keys.add(key)
         summary["same_screen_error" if src.id == dst.id else "applied_new"] += 1
+    return summary, applied_keys
+
+
+def reapply_approved_version(
+    db: Session,
+    version: DfdVersion,
+    *,
+    actor: str,
+    accept_suggested: bool = False,
+    create_questions: bool = True,
+) -> dict[str, Any]:
+    """Re-map, re-compare and re-apply an ALREADY approved version (approval record untouched).
+
+    Edges whose endpoints became mappable after approval (QA mapping, exact node id) are activated now."""
+    if version.approval_status != "approved":
+        raise ValueError("Only an approved DFD version can be re-applied.")
+    map_version_screens(db, version)
+    if accept_suggested:
+        accept_suggested_mappings(db, version, actor)
+    compare = compare_version(db, version, create_questions=create_questions)
+    summary, applied_keys = _apply_version_edges(db, version, actor=version.approved_by or actor, stamp=_utcnow())
+    superseded = 0
+    for f in _flow_rows(db, version.project_id):
+        p = _loads(f.steps_json, {})
+        if (
+            p.get("dfd_version_id") == version.id
+            and p.get("evidence") == "approved_dfd"
+            and f.flow_key not in applied_keys
+            and not p.get("superseded_by")
+        ):
+            p["superseded_by"] = f"dfd:v{version.version_no}:reextracted"
+            f.steps_json = _dumps(p)
+            superseded += 1
+    db.commit()
+    return {
+        "version_id": version.id,
+        "summary": summary,
+        "superseded_stale_dfd_edges": superseded,
+        "comparison": compare["counts"],
+        "conflicts": compare["conflicts"],
+        "reapplied_by": actor,
+    }
+
+
+def approve_version(db: Session, version: DfdVersion, *, actor: str, accept_suggested: bool = False) -> dict[str, Any]:
+    if version.extraction_status != "extracted":
+        raise ValueError("Extract navigation before approving the DFD.")
+    if accept_suggested:
+        accept_suggested_mappings(db, version, actor)
+    map_version_screens(db, version)
+    compare = compare_version(db, version, create_questions=True)
+    project_id = version.project_id
+    doc = db.get(DfdDocument, version.document_id)
+    stamp = _utcnow()
+    summary, applied_keys = _apply_version_edges(db, version, actor=actor, stamp=stamp)
     # Older approved versions of this document: supersede DFD-only edges that are no longer present.
     superseded = 0
     for old in db.scalars(

@@ -14,7 +14,7 @@ import hashlib
 import json
 import uuid
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -32,8 +32,10 @@ from app.models import (
 from app.services.dfd_navigation import _tokens, approved_version
 from app.services.knowledge import NAV_PATH_RULE_KEY, PERMANENT_NAV_ERROR_RULE_KEY
 
-AI_LABEL = "AI suggestion — requires QA approval"
+AI_LABEL = "AI suggestion — needs QA approval"
 BATCH_SIZE = 8
+AI_MAX_OPTIONS = 12
+AI_MAX_EDGES = 15
 _PROMPT = (
     "You assist QA engineers for a mobile test-automation portal. For each question below, suggest the "
     "most likely answer using ONLY the supplied evidence (Figma, DFD, knowledge-base rules, previous QA "
@@ -87,6 +89,48 @@ def _dfd_edges_for_screen(db: Session, project_id: int, screen_id: int | None) -
     return out, status
 
 
+def _dfd_name_context(db: Session, project_id: int, row: QAClarification, qev: dict[str, Any]) -> list[dict[str, Any]]:
+    """Approved-DFD edges touching the DFD node a mapping/launch question is about (bounded)."""
+    from app.services.navigation_completeness import LAUNCH_SCREEN_QUESTION_KEY
+
+    v = approved_version(db, project_id)
+    if v is None:
+        return []
+    stmt = select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == v.id)
+    name = qev.get("dfd_screen_name")
+    if row.category == "screen_mapping" and name:
+        stmt = stmt.where((DfdNavigationEdge.source_name == name) | (DfdNavigationEdge.target_name == name))
+    elif row.question_key == LAUNCH_SCREEN_QUESTION_KEY:
+        stmt = stmt.where(DfdNavigationEdge.is_start.is_(True))
+    else:
+        return []
+    return [
+        {"from": e.source_name, "to": e.target_name, "label": e.label, "action": e.action, "direction": e.direction,
+         "is_start": bool(e.is_start)}
+        for e in db.scalars(stmt.order_by(DfdNavigationEdge.seq).limit(AI_MAX_EDGES)).all()
+    ]
+
+
+def _rank_options(options: list[Any], tokens: set[str]) -> list[Any]:
+    """Keep options without a screen reference; rank the rest by token overlap with the question context."""
+    def screen_bound(o: Any) -> bool:
+        return isinstance(o, dict) and (o.get("screen_id") is not None or o.get("from_screen_id") is not None)
+
+    fixed = [o for o in options if not screen_bound(o)][: AI_MAX_OPTIONS // 2]
+    scored = [(len(_tokens(str(o.get("label") or "")) & tokens), -i, o) for i, o in enumerate(options) if screen_bound(o)]
+    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    keep = max(AI_MAX_OPTIONS - len(fixed), 0)
+    return [o for _, _, o in scored[:keep]] + fixed
+
+
+def _trim_lists(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {k: _trim_lists(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_trim_lists(v) for v in val[:AI_MAX_OPTIONS]]
+    return val
+
+
 def build_evidence(db: Session, project_id: int, row: QAClarification, screens: dict[int, Screen]) -> dict[str, Any]:
     sid = row.screen_id
     screen = screens.get(sid) if sid else None
@@ -122,15 +166,26 @@ def build_evidence(db: Session, project_id: int, row: QAClarification, screens: 
             prev.append({"question_id": f"QA-{q.id:04d}", "question": q.question, "answer": q.answer,
                          "resolution_source": _loads(q.answer_meta_json, {}).get("resolution_source")})
     impacted = _loads(row.impacted_json, {"nav_flow_ids": [], "case_ids": [], "script_ids": []})
+    qev = _loads(row.evidence_json, {})
+    dfd_context = _dfd_name_context(db, project_id, row, qev)
+    options = _loads(row.options_json, [])
+    ctx_tokens = _tokens(row.question) | set().union(set(), *(_tokens(f"{e['from']} {e['to']} {e['label'] or ''}") for e in dfd_context))
+    if row.category == "screen_mapping" and not qev.get("candidates"):
+        options = [{"label": s.name, "value": str(s.id), "screen_id": s.id, "screen_code": s.screen_code}
+                   for s in sorted(screens.values(), key=lambda s: s.name or "")] + [
+                   o for o in options if not (isinstance(o, dict) and o.get("screen_id") is not None)]
+    if len(options) > AI_MAX_OPTIONS:
+        options = _rank_options(options, ctx_tokens)
     return {
         "question": row.question,
         "question_id": f"QA-{row.id:04d}",
         "category": row.category,
         "screen": {"id": screen.id, "name": screen.name, "figma_node_id": screen.figma_node_id,
                    "preview_url": f"/api/screens/{screen.id}/preview"} if screen else None,
-        "options": _loads(row.options_json, []),
-        "figma": {"elements": elements, "navigation_from_screen": flows, "question_evidence": _loads(row.evidence_json, {})},
-        "dfd": {"status": dfd_status, "edges": dfd},
+        "options": options,
+        "figma": {"elements": elements[:AI_MAX_OPTIONS], "navigation_from_screen": flows[:AI_MAX_EDGES],
+                  "question_evidence": _trim_lists(qev)},
+        "dfd": {"status": dfd_status, "edges": dfd[:AI_MAX_EDGES], "context": dfd_context},
         "kb_rules": kb_rules,
         "previous_answers": prev[:6],
         "impacted": impacted,
@@ -264,7 +319,12 @@ def generate_suggestions(
     clarification_ids: list[int] | None = None,
     actor: str = "qa",
     job_id: int | None = None,
+    skip_pending: bool = False,
+    max_batches: int | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
+    """Batched AI suggestions for open questions. ``skip_pending`` skips questions that already have a
+    pending suggestion awaiting QA; ``max_batches`` bounds live AI calls; ``cancel_check`` stops between batches."""
     from app.services.ai.config_store import module_availability
     from app.services.ai.modules import figma_locator_values
     from app.services.ai.schemas import QaSuggestionBatchOut
@@ -281,7 +341,13 @@ def generate_suggestions(
     existing = {s.cache_key: s for s in db.scalars(select(AiSuggestion).where(AiSuggestion.project_id == project_id)).all()}
     todo: list[tuple[QAClarification, dict[str, Any], str]] = []
     reused = 0
+    pending_ids = {
+        s.clarification_id for s in existing.values() if s.status == "pending" and s.clarification_id is not None
+    } if skip_pending else set()
     for row in open_rows:
+        if row.id in pending_ids:
+            reused += 1
+            continue
         ev = build_evidence(db, project_id, row, screens)
         key = _cache_key(row, ev)
         if key in existing:
@@ -306,10 +372,20 @@ def generate_suggestions(
     quota = False
     providers: set[str] = set()
     allowed = figma_locator_values(db, project_id)
+    skipped_by_limit = 0
+    cancelled = False
     for i in range(0, len(todo), BATCH_SIZE):
+        if cancel_check is not None and cancel_check():
+            cancelled = True
+            break
+        if max_batches is not None and batches + len(errors) >= max_batches:
+            skipped_by_limit = len(todo) - i
+            break
         chunk = todo[i : i + BATCH_SIZE]
         payload = [
-            {"id": row.id, "question": row.question, "options": [o.get("label") for o in ev["options"] if isinstance(o, dict)],
+            {"id": row.id, "question": row.question,
+             "options": [{k: o[k] for k in ("label", "screen_id", "screen_code") if o.get(k) is not None}
+                         for o in ev["options"] if isinstance(o, dict)],
              "screen": ev["screen"], "figma": ev["figma"], "dfd": ev["dfd"], "kb_rules": ev["kb_rules"],
              "previous_answers": ev["previous_answers"]}
             for row, ev, _ in chunk
@@ -352,8 +428,11 @@ def generate_suggestions(
             created += 1
         db.commit()
     status = "quota_exhausted" if quota and created == 0 else ("ok" if not errors else "partial")
+    if cancelled:
+        status = "cancelled"
     return {**base, "status": status, "created": created, "batches": batches,
             "tokens_in": t_in, "tokens_out": t_out, "errors": errors, "providers": sorted(providers),
+            "skipped_by_batch_limit": skipped_by_limit,
             "message": f"Generated {created} AI suggestion(s) in {batches} batch(es) via {', '.join(sorted(providers)) or 'no provider'}; QA approval required."}
 
 

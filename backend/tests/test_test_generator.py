@@ -161,3 +161,47 @@ def test_insert_additive_never_overwrites_sense() -> None:
         again = generate_test_cases(db, project_id, dry_run=False, limit=2)
         # Second pass should not duplicate the same AUTO ids for the same screen.
         assert again["inserted"] == 0
+
+
+def test_navigation_candidate_without_nav_flows_and_duplicate_names() -> None:
+    """Convert must still propose navigation drafts when the launch path is unknown (NAV-PATH-001),
+    and must not collapse two same-named screens into one skipped title."""
+    project_id = _active_project_id()
+    with SessionLocal() as db:
+        screens: list[Screen] = []
+        for node_suffix, code_suffix in (("n1", "A"), ("n2", "B")):
+            screen = Screen(
+                project_id=project_id,
+                screen_code=f"DUP_01{code_suffix}",
+                figma_node_id=f"dup-node-{node_suffix}",
+                name="Duplicate Display Name Screen",
+            )
+            db.add(screen)
+            db.flush()
+            db.add(
+                Element(
+                    project_id=project_id,
+                    screen_id=screen.id,
+                    element_key=f"btn_go_{code_suffix.lower()}",
+                    name="Go",
+                    type="button",
+                )
+            )
+            screens.append(screen)
+        db.commit()
+        ids = [s.id for s in screens]
+
+        dry = generate_test_cases(
+            db,
+            project_id,
+            dry_run=True,
+            screen_ids=ids,
+            categories=["navigation", "ui"],
+        )
+        assert dry["candidate_count"] >= 4  # nav+ui per screen
+        nav = [c for c in dry["candidates"] if c.get("category") == "navigation"]
+        assert len(nav) == 2
+        assert all(c.get("clarification_required") for c in nav)
+        assert all(c.get("navigation_steps") for c in nav)
+        titles = {c.get("title") for c in dry["candidates"]}
+        assert len(titles) == len(dry["candidates"])

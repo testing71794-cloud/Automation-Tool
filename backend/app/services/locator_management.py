@@ -78,7 +78,18 @@ def discover_missing_locators(
     *,
     platform: str = "android",
 ) -> dict[str, Any]:
-    """Identify screen elements & test-case locator keys missing mapped/verified locators (never fabricates)."""
+    """Identify mandatory interactive elements & test-case locator keys missing mapped locators.
+
+    Excludes design annotations (Notes, Screen Name), OS elements (Time, statusBar), prototype
+    hotspots, decorative icons/shapes, screen IDs, and containers from mandatory missing counts,
+    while preserving assertion targets separately for UI/visual coverage reporting.
+    """
+    from app.services.element_classifier import (
+        CATEGORY_ASSERTION,
+        CATEGORY_INTERACTIVE,
+        classify_element,
+    )
+
     screens = {s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()}
     elements = list(db.scalars(select(Element).where(Element.project_id == project_id)).all())
     locators = list(
@@ -88,56 +99,69 @@ def discover_missing_locators(
     )
 
     covered_keys_by_screen: dict[int, set[str]] = {}
+    covered_nodes_by_screen: dict[int, set[str]] = {}
     all_covered_keys: set[str] = set()
     for loc in locators:
-        if (loc.verification_status or "").lower() in {"missing", "stale", "invalid"}:
+        if (loc.verification_status or "").lower() in {"missing", "stale", "superseded"}:
             continue
         all_covered_keys.add(loc.element_key)
+        if loc.value:
+            all_covered_keys.add(loc.value)
         if loc.screen_id is not None:
             covered_keys_by_screen.setdefault(loc.screen_id, set()).add(loc.element_key)
+            if loc.figma_element_node_id:
+                covered_nodes_by_screen.setdefault(loc.screen_id, set()).add(loc.figma_element_node_id)
 
     missing_elements: list[dict[str, Any]] = []
+    assertion_targets_without_id: list[dict[str, Any]] = []
+    excluded_non_locator_count = 0
+    element_classification_counts: dict[str, int] = {}
+
     for el in elements:
+        cls = classify_element(el)
+        cat = cls["category"]
+        element_classification_counts[cat] = element_classification_counts.get(cat, 0) + 1
+
+        if cls["excluded_non_locator"]:
+            excluded_non_locator_count += 1
+            continue
+
         key = (el.element_key or "").strip()
         screen_keys = covered_keys_by_screen.get(el.screen_id, set())
         if key and key in screen_keys and not _NODE_ID_RE.match(key):
             continue
+        if el.figma_component_node and el.figma_component_node in covered_nodes_by_screen.get(el.screen_id, set()):
+            continue
+
         screen = screens.get(el.screen_id)
         has_node_key = bool(_NODE_ID_RE.match(key))
-        # Deterministic assisted hint only when a non-node human label exists — never saved as verified.
-        hint_value = None
-        if not has_node_key and key:
-            hint_value = key
-        elif el.expected_copy and len(el.expected_copy.strip()) <= 64:
-            hint_value = el.expected_copy.strip()
-        missing_elements.append(
-            {
-                "kind": "element_missing_locator",
-                "element_id": el.id,
-                "screen_id": el.screen_id,
-                "screen_name": screen.name if screen else None,
-                "element_key": key,
-                "element_name": el.name,
-                "element_type": el.type,
-                "reason": (
-                    "Element has no TestID or accessibility ID in Figma (node ID only)"
-                    if has_node_key
+        item = {
+            "kind": "element_missing_locator" if cat == CATEGORY_INTERACTIVE else "assertion_target_without_id",
+            "element_id": el.id,
+            "screen_id": el.screen_id,
+            "screen_name": screen.name if screen else None,
+            "element_key": key,
+            "element_name": el.name,
+            "element_type": el.type,
+            "classification": cat,
+            "mandatory": cat == CATEGORY_INTERACTIVE,
+            "reason": (
+                "Interactive control has no Automation ID in Figma (node ID only)"
+                if has_node_key and cat == CATEGORY_INTERACTIVE
+                else (
+                    "Visual/text assertion target has no Automation ID (non-mandatory for automation)"
+                    if cat == CATEGORY_ASSERTION
                     else "No active locator mapped for this element on platform"
-                ),
-                "assisted_hint": (
-                    {
-                        "strategy": "ACCESSIBILITY_ID",
-                        "candidate_value": hint_value,
-                        "suggested_only": True,
-                        "requires_verification": True,
-                    }
-                    if hint_value
-                    else None
-                ),
-            }
-        )
+                )
+            ),
+        }
+        if cat == CATEGORY_INTERACTIVE:
+            missing_elements.append(item)
+        else:
+            assertion_targets_without_id.append(item)
 
     missing_case_keys: list[dict[str, Any]] = []
+    seen_case_key_pairs: set[tuple[str, str]] = set()
     cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
     for tc in cases:
         if not tc.test_data or not tc.test_data.strip().startswith("{"):
@@ -148,7 +172,8 @@ def discover_missing_locators(
             continue
         for req_key in td.get("required_locator_keys") or []:
             rk = str(req_key).strip()
-            if rk and rk not in all_covered_keys:
+            if rk and rk not in all_covered_keys and (tc.case_id, rk) not in seen_case_key_pairs:
+                seen_case_key_pairs.add((tc.case_id, rk))
                 missing_case_keys.append(
                     {
                         "kind": "case_missing_locator",
@@ -163,8 +188,12 @@ def discover_missing_locators(
         "project_id": project_id,
         "platform": platform,
         "missing_element_count": len(missing_elements),
+        "assertion_targets_without_id_count": len(assertion_targets_without_id),
+        "excluded_non_locator_count": excluded_non_locator_count,
+        "element_classification_counts": element_classification_counts,
         "missing_case_key_count": len(missing_case_keys),
         "missing_elements": missing_elements,
+        "assertion_targets_without_id": assertion_targets_without_id[:100],
         "missing_case_keys": missing_case_keys,
     }
 
@@ -381,6 +410,8 @@ def bulk_verify_locators(
     project_id: int,
     *,
     locator_ids: list[int] | None = None,
+    screen_id: int | None = None,
+    mode: str = "verify_all",
     platform: str = "android",
     device_udid: str | None = None,
     appium_url: str | None = None,
@@ -390,19 +421,31 @@ def bulk_verify_locators(
     dry_run: bool = True,
     authorize_device: bool = False,
 ) -> dict[str, Any]:
-    """Bulk verify locators on device (with evidence) or perform non-invasive readiness check."""
+    """Bulk verify locators (Verify All / Verify Screen / Retry Failed) via batch XML hierarchy matching."""
+    from app.services.runtime_locator_verifier import (
+        apply_batch_match_results,
+        batch_match_screen_hierarchy,
+        default_platform_strategy,
+    )
+
     stmt = select(Locator).where(Locator.project_id == project_id, Locator.platform == platform)
     if locator_ids:
         stmt = stmt.where(Locator.id.in_(locator_ids))
+    elif mode == "verify_screen" and screen_id is not None:
+        stmt = stmt.where(Locator.screen_id == screen_id)
+    elif mode == "retry_failed":
+        stmt = stmt.where(Locator.verification_status.in_(("invalid", "unverified", "duplicate", "missing")))
     else:
-        stmt = stmt.where(Locator.verification_status.in_(("figma_extracted", "mapped", "imported", "unverified")))
-    rows = list(db.scalars(stmt.order_by(Locator.id)).all())
+        stmt = stmt.where(Locator.verification_status.in_(("figma_extracted", "mapped", "imported", "unverified", "invalid")))
+    rows = list(db.scalars(stmt.order_by(Locator.screen_id, Locator.id)).all())
 
     if dry_run or not authorize_device:
         items = []
         valid_count = 0
         invalid_strategy = 0
+        screens_targeted = sorted({r.screen_id for r in rows if r.screen_id is not None})
         for row in rows:
+            rec = default_platform_strategy(row.value or row.element_key or "", platform=platform)
             strat_ok = (row.strategy or "").upper() in VALID_STRATEGIES and bool((row.value or "").strip())
             if strat_ok:
                 valid_count += 1
@@ -411,8 +454,12 @@ def bulk_verify_locators(
             items.append(
                 {
                     "locator_id": row.id,
+                    "screen_id": row.screen_id,
                     "element_key": row.element_key,
+                    "figma_id": row.figma_element_name or row.element_key,
                     "strategy": row.strategy,
+                    "recommended_strategy": rec["strategy"],
+                    "disable_id_locator_autocompletion": rec["disable_id_locator_autocompletion"],
                     "value": row.value,
                     "current_status": row.verification_status,
                     "tier": locator_tier(row),
@@ -422,6 +469,9 @@ def bulk_verify_locators(
             )
         return {
             "dry_run": True,
+            "mode": mode,
+            "screen_id": screen_id,
+            "screens_targeted": len(screens_targeted),
             "requires_device_authorization": True,
             "platform": platform,
             "checked": len(rows),
@@ -431,8 +481,8 @@ def bulk_verify_locators(
             "failed": 0,
             "items": items,
             "message": (
-                f"Static readiness check completed for {len(rows)} locator(s) "
-                f"({valid_count} ready for device verification; no live device session opened)."
+                f"Static readiness check ({mode}) completed for {len(rows)} locator(s) across "
+                f"{len(screens_targeted)} screen(s) ({valid_count} ready for batch XML verification; no live device session opened)."
             ),
         }
 
@@ -443,19 +493,6 @@ def bulk_verify_locators(
             raise ValueError("No connected Android device available for live locator verification")
         udid = connected[0].udid
 
-    from appium.webdriver.common.appiumby import AppiumBy
-    from selenium.webdriver.support import expected_conditions as EC
-    from selenium.webdriver.support.ui import WebDriverWait
-
-    strategy_map = {
-        "ACCESSIBILITY_ID": AppiumBy.ACCESSIBILITY_ID,
-        "ID": AppiumBy.ID,
-        "XPATH": AppiumBy.XPATH,
-        "CLASS_NAME": AppiumBy.CLASS_NAME,
-        "ANDROID_UIAUTOMATOR": AppiumBy.ANDROID_UIAUTOMATOR,
-        "IOS_PREDICATE": AppiumBy.IOS_PREDICATE,
-        "IOS_CLASS_CHAIN": AppiumBy.IOS_CLASS_CHAIN,
-    }
     req = SessionRequest(
         platform=platform,
         appium_url=appium_url
@@ -466,68 +503,60 @@ def bulk_verify_locators(
         bundle_id=bundle_id,
     )
 
-    verified = 0
-    failed = 0
-    items: list[dict[str, Any]] = []
+    by_screen: dict[int | None, list[Locator]] = {}
+    for row in rows:
+        by_screen.setdefault(row.screen_id, []).append(row)
+
+    all_match_results: list[dict[str, Any]] = []
     with session_manager.session(req) as driver:
-        for row in rows:
-            by = strategy_map.get((row.strategy or "").upper())
-            now = datetime.now(timezone.utc)
-            if not by:
-                failed += 1
-                record_locator_evidence(
-                    db,
-                    project_id=project_id,
-                    locator_id=row.id,
-                    kind="appium_bulk_verify",
-                    result="invalid_strategy",
-                    device_udid=req.udid,
-                    detail=f"Unsupported strategy {row.strategy}",
-                )
-                items.append({"locator_id": row.id, "status": "invalid", "ok": False, "detail": "Unsupported strategy"})
-                continue
+        from app.services.runtime_locator_verifier import apply_android_bare_id_setting
+
+        apply_android_bare_id_setting(driver, platform=platform)
+        for sid, group in by_screen.items():
             try:
-                el = WebDriverWait(driver, 8).until(EC.presence_of_element_located((by, row.value)))
-                displayed = bool(el.is_displayed())
-                row.verification_status = "verified" if displayed else "invalid"
-                row.last_verified_at = now
-                if displayed:
-                    verified += 1
-                else:
-                    failed += 1
-                record_locator_evidence(
-                    db,
-                    project_id=project_id,
-                    locator_id=row.id,
-                    kind="appium_bulk_verify",
-                    result="verified" if displayed else "not_visible",
-                    device_udid=req.udid,
-                    detail=f"{row.strategy}={row.value} displayed={displayed}",
-                )
-                items.append({"locator_id": row.id, "status": row.verification_status, "ok": displayed})
+                xml_source = driver.page_source or ""
             except Exception as exc:  # noqa: BLE001
-                row.verification_status = "invalid"
-                row.last_verified_at = now
-                failed += 1
-                record_locator_evidence(
-                    db,
-                    project_id=project_id,
-                    locator_id=row.id,
-                    kind="appium_bulk_verify",
-                    result="not_found",
-                    device_udid=req.udid,
-                    detail=str(exc)[:500],
-                )
-                items.append({"locator_id": row.id, "status": "invalid", "ok": False, "detail": str(exc)[:300]})
+                for loc in group:
+                    all_match_results.append(
+                        {"locator_id": loc.id, "figma_id": loc.value, "outcome": "device_error", "reason": str(exc)[:200]}
+                    )
+                continue
+            anchors = [
+                (l.figma_element_name or l.element_key or l.value or "")
+                for l in group
+                if (l.element_key or "").endswith("_screen")
+            ]
+            batch = batch_match_screen_hierarchy(
+                group,
+                xml_source,
+                platform=platform,
+                screen_anchor_ids=anchors or None,
+            )
+            all_match_results.extend(batch["results"])
+
+    counts = apply_batch_match_results(
+        db,
+        project_id,
+        all_match_results,
+        platform=platform,
+        device_udid=req.udid,
+    )
     db.commit()
     return {
         "dry_run": False,
+        "mode": mode,
+        "screen_id": screen_id,
         "requires_device_authorization": False,
         "platform": platform,
         "device_udid": req.udid,
         "checked": len(rows),
-        "verified": verified,
-        "failed": failed,
-        "items": items,
-        "message": f"Bulk verification complete on {req.udid}: {verified} verified, {failed} failed",
+        **counts,
+        "failed": counts["not_found"] + counts["duplicate"],
+        "items": all_match_results,
+        "message": (
+            f"Batch verification ({mode}) on {req.udid}: {counts['verified']} verified "
+            f"({counts['strategy_auto_corrected']} strategy auto-corrected), "
+            f"{counts['wrong_screen']} wrong-screen (not invalidated), {counts['not_found']} not found, "
+            f"{counts['duplicate']} duplicate, {counts['device_error']} device error."
+        ),
     }

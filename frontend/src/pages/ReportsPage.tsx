@@ -70,6 +70,7 @@ function ReportCard({
 }
 
 function PortalReports({ projectId, runCount }: { projectId?: number; runCount: number }) {
+  const [approved, setApproved] = useState<Awaited<ReturnType<typeof api.approvedCoverageReport>> | null>(null)
   const [gen, setGen] = useState<any>(null)
   const [cov, setCov] = useState<any>(null)
   const [loc, setLoc] = useState<any>(null)
@@ -78,15 +79,20 @@ function PortalReports({ projectId, runCount }: { projectId?: number; runCount: 
 
   useEffect(() => {
     if (!projectId) return
+    let current = true
+    setApproved(null)
     setErr(null)
-    Promise.all([api.generationReport(), api.coverageReport(), api.locatorReport(), api.scriptReport()])
-      .then(([g, c, l, s]) => {
+    Promise.all([api.generationReport(), api.coverageReport(), api.locatorReport(), api.scriptReport(), api.approvedCoverageReport()])
+      .then(([g, c, l, s, a]) => {
+        if (!current) return
+        setApproved(a)
         setGen(g)
         setCov(c)
         setLoc(l)
         setScr(s)
       })
-      .catch((e) => setErr(String(e.message || e)))
+      .catch((e) => { if (current) setErr(String(e.message || e)) })
+    return () => { current = false }
   }, [projectId])
 
   const dim = (k: string) => {
@@ -98,6 +104,14 @@ function PortalReports({ projectId, runCount }: { projectId?: number; runCount: 
   return (
     <div className="space-y-3">
       {err && <AlertBanner tone="error" message={err} />}
+      {approved && approved.project_id === projectId && (
+        <div className="rounded-xl border border-border bg-surface p-4 space-y-2">
+          <div className="font-semibold">Approved coverage linkage — {approved.approved_link_pct == null ? 'No inventory' : `${approved.approved_link_pct}%`}</div>
+          <div className="text-sm">Approved: {approved.approved_link}/{approved.total} · Draft/unvalidated: {approved.draft_or_unvalidated} · Blocked: {approved.blocked} · Uncovered: {approved.uncovered}</div>
+          <div className="text-xs text-muted">{approved.scope}</div>
+          <a className="text-sm text-accent underline" href={withProject('/api/reports/approved-coverage')} target="_blank" rel="noreferrer">View item-level evidence and gaps (JSON)</a>
+        </div>
+      )}
       <div className="grid sm:grid-cols-2 xl:grid-cols-5 gap-3">
         <ReportCard
           title="Generation"

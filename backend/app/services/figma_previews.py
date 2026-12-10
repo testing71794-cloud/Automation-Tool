@@ -54,12 +54,24 @@ def _normalize_key(value: str | None) -> str | None:
     return text.lower() if text else None
 
 
+def _node_id_variants(value: str | None) -> set[str]:
+    nk = _normalize_key(value)
+    if not nk:
+        return set()
+    variants = {nk}
+    if ":" in nk:
+        variants.add(nk.replace(":", "-", 1))
+    elif "-" in nk:
+        left, right = nk.split("-", 1)
+        if left.isdigit() and right.isdigit():
+            variants.add(f"{left}:{right}")
+    return variants
+
+
 def _screen_match_keys(screen: Screen) -> set[str]:
     keys: set[str] = set()
     for val in (screen.figma_node_id, screen.screen_code, screen.name):
-        nk = _normalize_key(val)
-        if nk:
-            keys.add(nk)
+        keys.update(_node_id_variants(val))
     return keys
 
 
@@ -76,9 +88,7 @@ def _export_match_keys(row: dict[str, Any]) -> set[str]:
         "originalName",
         "displayScreenName",
     ):
-        nk = _normalize_key(row.get(field))
-        if nk:
-            keys.add(nk)
+        keys.update(_node_id_variants(row.get(field)))
     return keys
 
 
@@ -172,42 +182,80 @@ def prototype_connections_from_export(export_row: dict[str, Any] | None) -> list
     return []
 
 
-def _load_export_screens(db: Session, project_id: int) -> tuple[list[dict[str, Any]], str | None]:
-    version = db.scalar(
-        select(FigmaVersion)
-        .where(FigmaVersion.project_id == project_id, FigmaVersion.export_path.is_not(None))
-        .order_by(FigmaVersion.fetched_at.desc())
-        .limit(1)
+def _load_screens_from_path(path: Path) -> list[dict[str, Any]] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    try:
+        kind = "coverage_ledger" if path.name == "coverage_ledger.json" else "export"
+        if isinstance(data, list):
+            kind = "suite_build_summary"
+        elif isinstance(data, dict) and isinstance(data.get("document"), dict):
+            from app.services.figma_api_parse import normalize_any_figma_json
+
+            data = normalize_any_figma_json(data)
+        return _load_screens_from_export(data, kind)
+    except (ValueError, TypeError):
+        return None
+
+
+def _load_export_screens(
+    db: Session,
+    project_id: int,
+    *,
+    preferred_version_id: int | None = None,
+    screen: Screen | None = None,
+) -> tuple[list[dict[str, Any]], str | None, int | None]:
+    """Resolve screen preview against the exact imported snapshot first, then all project versions."""
+    versions = list(
+        db.scalars(
+            select(FigmaVersion)
+            .where(FigmaVersion.project_id == project_id, FigmaVersion.export_path.is_not(None))
+            .order_by(FigmaVersion.fetched_at.desc(), FigmaVersion.id.desc())
+        ).all()
     )
-    paths: list[Path] = []
-    if version and version.export_path:
-        paths.append(Path(version.export_path))
-    if FIGMA_SCREENS_SUMMARY.is_file():
-        paths.append(FIGMA_SCREENS_SUMMARY)
+    ordered: list[FigmaVersion] = []
+    if preferred_version_id is not None:
+        exact = [v for v in versions if v.id == preferred_version_id]
+        rest = [v for v in versions if v.id != preferred_version_id]
+        ordered = exact + rest
+    else:
+        ordered = versions
 
     seen: set[str] = set()
-    for path in paths:
+    first_non_empty: tuple[list[dict[str, Any]], str, int | None] | None = None
+    for ver in ordered:
+        if not ver.export_path:
+            continue
+        path = Path(ver.export_path)
         key = str(path.resolve())
-        if key in seen or not path.is_file():
+        if key in seen:
             continue
         seen.add(key)
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        screens = _load_screens_from_path(path)
+        if screens is None:
             continue
-        try:
-            kind = "coverage_ledger" if path.name == "coverage_ledger.json" else "export"
-            if isinstance(data, list):
-                kind = "suite_build_summary"
-            screens = _load_screens_from_export(data, kind)
-            return screens, str(path)
-        except (ValueError, TypeError):
-            continue
-    return [], None
+        if screen is not None and _find_export_row(screens, screen) is not None:
+            return screens, str(path), ver.id
+        if first_non_empty is None and screens:
+            first_non_empty = (screens, str(path), ver.id)
+
+    if first_non_empty is not None:
+        return first_non_empty
+
+    # Legacy fallback only when project has no archived FigmaVersion rows at all.
+    if not versions and FIGMA_SCREENS_SUMMARY.is_file():
+        screens = _load_screens_from_path(FIGMA_SCREENS_SUMMARY)
+        if screens:
+            return screens, str(FIGMA_SCREENS_SUMMARY), None
+    return [], None, None
 
 
 def export_screens_for_project(db: Session, project_id: int) -> tuple[list[dict[str, Any]], str | None]:
-    screens, source = _load_export_screens(db, project_id)
+    screens, source, _vid = _load_export_screens(db, project_id)
     return screens, source
 
 
@@ -216,7 +264,12 @@ def element_preview_from_component(comp: dict[str, Any]) -> tuple[str | None, st
 
 
 def build_screen_preview(db: Session, screen: Screen) -> dict[str, Any]:
-    export_screens, export_source = export_screens_for_project(db, screen.project_id)
+    export_screens, export_source, snapshot_version_id = _load_export_screens(
+        db,
+        screen.project_id,
+        preferred_version_id=screen.figma_version_id,
+        screen=screen,
+    )
     export_row = _find_export_row(export_screens, screen)
 
     preview_url, preview_field = _first_preview_from_mapping(export_row or {})
@@ -228,7 +281,7 @@ def build_screen_preview(db: Session, screen: Screen) -> dict[str, Any]:
             "No archived Figma export for this project. Fetch or ingest a file to enable previews."
         )
     elif not export_row:
-        unavailable = "Screen not found in the latest archived export — preview unavailable."
+        unavailable = "Screen not found in the imported Figma snapshot — preview unavailable."
     elif not preview_url:
         unavailable = "No preview image path in archived export for this screen."
 
@@ -254,6 +307,7 @@ def build_screen_preview(db: Session, screen: Screen) -> dict[str, Any]:
         "name": screen.name,
         "export_matched": export_row is not None,
         "export_source": export_source,
+        "snapshot_version_id": snapshot_version_id,
         "preview_url": preview_url,
         "preview_field": preview_field,
         "preview_available": bool(preview_url),

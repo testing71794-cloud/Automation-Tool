@@ -137,6 +137,31 @@ def test_figma_flow_clears_only_jobs_and_preserves_figma():
     assert _count(WorkflowJob, pid) == 0
 
 
+def test_figma_inventory_clears_screens_and_keeps_test_cases():
+    pid = _seed_project("FigmaInventory")
+    assert _count(Screen, pid) == 1
+    assert _count(FigmaVersion, pid) == 1
+    with TestClient(create_app()) as client:
+        login_test_client(client)
+        res = _clear(client, pid, "figma_inventory")
+        assert res.status_code == 200, res.text
+        body = res.json()
+        assert body["deleted"]["screens"] == 1
+        assert body["deleted"]["figma_versions"] == 1
+        assert body["deleted"]["locators"] == 2
+        assert body["deleted"]["nav_flows"] == 1
+        assert body["deleted"]["elements"] == 1
+        assert body["deleted"]["workflow_jobs"] == 1
+    assert _count(Screen, pid) == 0
+    assert _count(Element, pid) == 0
+    assert _count(Locator, pid) == 0
+    assert _count(NavFlow, pid) == 0
+    assert _count(FigmaVersion, pid) == 0
+    assert _count(WorkflowJob, pid) == 0
+    assert _count(TestCase, pid) == 1
+    assert _count(QAClarification, pid) == 1
+
+
 def test_module_scoping():
     pid = _seed_project("Scoping")
     with TestClient(create_app()) as client:
@@ -223,3 +248,36 @@ def test_project_isolation():
     for model in (TestCase, GeneratedScript, QAClarification, Execution, ExecutionPlan, WorkflowJob, Locator):
         assert _count(model, other) == (2 if model is Locator else 1), model.__tablename__
     assert _count(TestCase, target) == 0
+
+
+def test_cleanup_project_artifacts_preserves_credentials_and_other_projects(tmp_path):
+    from app.models import AppConfig, KnowledgeRecord
+    from app.services.project_data_clear import cleanup_project_artifacts
+
+    target = _seed_project("CleanTarget")
+    other = _seed_project("CleanOther")
+    with SessionLocal() as db:
+        proj = db.get(Project, target)
+        assert proj is not None
+        db.add(AppConfig(project_id=target, key="figma_access_token", value="enc:secret"))
+        db.add(AppConfig(project_id=target, key="figma_scope_validation_last", value="{}"))
+        db.add(KnowledgeRecord(project_id=target, scope="project", category="rule", title="Local", body="c"))
+        db.add(WorkflowJob(job_id=str(uuid.uuid4()), project_id=target, job_type="fetch", status="running"))
+        db.commit()
+
+        fig_dir = tmp_path / "figma" / proj.slug
+        fig_dir.mkdir(parents=True)
+        (fig_dir / "cached.json").write_text("{}", encoding="utf-8")
+
+        res = cleanup_project_artifacts(db, proj, data_dir=tmp_path)
+        assert res["cancelled_jobs"]["workflow_jobs"] == 1
+        assert res["disk_files_removed"]["figma"] == 1
+        assert not fig_dir.exists()
+        # Credentials preserved, stale config removed, project KB removed
+        assert db.scalar(select(AppConfig).where(AppConfig.project_id == target, AppConfig.key == "figma_access_token")) is not None
+        assert db.scalar(select(AppConfig).where(AppConfig.project_id == target, AppConfig.key == "figma_scope_validation_last")) is None
+        assert db.scalar(select(func.count()).select_from(KnowledgeRecord).where(KnowledgeRecord.project_id == target)) == 0
+        # Zero imported/generated rows left on target, other project untouched
+        for model in (Screen, Element, Locator, NavFlow, FigmaVersion, TestCase, GeneratedScript, QAClarification, Execution):
+            assert _count(model, target) == 0
+            assert _count(model, other) > 0

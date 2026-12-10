@@ -9,6 +9,30 @@ export type WorkflowStageContext = {
   activeJobId: string
 }
 
+/** Explicit one-time handoff payload passed via router navigation state to /execution. */
+export type ExecutionHandoffState = {
+  projectId: number
+  platform: 'android' | 'ios'
+  scope: 'selected' | 'module' | 'all'
+  source: 'test_cases' | 'scripts'
+  caseIds: string[]
+  scriptIds?: number[]
+  module?: string
+  summaryMessage?: string
+  nonce: number
+}
+
+export function buildExecutionNavState(
+  handoff: Omit<ExecutionHandoffState, 'nonce'>,
+): { executionHandoff: ExecutionHandoffState } {
+  return {
+    executionHandoff: {
+      ...handoff,
+      nonce: Date.now(),
+    },
+  }
+}
+
 const EMPTY_CTX: WorkflowStageContext = {
   screenIds: [],
   caseIds: [],

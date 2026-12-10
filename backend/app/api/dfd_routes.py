@@ -37,21 +37,66 @@ def _version_or_404(db: Session, project: Project, version_id: int):
 
 
 @router.get("/dfd")
-def get_dfd_state(project: Project = Depends(current_project), db: Session = Depends(get_db)) -> dict[str, Any]:
+def get_dfd_state(
+    project: Project = Depends(current_project), db: Session = Depends(get_db), user: User = Depends(get_current_user)
+) -> dict[str, Any]:
     from app.services.ai.config_store import module_availability
     from app.services.gemini_client import gemini_status
 
-    return {**list_dfd_state(db, project.id), "gemini": gemini_status(), "ai": module_availability(db, "dfd_analysis")}
+    return {
+        **list_dfd_state(db, project.id), "gemini": gemini_status(), "ai": module_availability(db, "dfd_analysis"),
+        "can_approve": user_can(db, user, "dfd:approve", project_id=project.id),
+        "can_suggest": user_can(db, user, "ai:suggest", project_id=project.id),
+    }
+
+
+def _ensure_no_running_pipeline(project_id: int) -> None:
+    from app.services.dfd_pipeline import running_job_for
+
+    job = running_job_for(project_id)
+    if job:
+        raise HTTPException(
+            409,
+            f"Automatic DFD resolution is running (job {job['job_id']}, stage '{job['stage']}') — "
+            "wait for it to finish or cancel it before running this step manually.",
+        )
+
+
+def _run_pipeline(db: Session, project: Project, user: User, version_id: int, *, approve: bool, request_ai: bool,
+                  background: bool) -> dict[str, Any]:
+    from app.services.dfd_pipeline import run_dfd_pipeline, start_pipeline_job
+
+    kwargs = {
+        "actor": user.email, "approve": approve, "request_ai": request_ai,
+        "can_approve": user_can(db, user, "dfd:approve", project_id=project.id),
+        "can_suggest": user_can(db, user, "ai:suggest", project_id=project.id),
+    }
+    if approve and not kwargs["can_approve"]:
+        raise HTTPException(403, "Approving a DFD as the navigation source requires QA Lead / Administrator (dfd:approve).")
+    if background:
+        return {"job": start_pipeline_job(project.id, version_id, **kwargs)}
+    try:
+        res = run_dfd_pipeline(db, project.id, version_id, **kwargs)
+    except (ValueError, DfdValidationError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    invalidate_dashboard_cache(project.id)
+    return {"result": res}
 
 
 @router.post("/dfd/upload")
 async def post_dfd_upload(
     file: UploadFile = File(...),
     document_name: str | None = Form(None),
+    approve_as_source: bool = Form(False),
+    auto_run: bool = Form(True),
+    request_ai: bool = Form(True),
+    background: bool = Form(True),
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
+    if approve_as_source and not user_can(db, user, "dfd:approve", project_id=project.id):
+        raise HTTPException(403, "Approving a DFD as the navigation source requires QA Lead / Administrator (dfd:approve).")
     data = await file.read(max_upload_bytes() + 1)
     try:
         res = store_dfd_upload(db, project, filename=file.filename or "dfd", data=data, actor=user.email, document_name=document_name)
@@ -64,7 +109,45 @@ async def post_dfd_upload(
         if res["unchanged"]
         else f"Uploaded {v.filename} as version v{v.version_no}."
     )
-    return {"version": serialize_version(v), "unchanged": res["unchanged"], "message": msg}
+    out: dict[str, Any] = {"version": serialize_version(v), "unchanged": res["unchanged"], "message": msg}
+    if auto_run:
+        out["pipeline"] = _run_pipeline(db, project, user, v.id, approve=approve_as_source, request_ai=request_ai,
+                                        background=background)
+    return out
+
+
+@router.post("/dfd/versions/{version_id}/auto-resolve")
+def post_dfd_auto_resolve(
+    version_id: int,
+    payload: dict[str, Any] = Body(default_factory=dict),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Run (or re-run, idempotently) the DFD pipeline; ``approve`` = "Approve & Resolve Questions"."""
+    v = _version_or_404(db, project, version_id)
+    return _run_pipeline(db, project, user, v.id, approve=bool(payload.get("approve")),
+                         request_ai=bool(payload.get("request_ai", True)), background=bool(payload.get("background", True)))
+
+
+@router.get("/dfd/pipeline/{job_id}")
+def get_dfd_pipeline_job(job_id: str, project: Project = Depends(current_project)) -> dict[str, Any]:
+    from app.services.dfd_pipeline import get_job
+
+    job = get_job(job_id, project.id)
+    if job is None:
+        raise HTTPException(404, "Pipeline job not found for this project")
+    return job
+
+
+@router.post("/dfd/pipeline/{job_id}/cancel")
+def post_dfd_pipeline_cancel(job_id: str, project: Project = Depends(current_project)) -> dict[str, Any]:
+    from app.services.dfd_pipeline import cancel_job
+
+    job = cancel_job(job_id, project.id)
+    if job is None:
+        raise HTTPException(404, "Pipeline job not found for this project")
+    return job
 
 
 @router.get("/dfd/versions/{version_id}")
@@ -156,6 +239,7 @@ def post_dfd_extract(
     from app.services.dfd_navigation import map_version_screens
 
     v = _version_or_404(db, project, version_id)
+    _ensure_no_running_pipeline(project.id)
     try:
         res = extract_version(db, v, actor=user.email, force_ai=force_ai)
     except (ValueError, DfdValidationError) as exc:
@@ -171,6 +255,7 @@ def post_dfd_compare(version_id: int, project: Project = Depends(current_project
     from app.services.dfd_navigation import compare_version, map_version_screens
 
     v = _version_or_404(db, project, version_id)
+    _ensure_no_running_pipeline(project.id)
     if v.extraction_status != "extracted":
         raise HTTPException(400, "Extract navigation before comparing with Figma.")
     map_version_screens(db, v)
@@ -189,6 +274,7 @@ def post_dfd_accept_suggested(
     from app.services.dfd_navigation import accept_suggested_mappings
 
     v = _version_or_404(db, project, version_id)
+    _ensure_no_running_pipeline(project.id)
     n = accept_suggested_mappings(db, v, user.email)
     return {"accepted": n, "message": f"QA accepted {n} exact-name mapping suggestion(s)."}
 
@@ -228,6 +314,7 @@ def post_dfd_approve(
     from app.services.dfd_navigation import approve_version
 
     v = _version_or_404(db, project, version_id)
+    _ensure_no_running_pipeline(project.id)
     try:
         return approve_version(db, v, actor=user.email, accept_suggested=bool(payload.get("accept_suggested")))
     except ValueError as exc:
@@ -254,13 +341,38 @@ def post_dfd_resolve_questions(
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    from app.services.dfd_navigation import approved_version, reapply_approved_version
     from app.services.navigation_resolver import auto_resolve_clarifications
     from app.services.qa_clarifications import sync_qa_clarifications
 
+    _ensure_no_running_pipeline(project.id)
     sync = sync_qa_clarifications(db, project.id)
+    v = approved_version(db, project.id)
+    reapply = reapply_approved_version(db, v, actor="system:resolve-questions")["summary"] if v is not None else None
     res = auto_resolve_clarifications(db, project.id)
     invalidate_dashboard_cache(project.id)
-    return {**res, "sync": sync}
+    return {**res, "sync": sync, "dfd_reapply": reapply}
+
+
+@router.get("/dfd/qa-diagnosis")
+def get_dfd_qa_diagnosis(project: Project = Depends(current_project), db: Session = Depends(get_db)) -> dict[str, Any]:
+    from app.services.dfd_qa_diagnosis import diagnose_open_questions
+
+    return diagnose_open_questions(db, project.id)
+
+
+@router.post("/dfd/qa-diagnosis/attach")
+def post_dfd_qa_diagnosis_attach(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    from app.services.dfd_qa_diagnosis import diagnose_open_questions
+
+    _ensure_no_running_pipeline(project.id)
+    out = diagnose_open_questions(db, project.id, attach=True, actor=user.email)
+    invalidate_dashboard_cache(project.id)
+    return {k: v for k, v in out.items() if k != "items"}
 
 
 @router.get("/dfd/metrics")

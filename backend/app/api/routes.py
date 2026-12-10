@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.config import DATA_DIR, settings
 from app.database import get_db
 from app.models import (
+    AppConfig,
     Element,
     ElementCheck,
     Execution,
@@ -33,8 +34,10 @@ from app.schemas import (
     ElementCheckOut,
     ElementOut,
     ExecutionOut,
+    ExecutionPrepareRequest,
     ExecutionResultOut,
     ExecutionRetryRequest,
+    AutomationIdFeedbackRequest,
     ExecutionStartRequest,
     GenerationReportOut,
     FigmaCheckChangesRequest,
@@ -76,13 +79,17 @@ from app.schemas import (
     ProjectCreate,
     ProjectOut,
     ProjectUpdate,
+    ScreenDeletePermanentRequest,
     ScreenOut,
     ScreenPreviewOut,
+    ScreenRemoveRequest,
+    ScreenRestoreRequest,
     ScriptAdapterStartRequest,
     ScriptGenerateRequest,
     ScriptOut,
     ScriptUpdateRequest,
     TestCaseApproveRequest,
+    TestCaseDeleteRequest,
     TestCaseGenerateRequest,
     TestCaseGenerateResult,
     TestCaseOut,
@@ -121,6 +128,8 @@ from app.services.figma_changes import check_figma_changes
 from app.services.figma_client import (
     fetch_figma_file,
     figma_connection_status,
+    get_fetch_progress,
+    set_fetch_progress,
     token_status,
     update_project_figma_config,
 )
@@ -130,6 +139,7 @@ from app.services.figma_ingest import (
     create_figma_version,
     ingest_figma_export,
     list_figma_versions,
+    reprocess_cached_figma,
 )
 from app.services.figma_previews import build_screen_preview, enrich_element_previews
 from app.services.locator_coverage import build_locator_coverage
@@ -190,16 +200,23 @@ from app.services.projects import (
     update_project,
 )
 from app.services.script_generator import (
+    cleanup_stale_and_duplicate_scripts,
     generate_scripts,
+    is_case_manual_only,
+    is_script_stale,
     read_script_content,
     update_script_content,
 )
 from app.services.script_execution_adapter import (
     get_adapter_progress,
+    get_script_metrics_summary,
     list_project_app_builds,
+    prepare_execution_handoff,
+    resolve_execution_app_config,
     retry_failed_execution,
     save_project_app_build,
     start_script_adapter_execution,
+    start_unified_execution,
 )
 from app.services.test_case_export import MASTER_SPEC_EXCEL_COLUMNS, write_test_cases_workbook
 from app.services.test_generator import approve_test_cases, generate_test_cases
@@ -214,6 +231,15 @@ from app.services.project_data_clear import (
     find_active_job,
     preview_module_clear,
 )
+from app.services.screen_removal import (
+    PermanentDeleteBlocked,
+    ScreenRemovalError,
+    delete_screens_permanently,
+    remove_screens,
+    removal_preview,
+    restore_screens,
+)
+from app.models.removal_filter import INCLUDE_REMOVED
 
 router = APIRouter(dependencies=[Depends(enforce_route_auth)])
 
@@ -222,6 +248,13 @@ def current_project(
     project_id: int | None = Query(None, description="Project scope; defaults to the active project"),
     db: Session = Depends(get_db),
 ) -> Project:
+    try:
+        return resolve_project(db, project_id)
+    except ProjectNotFound as exc:
+        raise HTTPException(404, f"Project {project_id} not found") from exc
+
+
+def path_project(project_id: int, db: Session = Depends(get_db)) -> Project:
     try:
         return resolve_project(db, project_id)
     except ProjectNotFound as exc:
@@ -255,9 +288,27 @@ def _scoped_script(db: Session, project: Project, script_id: int) -> GeneratedSc
     return row
 
 
-def _script_out(db: Session, row: GeneratedScript, *, content: str | None = None) -> ScriptOut:
+def _script_out(
+    db: Session,
+    row: GeneratedScript,
+    *,
+    content: str | None = None,
+    tc: TestCase | None = None,
+) -> ScriptOut:
     item = ScriptOut.model_validate(row)
     item.readiness_status = compute_script_readiness(db, row).value
+    case_obj = tc
+    if case_obj is None:
+        case_obj = db.scalar(
+            select(TestCase).where(TestCase.project_id == row.project_id, TestCase.case_id == row.case_id)
+        )
+    if case_obj is not None:
+        item.module = case_obj.module
+        item.case_title = case_obj.title
+        item.sequence_index = case_obj.sequence_index
+        item.automation_tag = case_obj.automation_tag
+        item.manual_only = is_case_manual_only(case_obj)
+        item.is_stale = is_script_stale(case_obj, row)
     if content is not None:
         item.content = content
     return item
@@ -344,6 +395,46 @@ def patch_project_route(
     return _project_out(db, project)
 
 
+@router.get("/projects/{project_id}/hard-delete/preview")
+def preview_hard_delete_project_route(
+    project_id: int,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Preview every table row count and disk directory that will be permanently deleted."""
+    from app.services.projects import preview_hard_delete_project
+
+    try:
+        return preview_hard_delete_project(db, project_id)
+    except ProjectNotFound as exc:
+        raise HTTPException(404, f"Project {project_id} not found") from exc
+
+
+@router.delete("/projects/{project_id}")
+def hard_delete_project_route(
+    project_id: int,
+    confirm: str | None = Query(default=None),
+    delete_files: bool = Query(default=True),
+    payload: dict[str, Any] | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Permanently delete a project and all associated database records & project artifact folders."""
+    from app.services.projects import ProjectHasActiveJob, hard_delete_project
+
+    confirm_val = (confirm or (payload or {}).get("confirm") or "").strip()
+    if confirm_val != "DELETE":
+        raise HTTPException(400, "Type DELETE to confirm permanent project deletion")
+    del_files = bool((payload or {}).get("delete_files", delete_files)) if payload else delete_files
+    try:
+        return hard_delete_project(db, project_id, delete_files=del_files, create_backup=True)
+    except ProjectNotFound as exc:
+        raise HTTPException(404, f"Project {project_id} not found") from exc
+    except ProjectHasActiveJob as exc:
+        raise HTTPException(
+            409,
+            {"message": str(exc), "job_id": exc.job_id, "table": exc.table},
+        ) from exc
+
+
 def _clear_data_project(db: Session, user: User, project_id: int) -> Project:
     project = db.get(Project, project_id)
     if not project:
@@ -382,7 +473,11 @@ def clear_module_data_route(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Delete one module's non-Figma data for a single project (Figma source data is always kept)."""
+    """Delete one module's data for a single project.
+
+    Most modules keep Figma inventory. Module ``figma_inventory`` explicitly deletes
+    screens, elements, locators, nav flows and Figma snapshots for this project only.
+    """
     _clear_data_project(db, user, project_id)
     if payload.confirm != "CLEAR":
         raise HTTPException(400, "Type CLEAR to confirm")
@@ -401,6 +496,125 @@ def clear_module_data_route(
     except UnknownModule as exc:
         raise HTTPException(400, str(exc)) from exc
     return summary.as_dict()
+
+
+def _screen_admin_project(db: Session, user: User, project_id: int, permission: str) -> Project:
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(404, f"Project {project_id} not found")
+    if not user_can(db, user, permission, project_id=project_id):
+        raise HTTPException(
+            403,
+            "Only administrators or the project QA lead can delete screens permanently"
+            if permission == "screens:delete"
+            else "You do not have permission to remove screens in this project",
+        )
+    return project
+
+
+def _active_screen_job(db: Session, project_id: int) -> dict[str, str] | None:
+    from sqlalchemy import text
+
+    active = find_active_job(db, project_id)
+    if active:
+        return {"table": active.table, "job_id": active.job_id}
+    row = db.execute(
+        text("SELECT id FROM ai_jobs WHERE project_id = :pid AND status IN ('queued', 'running') LIMIT 1"),
+        {"pid": project_id},
+    ).first()
+    return {"table": "ai_jobs", "job_id": str(row[0])} if row else None
+
+
+def _refuse_if_job_running(db: Session, project_id: int) -> None:
+    active = _active_screen_job(db, project_id)
+    if active:
+        raise HTTPException(
+            409,
+            {
+                "message": f"A job is running for this project ({active['table']} {active['job_id']}); wait for it to finish or cancel it first.",
+                **active,
+            },
+        )
+
+
+@router.get("/projects/{project_id}/screens/remove-preview")
+def screens_remove_preview(
+    project_id: int,
+    screen_ids: str = Query(..., description="Comma-separated screen ids"),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Impact summary (elements, locators, nav edges, test cases, QA, DFD mappings) before remove/delete."""
+    _screen_admin_project(db, user, project_id, "screens:remove")
+    try:
+        ids = [int(x) for x in screen_ids.split(",") if x.strip()]
+        out = removal_preview(db, project_id, ids)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    out["active_job"] = _active_screen_job(db, project_id)
+    out["can_delete_permanently"] = user_can(db, user, "screens:delete", project_id=project_id)
+    return out
+
+
+@router.post("/projects/{project_id}/screens/remove")
+def screens_remove(
+    project_id: int,
+    payload: ScreenRemoveRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Soft-remove screens: hidden everywhere, rows kept, re-import will not bring them back."""
+    _screen_admin_project(db, user, project_id, "screens:remove")
+    _refuse_if_job_running(db, project_id)
+    try:
+        return remove_screens(db, project_id, payload.screen_ids, user=user.email, reason=payload.reason)
+    except ScreenRemovalError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/projects/{project_id}/screens/restore")
+def screens_restore(
+    project_id: int,
+    payload: ScreenRestoreRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    _screen_admin_project(db, user, project_id, "screens:remove")
+    _refuse_if_job_running(db, project_id)
+    try:
+        return restore_screens(db, project_id, payload.screen_ids)
+    except ScreenRemovalError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/projects/{project_id}/screens/delete-permanent")
+def screens_delete_permanent(
+    project_id: int,
+    payload: ScreenDeletePermanentRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Permanently delete removed screens; blocked while approved test cases reference them."""
+    _screen_admin_project(db, user, project_id, "screens:delete")
+    if payload.confirm != "DELETE":
+        raise HTTPException(400, "Type DELETE to confirm")
+    _refuse_if_job_running(db, project_id)
+    try:
+        return delete_screens_permanently(
+            db, project_id, payload.screen_ids, include_draft_cases=payload.include_draft_cases
+        )
+    except ScreenRemovalError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except PermanentDeleteBlocked as exc:
+        raise HTTPException(
+            409,
+            {
+                "message": exc.message,
+                "approved_cases": exc.approved_cases,
+                "draft_cases": exc.draft_cases,
+                "draft_cases_with_results": exc.draft_cases_with_results,
+            },
+        ) from exc
 
 
 @router.get("/system/database-health")
@@ -546,6 +760,12 @@ def get_coverage_report(
     return coverage_report(db, project.id, _parse_ids(screen_ids) or None)
 
 
+@router.get("/reports/approved-coverage")
+def get_approved_coverage(project: Project = Depends(current_project), db: Session = Depends(get_db)) -> dict[str, Any]:
+    from app.services.approved_coverage import approved_coverage
+    return approved_coverage(db, project.id)
+
+
 @router.get("/reports/coverage/download")
 def download_coverage_report(
     project: Project = Depends(current_project), db: Session = Depends(get_db)
@@ -617,17 +837,83 @@ def download_script_report(
 def list_test_cases(
     q: str | None = None,
     module: str | None = None,
+    figma_flow: str | None = None,
+    approval_status: str | None = None,
     status: str | None = None,
     platform: str = "android",
     test_type: str | None = None,
     priority: str | None = None,
     has_script: bool | None = None,
+    sequence_status: str | None = None,
+    automation_eligible: bool | None = None,
+    sort: str = "sequence",
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=500),
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    from app.services.script_generator import is_case_manual_only
+
+    screens_by_id = {
+        s.id: s
+        for s in db.scalars(
+            select(Screen).where(Screen.project_id == project.id, Screen.removed_at.is_(None))
+        ).all()
+    }
+    legacy_order = (TestCase.dfd_order, TestCase.serial_no, TestCase.case_id)
+    order = (
+        legacy_order
+        if sort == "legacy"
+        else (TestCase.sequence_index.is_(None), TestCase.sequence_index, *legacy_order)
+    )
+
+    # Project-wide summary cards (always reflect all cases in the project, independent of current filters/page)
+    all_project_rows = list(db.scalars(select(TestCase).where(TestCase.project_id == project.id)).all())
+    summary_approved = 0
+    summary_draft = 0
+    summary_rejected = 0
+    summary_automatable_approved = 0
+    modules_set: set[str] = set()
+    figma_flow_order: dict[str, int] = {}
+    for r in all_project_rows:
+        ap = (r.approval_status or "draft").strip().lower()
+        if ap == "approved":
+            summary_approved += 1
+            if not is_case_manual_only(r):
+                summary_automatable_approved += 1
+        elif ap == "rejected":
+            summary_rejected += 1
+        else:
+            summary_draft += 1
+        if r.module:
+            modules_set.add(r.module)
+        sc = screens_by_id.get(r.screen_id) if r.screen_id is not None else None
+        if sc and sc.flow_name:
+            prev_ord = figma_flow_order.get(sc.flow_name, 10**9)
+            cand_ord = int(sc.flow_order) if sc.flow_order is not None else 10**9
+            figma_flow_order[sc.flow_name] = min(prev_ord, cand_ord)
+
+    modules = sorted(modules_set)
+    figma_flows = [name for name, _ in sorted(figma_flow_order.items(), key=lambda kv: (kv[1], kv[0]))]
+    script_metrics = get_script_metrics_summary(db, project.id)
+
     query = select(TestCase).where(TestCase.project_id == project.id)
+    if sequence_status == "unsequenced":
+        query = query.where(TestCase.sequence_status.is_(None))
+    elif sequence_status:
+        query = query.where(TestCase.sequence_status == sequence_status)
+    if approval_status:
+        ap_norm = approval_status.strip().lower()
+        if ap_norm == "draft":
+            query = query.where(or_(TestCase.approval_status == "draft", TestCase.approval_status.is_(None)))
+        else:
+            query = query.where(TestCase.approval_status == ap_norm)
+    if figma_flow:
+        matching_screen_ids = [sid for sid, sc in screens_by_id.items() if sc.flow_name == figma_flow]
+        if matching_screen_ids:
+            query = query.where(TestCase.screen_id.in_(matching_screen_ids))
+        else:
+            query = query.where(TestCase.id == -1)
     if q:
         like = f"%{q}%"
         query = query.where(
@@ -649,44 +935,90 @@ def list_test_cases(
     if status:
         col = TestCase.android_status if platform == "android" else TestCase.ios_status
         query = query.where(col == status)
-    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
-    rows = list(
-        db.scalars(
-            query.order_by(TestCase.dfd_order, TestCase.serial_no, TestCase.case_id)
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        ).all()
-    )
-    modules = [
-        m
-        for m in db.scalars(
-            select(TestCase.module)
-            .where(TestCase.project_id == project.id)
-            .distinct()
-            .order_by(TestCase.module)
-        ).all()
-        if m
-    ]
+
+    if automation_eligible is not None:
+        filtered_all = [
+            r
+            for r in db.scalars(query.order_by(*order)).all()
+            if (not is_case_manual_only(r)) == bool(automation_eligible)
+        ]
+        total = len(filtered_all)
+        rows = filtered_all[(page - 1) * page_size : page * page_size]
+    else:
+        total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+        rows = list(
+            db.scalars(
+                query.order_by(*order)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            ).all()
+        )
+
+    items_out: list[dict[str, Any]] = []
+    for r in rows:
+        item = TestCaseOut.model_validate(r).model_dump()
+        sc = screens_by_id.get(r.screen_id) if r.screen_id is not None else None
+        item["screen_code"] = sc.screen_code if sc else None
+        item["screen_name"] = sc.name if sc else None
+        item["figma_module_name"] = sc.module_name if sc else None
+        item["figma_flow_name"] = sc.flow_name if sc else None
+        item["is_manual_only"] = is_case_manual_only(r)
+        items_out.append(item)
+
     return {
         "project_id": project.id,
         "project_name": project.name,
         "total": total,
         "page": page,
         "page_size": page_size,
-        "items": [TestCaseOut.model_validate(r) for r in rows],
+        "items": items_out,
         "modules": modules,
+        "summary": {
+            "total": len(all_project_rows),
+            "approved": summary_approved,
+            "draft": summary_draft,
+            "rejected": summary_rejected,
+            "with_scripts": script_metrics["unique_cases_with_scripts"],
+            "android_scripts": script_metrics["android_scripts"],
+            "ios_scripts": script_metrics["ios_scripts"],
+            "total_script_files": script_metrics["total_script_files"],
+            "automatable_approved": summary_automatable_approved,
+            "modules_count": len(modules),
+            "figma_flows": figma_flows,
+        },
     }
 
 
 @router.get("/test-cases/export/excel")
 def export_test_cases_excel(
+    case_ids: str | None = Query(None, description="Comma-separated case IDs; omit for all/filtered"),
+    module: str | None = None,
+    category: str | None = None,
+    approval_status: str | None = None,
+    automation_readiness: str | None = None,
+    q: str | None = None,
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> FileResponse:
-    """Download suite as Master Spec section 10 (19 columns)."""
+    """Download suite as Excel (.xlsx) with test data, steps, expected results and DFD sequence."""
+    parsed_ids = [c.strip() for c in (case_ids or "").split(",") if c.strip()] or None
     out = DATA_DIR / "artifacts" / f"test_cases_p{project.id}.xlsx"
-    write_test_cases_workbook(db, project.id, out)
-    return FileResponse(out, filename=out.name)
+    write_test_cases_workbook(
+        db,
+        project.id,
+        out,
+        case_ids=parsed_ids,
+        module=module,
+        category=category,
+        approval_status=approval_status,
+        automation_readiness=automation_readiness,
+        q=q,
+    )
+    return FileResponse(
+        out,
+        filename=f"{project.slug}-test-cases.xlsx",
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
 
 
 @router.post("/test-cases/generate", response_model=TestCaseGenerateResult)
@@ -744,6 +1076,128 @@ def post_approve_test_cases(
     return result
 
 
+@router.post("/test-cases/repair")
+def post_repair_test_cases(
+    case_ids: list[str] | None = None,
+    split_independent_transitions: bool = True,
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Automatically repair legacy speculative / unconfirmed draft & rejected cases using Figma & nav evidence."""
+    from app.services.test_case_repair import repair_project_cases
+
+    result = repair_project_cases(
+        db,
+        project.id,
+        case_ids=case_ids or None,
+        split_independent_transitions=split_independent_transitions,
+        commit=True,
+    )
+    invalidate_dashboard_cache(project.id)
+    return result
+
+
+def _delete_test_cases_impl(
+    db: Session,
+    project: Project,
+    case_ids: list[str],
+    *,
+    include_approved: bool = False,
+    include_with_results: bool = False,
+) -> dict[str, Any]:
+    """Delete project-scoped test cases and their scripts/element-checks. Locators are unlinked, not wiped."""
+    from sqlalchemy import delete, update
+
+    wanted = sorted({str(c).strip() for c in case_ids if str(c).strip()})
+    if not wanted:
+        raise HTTPException(400, "case_ids is required")
+    rows = list(
+        db.scalars(select(TestCase).where(TestCase.project_id == project.id, TestCase.case_id.in_(wanted))).all()
+    )
+    found = {r.case_id for r in rows}
+    missing = [c for c in wanted if c not in found]
+    approved = [r.case_id for r in rows if (r.approval_status or "").lower() == "approved"]
+    with_results = list(
+        db.scalars(
+            select(ExecutionResult.case_id).where(
+                ExecutionResult.project_id == project.id, ExecutionResult.case_id.in_(list(found))
+            ).distinct()
+        ).all()
+    ) if found else []
+    blocked: list[str] = []
+    if approved and not include_approved:
+        blocked.extend(approved)
+    if with_results and not include_with_results:
+        blocked.extend([c for c in with_results if c not in blocked])
+    deletable = [r for r in rows if r.case_id not in set(blocked)]
+    ids = [r.case_id for r in deletable]
+    deleted: dict[str, int] = {"test_cases": 0, "element_checks": 0, "generated_scripts": 0, "locators_unlinked": 0}
+    if ids:
+        deleted["element_checks"] = int(
+            db.execute(
+                delete(ElementCheck).where(ElementCheck.project_id == project.id, ElementCheck.case_id.in_(ids))
+            ).rowcount
+            or 0
+        )
+        deleted["generated_scripts"] = int(
+            db.execute(
+                delete(GeneratedScript).where(
+                    GeneratedScript.project_id == project.id, GeneratedScript.case_id.in_(ids)
+                )
+            ).rowcount
+            or 0
+        )
+        deleted["locators_unlinked"] = int(
+            db.execute(
+                update(Locator)
+                .where(Locator.project_id == project.id, Locator.case_id.in_(ids))
+                .values(case_id=None)
+            ).rowcount
+            or 0
+        )
+        if include_with_results and with_results:
+            db.execute(
+                delete(ExecutionResult).where(
+                    ExecutionResult.project_id == project.id, ExecutionResult.case_id.in_(ids)
+                )
+            )
+        deleted["test_cases"] = int(
+            db.execute(delete(TestCase).where(TestCase.project_id == project.id, TestCase.case_id.in_(ids))).rowcount
+            or 0
+        )
+        db.commit()
+        invalidate_dashboard_cache(project.id)
+    return {
+        "deleted_case_ids": ids,
+        "deleted": deleted,
+        "blocked_case_ids": sorted(set(blocked)),
+        "missing_case_ids": missing,
+        "message": (
+            f"Deleted {len(ids)} test case(s)"
+            + (f"; blocked {len(set(blocked))} (approved or has execution results)" if blocked else "")
+            + (f"; {len(missing)} not found" if missing else "")
+            + "."
+        ),
+    }
+
+
+@router.post("/test-cases/delete")
+def delete_test_cases(
+    payload: TestCaseDeleteRequest,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Bulk-delete test cases. Registered before /test-cases/{case_id} so 'delete' is not captured as a case_id."""
+    return _delete_test_cases_impl(
+        db,
+        project,
+        payload.case_ids,
+        include_approved=payload.include_approved,
+        include_with_results=payload.include_with_results,
+    )
+
+
 @router.get("/test-cases/nav-path/audit")
 def get_nav_path_audit(
     platform: str = "android",
@@ -777,6 +1231,53 @@ def post_nav_path_apply(
     )
 
 
+@router.get("/test-cases/sequence/audit")
+def get_sequence_audit(
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """TC-SEQ-001 read-only audit: navigation sequence + element verification per case (no writes)."""
+    from app.services.test_case_sequence import audit_sequence
+
+    return audit_sequence(db, project.id, platform=platform)
+
+
+@router.post("/test-cases/sequence/apply")
+def post_sequence_apply(
+    payload: dict[str, Any] | None = None,
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """TC-SEQ-001: re-sequence all cases, add missing element verifications, raise QA for unresolved order."""
+    from app.services.test_case_sequence import apply_sequence_rule
+
+    body = payload or {}
+    return apply_sequence_rule(
+        db,
+        project.id,
+        platform=str(body.get("platform") or "android"),
+        case_ids=body.get("case_ids") or None,
+        actor=user.email,
+    )
+
+
+@router.get("/test-cases/{case_id}/sequence")
+def get_case_sequence(
+    case_id: str,
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.test_case_sequence import sequence_status_for_case
+
+    res = sequence_status_for_case(db, project.id, case_id, platform=platform)
+    if res["validation"] is None:
+        raise HTTPException(404, "Test case not found")
+    return res
+
+
 @router.get("/test-cases/{case_id}/nav-path")
 def get_case_nav_path(
     case_id: str,
@@ -792,11 +1293,60 @@ def get_case_nav_path(
     return res
 
 
+@router.get("/test-cases/{case_id}/eligibility-detail")
+def get_case_eligibility_detail(
+    case_id: str,
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.automation_eligibility import explain_case_eligibility
+
+    try:
+        return explain_case_eligibility(db, project.id, case_id, platform=platform)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@router.post("/projects/{project_id}/eligibility/recalculate")
+def recalculate_project_case_eligibility(
+    project_id: int,
+    platform: str = "android",
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    from app.services.automation_eligibility import recalculate_project_eligibility
+
+    proj = db.get(Project, project_id)
+    if proj is None:
+        raise HTTPException(404, "Project not found")
+    if not user_can(db, user, "test_cases:write", project_id=project_id):
+        raise HTTPException(403, "You do not have permission to recalculate eligibility in this project")
+    return recalculate_project_eligibility(db, project_id, platform=platform)
+
+
 @router.get("/test-cases/{case_id}", response_model=TestCaseOut)
 def get_test_case(
     case_id: str, project: Project = Depends(current_project), db: Session = Depends(get_db)
 ) -> TestCase:
     return _scoped_case(db, project, case_id)
+
+
+@router.delete("/test-cases/{case_id}")
+def delete_test_case(
+    case_id: str,
+    include_approved: bool = False,
+    include_with_results: bool = False,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return _delete_test_cases_impl(
+        db,
+        project,
+        [case_id],
+        include_approved=include_approved,
+        include_with_results=include_with_results,
+    )
 
 
 @router.patch("/test-cases/{case_id}", response_model=TestCaseOut)
@@ -852,12 +1402,28 @@ def list_locators(
     platform: str | None = None,
     case_id: str | None = None,
     status: str | None = None,
+    screen_id: str | None = None,
     q: str | None = None,
-    page: int = 1,
-    page_size: int = 100,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=1, le=500),
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    screens_by_id = {
+        s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project.id)).all()
+    }
+    screen_opt_stmt = select(Locator.screen_id).where(Locator.project_id == project.id).distinct()
+    if platform:
+        screen_opt_stmt = screen_opt_stmt.where(Locator.platform == platform)
+    screen_opts: list[dict[str, str]] = []
+    has_unlinked = False
+    for sid in sorted((s for s in db.scalars(screen_opt_stmt).all() if s is not None)):
+        sc = screens_by_id.get(sid)
+        screen_opts.append({"id": str(sid), "label": sc.name or sc.screen_code or f"Screen #{sid}" if sc else f"Screen #{sid}"})
+    has_unlinked = db.scalar(
+        select(Locator.id).where(Locator.project_id == project.id, Locator.screen_id.is_(None)).limit(1)
+    ) is not None
+
     query = select(Locator).where(Locator.project_id == project.id)
     if platform:
         query = query.where(Locator.platform == platform)
@@ -865,6 +1431,11 @@ def list_locators(
         query = query.where(Locator.case_id == case_id)
     if status:
         query = query.where(Locator.verification_status == status)
+    if screen_id:
+        if screen_id == "unlinked":
+            query = query.where(Locator.screen_id.is_(None))
+        elif screen_id.isdigit():
+            query = query.where(Locator.screen_id == int(screen_id))
     if q:
         like = f"%{q}%"
         query = query.where(or_(Locator.element_key.ilike(like), Locator.value.ilike(like), Locator.case_id.ilike(like)))
@@ -874,9 +1445,6 @@ def list_locators(
     )
     coverage = build_locator_coverage(db, project.id, platform=platform or "android")
     tiers = summarize_locator_tiers(db, project.id, platform=platform)
-    screens_by_id = {
-        s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project.id)).all()
-    }
     items_out = []
     for r in rows:
         d = LocatorOut.model_validate(r).model_dump()
@@ -888,9 +1456,13 @@ def list_locators(
     return {
         "project_id": project.id,
         "total": total,
+        "page": page,
+        "page_size": page_size,
         "items": items_out,
         "coverage": coverage,
         "tier_summary": tiers,
+        "screen_options": screen_opts,
+        "has_unlinked_screens": has_unlinked,
     }
 
 
@@ -992,15 +1564,19 @@ def get_locator_evidence(
 @router.post("/locators/verify-bulk")
 def post_bulk_verify_locators(
     payload: LocatorBulkVerifyRequest,
+    mode: str = "verify_all",
+    screen_id: int | None = None,
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Bulk verify locators (defaults to non-invasive dry_run=true unless authorize_device=true)."""
+    """Bulk verify locators (Verify All / Verify Screen / Retry Failed; dry_run=true unless authorize_device=true)."""
     try:
         result = bulk_verify_locators(
             db,
             project.id,
             locator_ids=payload.locator_ids or None,
+            screen_id=screen_id,
+            mode=mode,
             platform=payload.platform,
             device_udid=payload.device_udid,
             appium_url=payload.appium_url,
@@ -1014,6 +1590,34 @@ def post_bulk_verify_locators(
         raise HTTPException(400, str(exc)) from exc
     if not result.get("dry_run"):
         invalidate_dashboard_cache(project.id)
+    return result
+
+
+@router.post("/locators/remap-cases")
+def post_remap_case_locators(
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Deterministically normalize platform locator strategies and remap all test cases to canonical Figma IDs."""
+    from app.services.test_case_locator_mapper import remap_project_test_case_locators
+
+    result = remap_project_test_case_locators(db, project.id, platform=platform, commit=True)
+    invalidate_dashboard_cache(project.id)
+    return result
+
+
+@router.post("/clarifications/auto-resolve-locator-issues")
+def post_auto_resolve_locator_clarifications(
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Deterministically diagnose & auto-resolve technical/infrastructure/strategy locator clarifications."""
+    from app.services.locator_failure_recovery import auto_resolve_technical_clarifications
+
+    result = auto_resolve_technical_clarifications(db, project.id, platform=platform, commit=True)
+    invalidate_dashboard_cache(project.id)
     return result
 
 
@@ -1243,39 +1847,38 @@ def verify_locator(
     if not by:
         raise HTTPException(400, f"Unsupported strategy {row.strategy}")
     from app.services.figma_locator_sync import record_runtime_verification_result
+    from app.services.locator_failure_recovery import diagnose_locator_failure
+    from app.services.runtime_locator_verifier import verify_locator_with_driver
 
-    try:
-        with session_manager.session(req) as driver:
-            found = driver.find_elements(by, row.value)
-            match_count = len(found)
-            visible = bool(match_count == 1 and found[0].is_displayed())
-            observed_text = None
-            if match_count == 1:
-                observed_text = (
-                    found[0].text
-                    or found[0].get_attribute("content-desc")
-                    or found[0].get_attribute("label")
-                    or None
+    last_exc: Exception | None = None
+    # Bounded 1-retry recovery for transient Appium/UiAutomator2 session crashes
+    for attempt in range(2):
+        try:
+            with session_manager.session(req) as driver:
+                res = verify_locator_with_driver(
+                    driver,
+                    db,
+                    locator=row,
+                    platform=payload.platform,
+                    device_udid=req.udid,
                 )
-            res = record_runtime_verification_result(
-                db,
-                locator=row,
-                match_count=match_count,
-                visible=visible,
-                observed_text=observed_text,
-                device_udid=req.udid,
-            )
-            return {"ok": res["status"] == "verified", **res}
-    except Exception as exc:  # noqa: BLE001
-        res = record_runtime_verification_result(
-            db,
-            locator=row,
-            match_count=0,
-            visible=False,
-            device_udid=req.udid,
-            error_detail=str(exc)[:500],
-        )
-        return {"ok": False, **res, "error": str(exc)}
+                return {"ok": res.get("status") == "verified", "attempts": attempt + 1, **res}
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            diag = diagnose_locator_failure(error_detail=str(exc), platform=payload.platform)
+            if attempt == 0 and diag.get("root_cause") == "infra_session_crash":
+                continue
+            break
+
+    res = record_runtime_verification_result(
+        db,
+        locator=row,
+        match_count=0,
+        visible=False,
+        device_udid=req.udid,
+        error_detail=str(last_exc)[:500],
+    )
+    return {"ok": False, **res, "error": str(last_exc)}
 
 
 @router.post("/scripts/generate", response_model=list[ScriptOut])
@@ -1292,15 +1895,26 @@ def generate(
         platform=payload.platform,
         bulk_all=payload.bulk_all,
         use_page_object_layout=payload.use_page_object_layout,
+        exclude_manual=payload.exclude_manual,
     )
     invalidate_dashboard_cache(project.id)
     return [_script_out(db, s, content=read_script_content(s)) for s in scripts]
+
+
+@router.get("/scripts/summary")
+def scripts_summary(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Separated script counts: unique cases with scripts vs Android vs iOS vs total files."""
+    return get_script_metrics_summary(db, project.id)
 
 
 @router.get("/scripts", response_model=list[ScriptOut])
 def list_scripts(
     case_id: str | None = None,
     platform: str | None = None,
+    module: str | None = None,
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> list[ScriptOut]:
@@ -1309,14 +1923,34 @@ def list_scripts(
         query = query.where(GeneratedScript.case_id == case_id)
     if platform:
         query = query.where(GeneratedScript.platform == platform)
-    rows = list(db.scalars(query.order_by(GeneratedScript.updated_at.desc())).all())
+    rows = list(db.scalars(query).all())
+    tc_map = {
+        tc.case_id: tc
+        for tc in db.scalars(select(TestCase).where(TestCase.project_id == project.id)).all()
+    }
+    if module:
+        rows = [r for r in rows if (tc_map.get(r.case_id) and tc_map[r.case_id].module == module)]
+
+    def _seq_key(r: GeneratedScript) -> tuple[int, int, int, int, str]:
+        tc = tc_map.get(r.case_id)
+        if not tc:
+            return (1, 10**9, 10**9, 10**9, r.case_id)
+        return (
+            0 if tc.sequence_index is not None else 1,
+            int(tc.sequence_index) if tc.sequence_index is not None else 10**9,
+            int(tc.dfd_order) if tc.dfd_order is not None else 10**9,
+            int(tc.serial_no) if tc.serial_no is not None else 10**9,
+            tc.case_id,
+        )
+
+    rows.sort(key=_seq_key)
     result = []
     for row in rows:
         try:
             content = read_script_content(row)
         except Exception:
             content = None
-        result.append(_script_out(db, row, content=content))
+        result.append(_script_out(db, row, content=content, tc=tc_map.get(row.case_id)))
     return result
 
 
@@ -1447,41 +2081,134 @@ def execution_preflight(
             ).all()
         )
     locator_ready = True
+    design_ready_statuses = ("verified", "mapped", "imported", "figma_extracted", "developer_provided", "unverified")
     if case_ids:
         for cid in case_ids:
+            tc = db.scalar(
+                select(TestCase).where(TestCase.project_id == project.id, TestCase.case_id == cid)
+            )
+            # Automatable gesture/wait cases (e.g. Splash auto-transition) do not require a widget ID
+            if tc and tc.test_data and "automatable_gesture_or_wait" in tc.test_data:
+                continue
             has_loc = db.scalar(
                 select(Locator.id).where(
                     Locator.project_id == project.id,
                     Locator.case_id == cid,
                     Locator.platform == payload.platform,
-                    Locator.verification_status.in_(("verified", "mapped", "imported")),
+                    Locator.verification_status.in_(design_ready_statuses),
                 )
             )
-            if not has_loc:
-                tc = db.scalar(
-                    select(TestCase).where(TestCase.project_id == project.id, TestCase.case_id == cid)
-                )
-                if tc and tc.screen_id:
-                    has_loc = db.scalar(
-                        select(Locator.id).where(
-                            Locator.project_id == project.id,
-                            Locator.screen_id == tc.screen_id,
-                            Locator.platform == payload.platform,
-                            Locator.verification_status.in_(("verified", "mapped", "imported")),
-                        )
+            if not has_loc and tc and tc.screen_id:
+                has_loc = db.scalar(
+                    select(Locator.id).where(
+                        Locator.project_id == project.id,
+                        Locator.screen_id == tc.screen_id,
+                        Locator.platform == payload.platform,
+                        Locator.verification_status.in_(design_ready_statuses),
                     )
+                )
             if not has_loc:
                 locator_ready = False
                 break
+    app_cfg = resolve_execution_app_config(
+        db,
+        project,
+        platform=payload.platform,
+        device_udid=payload.device_udid,
+        app_build_path=payload.app_path,
+    )
     return preflight(
         platform=payload.platform,
         device_udid=payload.device_udid,
-        appium_url=payload.appium_url,
-        app_package=_default_app_package(payload, project),
-        bundle_id=payload.bundle_id or (project.bundle_id if payload.platform == "ios" else None),
+        appium_url=payload.appium_url or app_cfg.get("appium_url"),
+        app_package=_default_app_package(payload, project) or app_cfg.get("app_package"),
+        bundle_id=payload.bundle_id or (project.bundle_id if payload.platform == "ios" else None) or app_cfg.get("bundle_id"),
         case_ids=case_ids,
         locator_ready=locator_ready,
     )
+
+
+@router.get("/execution/app-config")
+def execution_app_config(
+    platform: str = "android",
+    device_udid: str | None = None,
+    app_build_path: str | None = None,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Auto-populate package, launch activity, and bundle ID from project config, build, or device."""
+    return resolve_execution_app_config(
+        db,
+        project,
+        platform=platform,
+        device_udid=device_udid,
+        app_build_path=app_build_path,
+    )
+
+
+@router.post("/execution/prepare")
+def execution_prepare(
+    payload: ExecutionPrepareRequest,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Validate eligible cases/scripts in Figma/DFD order and auto-generate missing/stale scripts before handoff."""
+    try:
+        res = prepare_execution_handoff(
+            db,
+            project.id,
+            scope=payload.scope,
+            platform=payload.platform,
+            case_ids=payload.case_ids or None,
+            script_ids=payload.script_ids or None,
+            module=payload.module,
+            auto_generate_missing=payload.auto_generate_missing,
+            require_approved=payload.require_approved,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if res.get("auto_generated_case_ids"):
+        invalidate_dashboard_cache(project.id)
+    return res
+
+
+@router.post("/execution/unified/start")
+def execution_unified_start(
+    payload: ScriptAdapterStartRequest,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Unified execution endpoint: auto-config + script preparation + automatic preflight + multi-device dispatch."""
+    try:
+        result = start_unified_execution(
+            db,
+            project_id=project.id,
+            platform=payload.platform,
+            case_ids=payload.case_ids or None,
+            script_ids=payload.script_ids or None,
+            module=payload.module,
+            run_all=payload.run_all,
+            device_udid=payload.device_udid,
+            device_udids=payload.device_udids or None,
+            appium_url=payload.appium_url,
+            appium_urls_by_device=payload.appium_urls_by_device or None,
+            app_package=payload.app_package,
+            app_activity=payload.app_activity,
+            app_build_path=payload.app_build_path,
+            bundle_id=payload.bundle_id,
+            reset_strategy=payload.reset_strategy,
+            preserve_state_authorized=payload.preserve_state_authorized,
+            auto_generate_scripts=payload.auto_generate_scripts,
+            allow_draft=payload.allow_draft,
+            authorize_device=payload.authorize_device,
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if result.get("started") or (result.get("handoff") or {}).get("auto_generated_case_ids"):
+        invalidate_dashboard_cache(project.id)
+    return result
 
 
 @router.post("/execution/start", response_model=ExecutionOut)
@@ -1601,13 +2328,54 @@ def list_execution_apps(project: Project = Depends(current_project)) -> dict[str
 async def upload_execution_app(
     file: UploadFile = File(...),
     project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    content = await file.read()
+    from app.services.apk_inventory import MAX_APK_BYTES, inspect_apk
+    from tempfile import TemporaryDirectory
+    from starlette.concurrency import run_in_threadpool
+
+    content = await file.read(MAX_APK_BYTES + 1)
+    if len(content) > MAX_APK_BYTES:
+        raise HTTPException(413, "Build exceeds 512 MiB limit.")
+    inventory = None
     try:
-        saved = save_project_app_build(project.slug, file.filename or "app.apk", content)
+        if (file.filename or "app.apk").lower().endswith(".apk"):
+            with TemporaryDirectory(prefix="portal-apk-") as tmp:
+                candidate = Path(tmp) / "upload.apk"
+                candidate.write_bytes(content)
+                inventory = await run_in_threadpool(inspect_apk, candidate)
+        saved = await run_in_threadpool(save_project_app_build, project.slug, file.filename or "app.apk", content)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"project_id": project.id, **saved}
+    # Auto-persist extracted APK package / launch activity into project config when missing
+    if isinstance(inventory, dict):
+        changed = False
+        if inventory.get("package") and not project.app_package:
+            project.app_package = inventory["package"]
+            changed = True
+        if inventory.get("launch_activity"):
+            cfg = db.scalar(
+                select(AppConfig).where(AppConfig.project_id == project.id, AppConfig.key == "app_activity")
+            )
+            if cfg:
+                cfg.value = inventory["launch_activity"]
+            else:
+                db.add(AppConfig(project_id=project.id, key="app_activity", value=inventory["launch_activity"]))
+            changed = True
+        if changed:
+            db.commit()
+    return {"project_id": project.id, **saved, "apk_inventory": inventory}
+
+
+@router.get("/execution/plans")
+def get_execution_plans(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.execution_plan_builder import list_execution_plans
+
+    items = list_execution_plans(db, project.id)
+    return {"project_id": project.id, "total": len(items), "items": items}
 
 
 @router.get("/execution", response_model=list[ExecutionOut])
@@ -1648,16 +2416,17 @@ def get_execution(
 
     def _result_sort_key(r: ExecutionResult) -> tuple:
         tc = meta.get(r.case_id)
+        seq = tc.sequence_index if tc and tc.sequence_index is not None else 10**9
         dfd = tc.dfd_order if tc and tc.dfd_order is not None else 10**9
         serial = tc.serial_no if tc and tc.serial_no is not None else 10**9
         module = (tc.module or "") if tc else ""
-        return (dfd, module, serial, r.case_id)
+        return (0 if (tc and tc.sequence_index is not None) else 1, seq, dfd, module, serial, r.case_id)
 
     results = sorted(results, key=_result_sort_key)
     return {
         "execution": ExecutionOut.model_validate(execution),
         "results": [ExecutionResultOut.model_validate(r) for r in results],
-        "progress": get_progress(run_id),
+        "progress": get_adapter_progress(run_id) or get_progress(run_id),
     }
 
 
@@ -1834,7 +2603,154 @@ def post_figma_ingest(
     return FigmaIngestResult.model_validate(result)
 
 
-def _figma_config_out(project: Project, status: dict) -> FigmaConfigOut:
+@router.post("/figma/reprocess-cached")
+def post_figma_reprocess_cached(
+    payload: FigmaIngestRequest | None = None,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Reprocess the latest cached Figma JSON without live Figma API calls; flag invalid screens/cases."""
+    body = payload or FigmaIngestRequest()
+    try:
+        return reprocess_cached_figma(
+            db,
+            project.id,
+            project_slug=project.slug,
+            path=body.path,
+            seed_nav_flows=body.seed_nav_flows,
+        )
+    except GlobalLegacySourceRequired as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/figma/readiness")
+def get_figma_readiness(
+    refresh: bool = Query(False),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Figma Readiness Report (post-import). Never marks unverified records automation-ready."""
+    from app.services.figma_readiness import build_figma_readiness_report, get_last_figma_readiness_report
+
+    if not refresh:
+        cached = get_last_figma_readiness_report(db, project.id)
+        if cached:
+            return cached
+    return build_figma_readiness_report(db, project.id)
+
+
+@router.get("/projects/{project_id}/scope-config")
+def get_project_scope_config(
+    project_id: int,
+    project: Project = Depends(path_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.project_scope import get_scope_config, list_presets
+
+    if project_id != project.id:
+        raise HTTPException(400, "project_id must match active project")
+    return {"config": get_scope_config(db, project.id), "presets": list_presets()}
+
+
+@router.put("/projects/{project_id}/scope-config")
+def put_project_scope_config(
+    project_id: int,
+    payload: dict[str, Any],
+    project: Project = Depends(path_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.project_scope import list_presets, save_scope_config
+
+    if project_id != project.id:
+        raise HTTPException(400, "project_id must match active project")
+    cfg = save_scope_config(db, project.id, payload if isinstance(payload, dict) else {})
+    return {"config": cfg, "presets": list_presets()}
+
+
+@router.post("/projects/{project_id}/scope/preview")
+def post_project_scope_preview(
+    project_id: int,
+    payload: dict[str, Any] | None = None,
+    project: Project = Depends(path_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.project_scope import preview_scope
+
+    if project_id != project.id:
+        raise HTTPException(400, "project_id must match active project")
+    return preview_scope(db, project.id, payload if isinstance(payload, dict) else None)
+
+
+@router.post("/projects/{project_id}/scope/apply")
+def post_project_scope_apply(
+    project_id: int,
+    payload: dict[str, Any] | None = None,
+    project: Project = Depends(path_project),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    from app.services.project_scope import apply_scope
+
+    if project_id != project.id:
+        raise HTTPException(400, "project_id must match active project")
+    actor = getattr(user, "email", None) or getattr(user, "display_name", None) or "scope_apply"
+    return apply_scope(db, project.id, user=str(actor), config=payload if isinstance(payload, dict) else None)
+
+
+@router.post("/projects/{project_id}/screens/classify")
+def post_screens_classify(
+    project_id: int,
+    project: Project = Depends(path_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.project_scope import get_scope_config
+    from app.services.screen_naming import apply_screen_classification
+
+    if project_id != project.id:
+        raise HTTPException(400, "project_id must match active project")
+    cfg = get_scope_config(db, project.id)
+    return apply_screen_classification(
+        db,
+        project.id,
+        module_overrides=cfg.get("module_overrides") if isinstance(cfg.get("module_overrides"), dict) else None,
+    )
+
+
+@router.patch("/screens/{screen_id}/display-name")
+def patch_screen_display_name(
+    screen_id: int,
+    payload: dict[str, Any],
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.screen_naming import set_screen_display_name
+
+    display_name = str((payload or {}).get("display_name") or "").strip()
+    if not display_name:
+        raise HTTPException(400, "display_name is required")
+    try:
+        return set_screen_display_name(
+            db,
+            project.id,
+            screen_id,
+            display_name,
+            lock=bool((payload or {}).get("lock", True)),
+        )
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+def _figma_config_out(db: Session, project: Project, status: dict) -> FigmaConfigOut:
+    from app.schemas import FigmaAccountOut
+    from app.services.figma_client import cached_figma_account
+    from app.services.figma_rate_limit import rate_limit_state
+
+    account = cached_figma_account(db, project.id)
+    rl = rate_limit_state(db, project.id)
     return FigmaConfigOut(
         project_id=project.id,
         figma_file_url=project.figma_file_url,
@@ -1849,6 +2765,9 @@ def _figma_config_out(project: Project, status: dict) -> FigmaConfigOut:
         token_seconds_remaining=status.get("seconds_remaining"),
         token_expired=bool(status.get("expired")),
         token_validity_days=int(status.get("validity_days") or 90),
+        account=FigmaAccountOut.model_validate(account) if account else None,
+        rate_limit_limited=bool(rl.get("limited")),
+        rate_limit_until=rl.get("limited_until"),
     )
 
 
@@ -1858,7 +2777,7 @@ def get_figma_config(
     db: Session = Depends(get_db),
 ) -> FigmaConfigOut:
     status = token_status(db, project.id)
-    return _figma_config_out(project, status)
+    return _figma_config_out(db, project, status)
 
 
 @router.get("/figma/connection-status")
@@ -1876,6 +2795,18 @@ def put_figma_config(
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> FigmaConfigOut:
+    if payload.clear_rate_limit and not (
+        payload.figma_access_token or payload.clear_token or payload.figma_file_url is not None or payload.figma_file_key is not None
+    ):
+        from app.services.figma_rate_limit import clear_rate_limit_block
+
+        from app.services.figma_rate_limit import rate_limit_state
+        if rate_limit_state(db, project.id).get("limited"):
+            raise HTTPException(409, "Figma provider cooldown is still active; local clearing cannot reset it.")
+        clear_rate_limit_block(db, project.id)
+        status = token_status(db, project.id)
+        return _figma_config_out(db, project, status)
+
     update_project_figma_config(
         db,
         project,
@@ -1884,9 +2815,25 @@ def put_figma_config(
         figma_access_token=payload.figma_access_token,
         clear_token=payload.clear_token,
     )
+    if payload.clear_rate_limit:
+        from app.services.figma_rate_limit import clear_rate_limit_block
+
+        clear_rate_limit_block(db, project.id)
+    # After saving a new token, ping /v1/me to resolve the Figma account and drop any
+    # leftover rate-limit lock from a previous account (never returns the token).
+    if payload.figma_access_token and not payload.clear_token:
+        figma_connection_status(db, project.id, ping=True)
     # Never echo token. Re-read status only.
     status = token_status(db, project.id)
-    return _figma_config_out(project, status)
+    return _figma_config_out(db, project, status)
+
+
+@router.get("/figma/fetch/progress")
+def get_figma_fetch_progress_route(
+    project: Project = Depends(current_project),
+) -> dict[str, Any]:
+    """Live stage-by-stage progress of the active or most recent Figma fetch for this project."""
+    return get_fetch_progress(project.id)
 
 
 @router.post("/figma/fetch")
@@ -1896,19 +2843,49 @@ def post_figma_fetch(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     body = payload or FigmaFetchRequest()
-    result = fetch_figma_file(
-        db,
-        project,
-        file_key=body.file_key,
-        file_url=body.file_url,
-        persist_config=body.persist_config,
-        force_live_fetch=body.force_live_fetch,
-    )
+    try:
+        result = fetch_figma_file(
+            db,
+            project,
+            file_key=body.file_key,
+            file_url=body.file_url,
+            persist_config=body.persist_config,
+            force_live_fetch=body.force_live_fetch,
+        )
+    except Exception as exc:
+        set_fetch_progress(
+            project.id,
+            status="failed",
+            stage="failed",
+            label="Figma fetch failed",
+            percent=100,
+            detail=str(exc),
+        )
+        raise
     if not result.get("ok"):
+        mode = str(result.get("mode") or "failed")
+        set_fetch_progress(
+            project.id,
+            status="rate_limited" if mode == "rate_limited" else "failed",
+            stage=mode,
+            label="Figma rate limit reached" if mode == "rate_limited" else "Figma fetch did not complete",
+            percent=100,
+            detail=str(result.get("message") or ""),
+            file_key=result.get("file_key"),
+        )
         # Soft response — still 200 with clear mode so UI can fall back to ingest.
         return result
 
     if body.ingest_after_fetch and result.get("export_path"):
+        set_fetch_progress(
+            project.id,
+            status="running",
+            stage="ingesting",
+            label="Ingesting screens, locators & navigation into portal DB…",
+            percent=88,
+            file_key=result.get("file_key"),
+            scope_node_id=result.get("scope_node_id"),
+        )
         try:
             ingest = ingest_figma_export(
                 db,
@@ -1922,11 +2899,28 @@ def post_figma_fetch(
                 "elements_upserted": ingest.get("elements_upserted"),
                 "figma_version_id": ingest.get("figma_version_id"),
                 "nav_flows": ingest.get("nav_flows"),
+                "scope_validation": ingest.get("scope_validation"),
                 "message": ingest.get("message"),
             }
             result["message"] = f"{result['message']} · {ingest.get('message')}"
         except (FileNotFoundError, ValueError) as exc:
             result["ingest_error"] = str(exc)
+
+    sv_status = (result.get("scope_validation") or {}).get("status")
+    set_fetch_progress(
+        project.id,
+        status="warning" if sv_status == "navigation_only_scope" else "completed",
+        stage="navigation_only_scope" if sv_status == "navigation_only_scope" else "completed",
+        label=(
+            "Navigation-only scope detected (0 mobile screens)"
+            if sv_status == "navigation_only_scope"
+            else "Figma fetch complete"
+        ),
+        percent=100,
+        detail=str(result.get("message") or ""),
+        file_key=result.get("file_key"),
+        scope_node_id=result.get("scope_node_id"),
+    )
     return result
 
 
@@ -2175,23 +3169,44 @@ def get_screens(
     figma_version_id: int | None = Query(None),
     limit: int = Query(500, ge=1, le=5000),
     offset: int = Query(0, ge=0),
+    removed: bool = Query(False, description="List soft-removed screens instead of active ones"),
 ) -> dict[str, Any]:
     stmt = select(Screen).where(Screen.project_id == project.id)
+    if removed:
+        stmt = stmt.where(Screen.removed_at.isnot(None)).execution_options(**{INCLUDE_REMOVED: True})
     if figma_version_id is not None:
         stmt = stmt.where(Screen.figma_version_id == figma_version_id)
     if q:
         like = f"%{q}%"
         stmt = stmt.where(or_(Screen.name.ilike(like), Screen.screen_code.ilike(like), Screen.figma_node_id.ilike(like)))
-    total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    rows = db.scalars(stmt.order_by(Screen.screen_code).offset(offset).limit(limit)).all()
+    opts = {INCLUDE_REMOVED: True} if removed else {}
+    total = db.scalar(select(func.count()).select_from(stmt.subquery()).execution_options(**opts)) or 0
+    rows = db.scalars(
+        stmt.order_by(
+            Screen.flow_order.asc().nullslast(),
+            Screen.screen_order.asc().nullslast(),
+            Screen.screen_code.asc(),
+        )
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    from app.services.screen_naming import read_naming_from_fingerprint
+
     items: list[ScreenOut] = []
     for row in rows:
         out = ScreenOut.model_validate(row)
+        naming = read_naming_from_fingerprint(row.fingerprint)
+        out.original_name = naming.get("original_name") or row.name
+        out.display_name = naming.get("display_name") or row.name
+        out.functional_module = naming.get("functional_module")
+        out.module_status = naming.get("module_status")
+        out.page_name = naming.get("page_name")
         out.element_count = (
             db.scalar(
                 select(func.count())
                 .select_from(Element)
                 .where(Element.project_id == project.id, Element.screen_id == row.id)
+                .execution_options(**opts)
             )
             or 0
         )
@@ -2200,11 +3215,89 @@ def get_screens(
                 select(func.count())
                 .select_from(Locator)
                 .where(Locator.project_id == project.id, Locator.screen_id == row.id)
+                .execution_options(**opts)
             )
             or 0
         )
         items.append(out)
     return {"total": total, "items": items}
+
+
+@router.get("/figma/hierarchy", response_model=dict[str, Any])
+def get_figma_hierarchy(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.figma_hierarchy import build_project_hierarchy
+
+    return build_project_hierarchy(db, project.id)
+
+
+@router.get("/locators/automation-id-review", response_model=dict[str, Any])
+def get_automation_id_review(
+    platform: str = Query("android"),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.figma_hierarchy import build_automation_id_review
+
+    return build_automation_id_review(db, project.id, platform=platform)
+
+
+@router.post("/locators/automation-id-review/feedback", response_model=dict[str, Any])
+def post_automation_id_feedback(
+    payload: AutomationIdFeedbackRequest,
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.figma_hierarchy import apply_automation_id_feedback
+
+    return apply_automation_id_feedback(
+        db,
+        project.id,
+        [item.model_dump() for item in payload.items],
+        actor=user.email,
+    )
+
+
+@router.get("/locators/automation-id-review/export")
+def download_automation_id_review_csv(
+    platform: str = Query("android"),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    from app.services.figma_hierarchy import export_automation_id_review_csv
+
+    csv_text = export_automation_id_review_csv(db, project.id, platform=platform)
+    filename = f"{project.slug}_automation_id_review_{platform}.csv"
+    return StreamingResponse(
+        iter([csv_text.encode("utf-8-sig")]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/locators/automation-id-review/reconcile", response_model=dict[str, Any])
+async def post_reconcile_automation_ids(
+    file: UploadFile = File(...),
+    platform: str = Query("android"),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.figma_hierarchy import (
+        parse_automation_id_workbook,
+        reconcile_automation_ids_with_workbook,
+    )
+
+    raw_bytes = await file.read()
+    try:
+        expected_rows = parse_automation_id_workbook(raw_bytes, file.filename or "workbook.xlsx")
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return reconcile_automation_ids_with_workbook(
+        db, project.id, expected_rows, platform=platform
+    )
 
 
 @router.get("/screens/{screen_id}/elements", response_model=list[ElementOut])
@@ -2521,6 +3614,7 @@ def get_clarifications(
     resolution_source: str | None = None,
     screen_id: int | None = None,
     module: str | None = None,
+    blocked_category: str | None = None,
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
@@ -2529,6 +3623,7 @@ def get_clarifications(
     return list_clarifications(
         db, project.id, status=status, category=category, priority=priority, q=q,
         resolution_source=resolution_source, screen_id=screen_id, module=module,
+        blocked_category=blocked_category,
     )
 
 
@@ -2540,6 +3635,44 @@ def post_sync_clarifications(
     from app.services.qa_clarifications import sync_qa_clarifications
 
     return sync_qa_clarifications(db, project.id)
+
+
+@router.post("/clarifications/auto-resolve")
+def post_auto_resolve_clarifications(
+    payload: dict[str, Any] = Body(default={}),
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Deterministically auto-resolve all unambiguous clarifications from Figma, approved DFD,
+    requirements, KB rules, and previous QA answers (0 AI tokens)."""
+    from app.services.navigation_resolver import reevaluate_and_reconcile_project
+
+    reeval_dfd = bool(payload.get("reevaluate_dfd", False))
+    return reevaluate_and_reconcile_project(
+        db,
+        project.id,
+        reevaluate_dfd=reeval_dfd,
+        actor=user.email,
+    )
+
+
+@router.post("/clarifications/reevaluate")
+def post_reevaluate_clarifications(
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Re-evaluate Figma + DFD + KB evidence, auto-resolve unambiguous questions, and revalidate
+    impacted test cases without consuming AI tokens."""
+    from app.services.navigation_resolver import reevaluate_and_reconcile_project
+
+    return reevaluate_and_reconcile_project(
+        db,
+        project.id,
+        reevaluate_dfd=True,
+        actor=user.email,
+    )
 
 
 @router.post("/clarifications/apply-kb-rules")
@@ -2587,11 +3720,32 @@ def post_create_clarification(
     )
 
 
+@router.post("/clarifications/{clarification_id}/preview-parse")
+def post_preview_clarification_parse(
+    clarification_id: int,
+    payload: dict[str, Any] = Body(...),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Read-only preview of structured navigation transitions parsed from a written QA answer."""
+    from app.services.qa_clarifications import preview_clarification_answer
+
+    answer = str(payload.get("answer") or "").strip()
+    meta = payload.get("answer_meta") if isinstance(payload.get("answer_meta"), dict) else None
+    try:
+        return preview_clarification_answer(
+            db, project.id, clarification_id, answer=answer, answer_meta=meta
+        )
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 @router.post("/clarifications/{clarification_id}/answer")
 def post_answer_clarification(
     clarification_id: int,
     payload: dict[str, Any] = Body(...),
     project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from app.services.qa_clarifications import answer_clarification
@@ -2607,7 +3761,7 @@ def post_answer_clarification(
             answer=answer,
             answer_meta=payload.get("answer_meta") if isinstance(payload.get("answer_meta"), dict) else None,
             approve=bool(payload.get("approve", False)),
-            actor=str(payload.get("actor") or "qa"),
+            actor=user.email,
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -2618,6 +3772,7 @@ def post_clarification_state(
     clarification_id: int,
     payload: dict[str, Any] = Body(...),
     project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from app.services.qa_clarifications import update_clarification_state
@@ -2633,7 +3788,7 @@ def post_clarification_state(
             action=action,
             assigned_to=payload.get("assigned_to"),
             priority=payload.get("priority"),
-            actor=str(payload.get("actor") or "qa"),
+            actor=user.email,
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc
@@ -2645,12 +3800,13 @@ def post_clarification_state(
 def post_resolve_selected_clarifications(
     payload: dict[str, Any] = Body(...),
     project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from app.services.qa_clarifications import resolve_selected_clarifications
 
     ids = [int(x) for x in (payload.get("ids") or [])]
-    return resolve_selected_clarifications(db, project.id, ids=ids)
+    return resolve_selected_clarifications(db, project.id, ids=ids, actor=user.email)
 
 
 @router.post("/clarifications/{clarification_id}/regenerate")
@@ -2722,17 +3878,6 @@ def post_build_execution_plan(
         raise HTTPException(400, str(exc)) from exc
 
 
-@router.get("/execution/plans")
-def get_execution_plans(
-    project: Project = Depends(current_project),
-    db: Session = Depends(get_db),
-) -> dict[str, Any]:
-    from app.services.execution_plan_builder import list_execution_plans
-
-    items = list_execution_plans(db, project.id)
-    return {"project_id": project.id, "total": len(items), "items": items}
-
-
 @router.post("/execution/clean-state")
 def post_clean_state_prepare(
     payload: dict[str, Any] = Body(default_factory=dict),
@@ -2774,13 +3919,16 @@ async def execution_ws(websocket: WebSocket, run_id: str) -> None:
     q: thread_queue.Queue = thread_queue.Queue()
     subscribe_logs(run_id, q)
     try:
-        for entry in get_progress(run_id).get("logs", []):
+        initial = get_adapter_progress(run_id) or get_progress(run_id)
+        for entry in initial.get("logs", []):
             await websocket.send_text(json.dumps(entry))
         while True:
             try:
                 entry = await asyncio.to_thread(q.get, True, 1.0)
                 await websocket.send_text(json.dumps(entry))
             except thread_queue.Empty:
-                await websocket.send_text(json.dumps({"type": "progress", "data": get_progress(run_id)}))
+                await websocket.send_text(
+                    json.dumps({"type": "progress", "data": get_adapter_progress(run_id) or get_progress(run_id)})
+                )
     except WebSocketDisconnect:
         return

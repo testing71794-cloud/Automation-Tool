@@ -94,6 +94,9 @@ class TestCase(Base):
     screen_id: Mapped[int | None] = mapped_column(
         Integer, ForeignKey("screens.id"), nullable=True, index=True
     )
+    sequence_index: Mapped[int | None] = mapped_column(Integer, index=True)
+    sequence_source: Mapped[str | None] = mapped_column(String(64))
+    sequence_status: Mapped[str | None] = mapped_column(String(32), index=True)
     is_e2e_flow: Mapped[bool] = mapped_column(Boolean, default=False)
     android_status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
     ios_status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
@@ -201,6 +204,12 @@ class Locator(Base):
     figma_element_node_id: Mapped[str | None] = mapped_column(String(128))
     figma_element_name: Mapped[str | None] = mapped_column(String(512))
     provenance_status: Mapped[str | None] = mapped_column(String(32), default="figma_authoritative")
+    review_status: Mapped[str | None] = mapped_column(String(32))
+    review_replacement_id: Mapped[str | None] = mapped_column(String(256))
+    review_notes: Mapped[str | None] = mapped_column(Text)
+    reviewed_by: Mapped[str | None] = mapped_column(String(320))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    screen_removed: Mapped[bool | None] = mapped_column(Boolean)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
@@ -350,6 +359,7 @@ class Screen(Base):
     __table_args__ = (
         UniqueConstraint("project_id", "screen_code", name="uq_screens_project_code"),
         UniqueConstraint("project_id", "figma_node_id", name="uq_screens_project_figma_node"),
+        Index("ix_screens_project_hierarchy", "project_id", "module_name", "flow_order", "screen_order"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -360,7 +370,17 @@ class Screen(Base):
     screen_code: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     figma_node_id: Mapped[str] = mapped_column(String(256), nullable=False, index=True)
     name: Mapped[str | None] = mapped_column(String(512))
+    module_name: Mapped[str | None] = mapped_column(String(256), index=True)
+    module_node_id: Mapped[str | None] = mapped_column(String(128))
+    flow_name: Mapped[str | None] = mapped_column(String(256), index=True)
+    flow_node_id: Mapped[str | None] = mapped_column(String(128))
+    flow_order: Mapped[int | None] = mapped_column(Integer)
+    screen_order: Mapped[int | None] = mapped_column(Integer)
+    design_notes: Mapped[str | None] = mapped_column(Text)
     fingerprint: Mapped[str | None] = mapped_column(Text)
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    removed_by: Mapped[str | None] = mapped_column(String(320))
+    removed_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
@@ -387,6 +407,7 @@ class Element(Base):
     type: Mapped[str | None] = mapped_column(String(128))
     expected_copy: Mapped[str | None] = mapped_column(Text)
     bounds: Mapped[str | None] = mapped_column(Text)
+    screen_removed: Mapped[bool | None] = mapped_column(Boolean)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
@@ -413,6 +434,7 @@ class NavFlow(Base):
     )
     steps_json: Mapped[str | None] = mapped_column(Text)
     case_ids_json: Mapped[str | None] = mapped_column(Text)
+    screen_removed: Mapped[bool | None] = mapped_column(Boolean)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow

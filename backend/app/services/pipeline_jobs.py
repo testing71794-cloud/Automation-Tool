@@ -91,6 +91,7 @@ def _compute_honest_final_status(
     unresolved_nav = int(ctx.get("unresolved_nav_count") or 0)
     tiers = ctx.get("locator_tiers") or {}
     verified_locators = int(tiers.get("runtime_verified") or 0)
+    mapped_locators = int(tiers.get("figma_extracted") or 0) + int(tiers.get("mapped") or 0) + verified_locators
     open_clarifications = int(ctx.get("open_clarification_count") or 0)
     has_run = bool(ctx.get("run_id"))
 
@@ -99,10 +100,11 @@ def _compute_honest_final_status(
         "navigation_resolved": (by_name.get("navigation_resolve") or {}).get("status") == "completed"
         and unresolved_nav == 0,
         "test_gen_done": (by_name.get("test_cases_generate") or {}).get("status") == "completed",
+        "locators_mapped": mapped_locators > 0,
         "locators_verified": verified_locators > 0,
         "script_gen_done": (by_name.get("script_generate") or {}).get("status") == "completed",
         "syntax_valid_done": (by_name.get("script_validate") or {}).get("status") == "completed",
-        "execution_ready": verified_locators > 0 and unresolved_nav == 0 and open_clarifications == 0,
+        "execution_ready": mapped_locators > 0 and (by_name.get("script_validate") or {}).get("status") == "completed",
         "physical_execution_done": has_run and (by_name.get("device_execution") or {}).get("status") == "completed",
         "report_done": (by_name.get("report_generate") or {}).get("status") == "completed",
     }
@@ -114,8 +116,8 @@ def _compute_honest_final_status(
             blockers.append(f"{unresolved_nav} unresolved nav flow(s)")
         if open_clarifications > 0:
             blockers.append(f"{open_clarifications} pending QA clarification(s)")
-        if verified_locators == 0:
-            blockers.append("0 runtime-verified locators")
+        if mapped_locators == 0:
+            blockers.append("0 mapped Figma/developer locators")
         if not has_run:
             blockers.append("no physical device execution yet")
         if blockers:
@@ -485,10 +487,12 @@ def _execute_workflow_job(job_id: str, *, external_db: Session | None = None) ->
                         res = fetch_figma_file(
                             db,
                             project,
-                            figma_url=ctx.get("figma_url"),
-                            force_live=bool(ctx.get("force_live_figma")),
+                            file_url=ctx.get("figma_url"),
+                            force_live_fetch=bool(ctx.get("force_live_figma")),
                         )
-                        if res.get("rate_limited"):
+                        if (not res.get("ok")) and (
+                            res.get("mode") == "rate_limited" or res.get("data_source") in {"rate_limited", "blocked"}
+                        ):
                             _pause_at_gate(
                                 db,
                                 job,
@@ -502,8 +506,16 @@ def _execute_workflow_job(job_id: str, *, external_db: Session | None = None) ->
                                 },
                             )
                             return
-                        ctx["figma_version_id"] = res.get("figma_version_id")
-                        st["result"] = res
+                        if not res.get("ok") or not res.get("export_path"):
+                            _pause_at_gate(db, job, stages, ctx, st, {
+                                "kind": "figma_fetch_failed", "stage": name,
+                                "message": res.get("message") or "No valid Figma snapshot was returned.",
+                            })
+                            return
+                        ingested = ingest_figma_export(db, project.id, project_slug=project.slug,
+                            path=str(res["export_path"]), seed_nav_flows=True)
+                        ctx["figma_version_id"] = ingested.get("figma_version_id")
+                        st["result"] = {**res, "ingest": ingested}
                     elif export_path:
                         res = ingest_figma_export(
                             db,

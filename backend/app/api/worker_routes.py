@@ -108,7 +108,7 @@ def workers_heartbeat(
         worker,
         status=payload.status,
         capabilities=payload.capabilities,
-        devices=[d.model_dump() for d in payload.devices],
+        devices=[d.model_dump() for d in payload.devices] if payload.devices is not None else None,
     )
     return {"status": "ok"}
 

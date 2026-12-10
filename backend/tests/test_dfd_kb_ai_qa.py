@@ -104,7 +104,7 @@ def _client() -> TestClient:
 
 
 def _upload(client: TestClient, pid: int, name: str, data: bytes):
-    return client.post(f"/api/dfd/upload?project_id={pid}", files={"file": (name, data)})
+    return client.post(f"/api/dfd/upload?project_id={pid}", files={"file": (name, data)}, data={"auto_run": "false"})
 
 
 def _member(email: str, role: str, pid: int) -> None:
@@ -387,7 +387,7 @@ def test_raster_extraction_ai_unavailable_then_mocked_and_cached(monkeypatch):
     res = client.post(f"/api/dfd/versions/{vid}/extract?project_id={pid}").json()
     assert res["status"] == "extracted" and res["method"] == "gemini_vision" and res["ai_tokens"] == {"in": 120, "out": 30}
     assert calls == ["image/png"]
-    vid2 = client.post(f"/api/dfd/upload?project_id={pid}", files={"file": ("same.png", PNG_BYTES)}, data={"document_name": "Copy"}).json()["version"]["id"]
+    vid2 = client.post(f"/api/dfd/upload?project_id={pid}", files={"file": ("same.png", PNG_BYTES)}, data={"document_name": "Copy", "auto_run": "false"}).json()["version"]["id"]
     res2 = client.post(f"/api/dfd/versions/{vid2}/extract?project_id={pid}").json()
     assert res2["method"] == "cached_by_hash" and res2["ai_tokens"] == {"in": 0, "out": 0}
     assert len(calls) == 1
@@ -508,6 +508,25 @@ def test_previous_qa_resolution_reused_and_project_isolated():
         assert auto_resolve_clarifications(db, a["project"])["resolved"] == 0  # idempotent
 
 
+def test_stale_screen_answers_and_dfd_mappings_not_reused_after_screen_id_reuse():
+    from app.services.dfd_navigation import _approved_kb_mappings
+    from app.services.navigation_resolver import _answer_matches_screen
+
+    ids = _seed("Reuse")
+    pid, login = ids["project"], ids["Screen/Login"]
+    with SessionLocal() as db:
+        assert _answer_matches_screen(db, pid, "Screen/Login", login)
+        assert not _answer_matches_screen(db, pid, "Screen/Onboarding", login)  # id now belongs to another screen
+        db.add(KnowledgeRecord(project_id=pid, scope="project", source="dfd", category="navigation_dfd", title="old app DFD",
+                               body=json.dumps({"figma_screen_mapping": {"Welcome": [login, "Screen/Onboarding"],
+                                                                         "Log in": [login, "Screen/Login"]}}),
+                               approval_status="approved", seed_key=f"project:{pid}:nav-dfd:old"))
+        db.commit()
+        screens = {s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == pid))}
+        maps = _approved_kb_mappings(db, pid, screens)
+    assert "welcome" not in maps and maps["login"][0] == login
+
+
 def test_outdated_answers_flagged_only_for_changed_screen():
     ids = _seed("Reval")
     pid = ids["project"]
@@ -610,3 +629,56 @@ def test_real_cached_moments_export_imports_14_screens(monkeypatch):
         res = figma_ingest.ingest_figma_export(db, p.id, project_slug=p.slug, path=src, seed_nav_flows=False)
         assert res["screens_upserted"] == 14
         assert db.scalar(select(func.count()).select_from(Screen).where(Screen.project_id == p.id)) == 14
+
+
+def test_json_figma_node_ids_disambiguate_duplicate_screen_names():
+    ids = _seed("Node")
+    pid = ids["project"]
+    with SessionLocal() as db:
+        dup = Screen(project_id=pid, screen_code="Screen/Login__9:53", name="Screen/Login", figma_node_id="9:53", fingerprint="fp1")
+        db.add(dup)
+        db.commit()
+        dup_id = dup.id
+    doc = {"start": "Screen/Onboarding", "screens": [{"name": "Screen/Login [node 9:53]", "figma_node_id": "9:53"}],
+           "edges": [{"from": "Screen/Onboarding", "to": "Screen/Login [node 9:53]", "label": "Swipe left", "to_node_id": "9:53"},
+                     {"from": "Screen/Onboarding", "to": "Screen/Login", "label": "Log in"}]}
+    assert parse_json_dfd(doc)["figma_node_ids"] == {"Screen/Login [node 9:53]": "9:53"}
+    client = _client()
+    vid = _extracted(client, pid, "nodes.json", json.dumps(doc).encode())
+    maps = {m["dfd_screen_name"]: m for m in client.get(f"/api/dfd/versions/{vid}?project_id={pid}").json()["mappings"]}
+    node_map = maps["Screen/Login [node 9:53]"]
+    assert node_map["status"] == "suggested" and node_map["screen_id"] == dup_id and node_map["match_rule"] == "exact_figma_node_id"
+    assert maps["Screen/Login"]["status"] == "ambiguous" and maps["Screen/Login"]["screen_id"] is None
+    from app.services.dfd_navigation import accept_suggested_mappings
+
+    with SessionLocal() as db:
+        accept_suggested_mappings(db, db.get(DfdVersion, vid), "qa-lead")
+        m = db.scalar(select(DfdScreenMapping).where(DfdScreenMapping.version_id == vid, DfdScreenMapping.screen_id == dup_id))
+        assert m.status == "confirmed" and m.match_rule == "exact_figma_node_id_accepted_by_qa"
+
+
+def test_ai_evidence_is_trimmed_to_relevant_options_and_dfd_context():
+    from app.services.qa_ai_suggestions import AI_MAX_OPTIONS, build_evidence
+
+    ids = _seed("Trim")
+    pid = ids["project"]
+    with SessionLocal() as db:
+        screens = {s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == pid))}
+        many = [{"label": f"From 'X': swipe {i}", "value": f"x|{i}", "from_screen_id": 1} for i in range(80)]
+        q = QAClarification(project_id=pid, question_key="nav-path:unreachable:1", category="navigation",
+                            question="How is 'Screen/Home' reached?", status="open", options_json=json.dumps(many),
+                            evidence_json=json.dumps({"reachable_screen_ids": list(range(50))}))
+        m = QAClarification(project_id=pid, question_key="dfd:mapping:home tab", category="screen_mapping",
+                            question="Which Figma screen does the DFD screen 'Home tab' correspond to?", status="open",
+                            options_json=json.dumps([{"label": s.name, "value": str(s.id), "screen_id": s.id} for s in screens.values()]
+                                                    + [{"label": "Not a Figma screen", "value": "not_a_screen"}]),
+                            evidence_json=json.dumps({"dfd_screen_name": "Home tab", "candidates": []}))
+        db.add_all([q, m])
+        db.commit()
+        ev = build_evidence(db, pid, q, screens)
+        assert len(ev["options"]) <= AI_MAX_OPTIONS
+        assert len(ev["figma"]["question_evidence"]["reachable_screen_ids"]) == AI_MAX_OPTIONS
+        evm = build_evidence(db, pid, m, screens)
+        labels = [o["label"] for o in evm["options"]]
+        assert len(labels) <= AI_MAX_OPTIONS and "Not a Figma screen" in labels
+        assert labels[0] in ("Screen/Home", "State/Home After Signup")

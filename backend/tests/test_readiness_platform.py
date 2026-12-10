@@ -148,6 +148,7 @@ def test_readiness_progression_and_rtm_joins() -> None:
     scripts = client.get("/api/scripts", params={"project_id": pid}).json()
     assert scripts and scripts[0]["readiness_status"] in {
         "Draft",
+        "Design Ready / Pending Runtime Validation",
         "Blocked",
         "Ready for Execution",
         "Runtime Verified",

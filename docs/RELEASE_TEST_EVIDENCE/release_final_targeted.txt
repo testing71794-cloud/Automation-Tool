@@ -1,0 +1,99 @@
+Spreadsheet runtime warmup failed during python startup
+Traceback (most recent call last):
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/patches/warm_spreadsheet_runtime_on_startup.py", line 26, in warm_spreadsheet_runtime_on_startup
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/spreadsheet_warmup.py", line 785, in warm_spreadsheet_runtime
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/spreadsheet_warmup.py", line 718, in _warm_feature_flows
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/spreadsheet_warmup.py", line 509, in _warm_drawing_and_image_flows
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/generated/interface/models.py", line 32861, in bring_to_front
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/rpc/remote.py", line 764, in __call__
+  File "/tmp/tmp.QlpUkOUI9D/artifact_tool_v2-2.8.66/artifact_tool/rpc/client.py", line 175, in call
+artifact_tool.rpc.client.RemoteError: Element ordering requires an owning element collection.
+Figma pipeline migration: backup written to /tmp/map_tests_otpr4b1t/backups_dir/portal_test.pre-figma-pipeline-20261208-182623.db
+Figma pipeline migration complete: {'created_tables': [], 'added_columns': [], 'backup': '/tmp/map_tests_otpr4b1t/backups_dir/portal_test.pre-figma-pipeline-20261208-182623.db'}
+Auth migration: backup written to /tmp/map_tests_otpr4b1t/backups_dir/portal_test.pre-auth-20261208-182623.db
+Auth migration complete: {'created_tables': [], 'backup': '/tmp/map_tests_otpr4b1t/backups_dir/portal_test.pre-auth-20261208-182623.db', 'seeded_roles': True}
+LOCAL_AUTH_BOOTSTRAP created administrator admin@test.local — rotate password before sharing this environment
+....................................................................     [100%]
+=============================== warnings summary ===============================
+app/schemas.py:9
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:9: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ProjectOut(BaseModel):
+
+app/schemas.py:66
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:66: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class TestCaseOut(BaseModel):
+
+app/schemas.py:221
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:221: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ElementCheckOut(BaseModel):
+
+app/schemas.py:240
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:240: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class LocatorOut(BaseModel):
+
+app/schemas.py:349
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:349: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ScriptOut(BaseModel):
+
+app/schemas.py:415
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:415: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ExecutionOut(BaseModel):
+
+app/schemas.py:448
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:448: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ExecutionResultOut(BaseModel):
+
+app/schemas.py:611
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:611: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class FigmaVersionOut(BaseModel):
+
+app/schemas.py:753
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:753: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ScreenOut(BaseModel):
+
+app/schemas.py:778
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:778: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class ElementOut(BaseModel):
+
+app/schemas.py:815
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:815: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class NavFlowOut(BaseModel):
+
+app/schemas.py:896
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:896: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class KnowledgeRecordOut(BaseModel):
+
+app/schemas.py:943
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:943: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class RoleOut(BaseModel):
+
+app/schemas.py:952
+  /mnt/data/Cursor_Portal_Release/backend/app/schemas.py:952: PydanticDeprecatedSince20: Support for class-based `config` is deprecated, use ConfigDict instead. Deprecated in Pydantic V2.0 to be removed in V3.0. See Pydantic V2 Migration Guide at https://errors.pydantic.dev/2.13/migration/
+    class UserOut(BaseModel):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Release/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_strict_figma_locators.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Release/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_test_generator.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Release/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_nav_path_001.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Release/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_tc_seq_001.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Release/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_convert_selected_coverage.py)
+    class TestCase(Base):
+
+app/models/entities.py:66
+  /mnt/data/Cursor_Portal_Release/backend/app/models/entities.py:66: PytestCollectionWarning: cannot collect test class 'TestCase' because it has a __init__ constructor (from: tests/test_device_capture.py)
+    class TestCase(Base):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+68 passed, 20 warnings in 11.64s

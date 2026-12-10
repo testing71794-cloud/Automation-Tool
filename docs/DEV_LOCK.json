@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
-  "locked": false,
-  "holder_ide": null,
-  "holder_agent": null,
+  "locked": true,
+  "holder_ide": "cursor",
+  "holder_agent": "codex-portal-implementation",
   "holder_session": null,
   "branch": "feature/figma-flow-pipeline",
-  "scope": null,
-  "acquired_at": null,
-  "heartbeat_at": null,
-  "taken_over_from": "antigravity session 4aa50dd8-70d5-4e25-9310-9abbf382d854 (user-authorized takeover after Antigravity stopped and its credits expired)",
-  "released_at": "2026-12-07T12:15:00+05:30",
+  "scope": "phase-1-coverage",
+  "acquired_at": "2026-12-10T19:14:22.0030948+05:30",
+  "heartbeat_at": "2026-12-10T19:14:22.0030948+05:30",
+  "taken_over_from": null,
+  "released_at": "2026-12-10T18:48:40+05:30",
   "last_holder_ide": "cursor",
-  "last_checkpoint": "2026-12-07 commit+push: KB nav rules, NAV-PATH-001, DFD integration, Cursor AI primary. Live device execution and live Figma not validated.",
+  "last_checkpoint": "2026-12-10 quick-fixes: restarted :8000, fixed route shadowing, workflow/execution/scripts counts, .xlsx and runnable .zip downloads",
   "protocol": {
     "before_editing": "Read docs/DEV_LOCK.json. If locked=true and heartbeat_at is < 45 minutes old for another IDE/session, STOP and ask the user before modifying files.",
-    "on_acquire": "Set locked=true, holder_ide ('cursor' or 'antigravity'), holder_agent, branch, scope, acquired_at, heartbeat_at.",
+    "on_acquire": "Set locked=true, holder_ide (cursor or antigravity), holder_agent, branch, scope, acquired_at, heartbeat_at.",
     "on_release": "Update HANDOVER.md, CHECKPOINT.md, IMPLEMENTATION_STATUS.md, REQUIREMENT_MATRIX.json, then set locked=false, holder_ide=null, released_at, last_holder_ide, last_checkpoint."
   }
 }

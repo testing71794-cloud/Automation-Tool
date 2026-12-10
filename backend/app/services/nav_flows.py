@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -96,7 +97,9 @@ def _upsert_flow(
     case_ids: list[str] | None = None,
 ) -> NavFlow:
     existing = db.scalar(
-        select(NavFlow).where(NavFlow.project_id == project_id, NavFlow.flow_key == flow_key)
+        select(NavFlow)
+        .where(NavFlow.project_id == project_id, NavFlow.flow_key == flow_key)
+        .execution_options(include_removed_screens=True)
     )
     payload = {
         "from_screen_id": from_screen_id,
@@ -353,11 +356,12 @@ def rebuild_nav_flows_from_latest_figma(
     """Re-parse the project's latest archived Figma JSON and rebuild resolved/unresolved nav edges."""
     from app.models import FigmaVersion
     from app.services.figma_api_parse import normalize_any_figma_json
+    from app.services.figma_ingest import primary_version_clause
 
     versions = list(
         db.scalars(
             select(FigmaVersion)
-            .where(FigmaVersion.project_id == project_id)
+            .where(FigmaVersion.project_id == project_id, primary_version_clause())
             .order_by(FigmaVersion.fetched_at.desc(), FigmaVersion.id.desc())
         ).all()
     )
@@ -394,7 +398,14 @@ def rebuild_nav_flows_from_latest_figma(
 NAV_V2_PREFIX = "figma.nav."
 _NAV_ROLES = {"button", "link", "tab", "gesture_region", "list_item"}
 _ROLE_TOKENS = {"btn", "button", "link", "cta", "tab", "item", "txt", "input", "toggle", "region", "swipe"}
-_EVIDENCE_ORDER = ("figma_reaction", "documentation_connector", "documentation_map_row", "tid_name_match", "approved_kb_rule")
+_EVIDENCE_ORDER = (
+    "figma_reaction",
+    "documentation_connector",
+    "documentation_map_row",
+    "visual_navigation_route",
+    "tid_name_match",
+    "approved_kb_rule",
+)
 
 
 def _tokens(text: str | None) -> list[str]:
@@ -417,7 +428,60 @@ class _ScreenIndex:
     def __init__(self, screens: list[Screen]) -> None:
         self.screens = screens
         self.by_node = {str(s.figma_node_id): s for s in screens if s.figma_node_id}
+        self.by_code = {str(s.screen_code).strip().lower(): s for s in screens if s.screen_code}
         self.tokens = {s.id: _tokens(s.name or s.screen_code) for s in screens}
+        self.bounds: dict[int, dict[str, float]] = {}
+        for s in screens:
+            fp = _loads_dict(s.fingerprint)
+            raw_b = fp.get("bounds")
+            if isinstance(raw_b, dict):
+                try:
+                    self.bounds[s.id] = {
+                        "x": float(raw_b["x"]),
+                        "y": float(raw_b["y"]),
+                        "width": float(raw_b.get("width") or 0.0),
+                        "height": float(raw_b.get("height") or 0.0),
+                    }
+                except (KeyError, TypeError, ValueError):
+                    pass
+
+    def by_point(self, pt: dict[str, Any] | None, *, max_distance: float = 220.0) -> tuple[Screen | None, str, list[int]]:
+        """Resolve a canvas point to a unique nearby/containing screen bounding box."""
+        if not isinstance(pt, dict) or not self.bounds:
+            return None, "no_bounds", []
+        try:
+            px, py = float(pt["x"]), float(pt["y"])
+        except (KeyError, TypeError, ValueError):
+            return None, "invalid_point", []
+        scored: list[tuple[float, Screen]] = []
+        for s in self.screens:
+            box = self.bounds.get(s.id)
+            if not box:
+                continue
+            dx = max(box["x"] - px, 0.0, px - (box["x"] + box["width"]))
+            dy = max(box["y"] - py, 0.0, py - (box["y"] + box["height"]))
+            dist = (dx * dx + dy * dy) ** 0.5
+            if dist <= max_distance:
+                scored.append((dist, s))
+        if not scored:
+            return None, "out_of_range", []
+        scored.sort(key=lambda item: item[0])
+        if len(scored) == 1:
+            return scored[0][1], "bounds_proximity", [scored[0][1].id]
+        # Require a clear margin over the runner-up so ambiguous points are never guessed.
+        if scored[1][0] - scored[0][0] >= 25.0:
+            return scored[0][1], "bounds_proximity", [scored[0][1].id]
+        return None, "bounds_ambiguous", [s.id for _, s in scored[:4]]
+
+    def by_hint(self, hint: str | None) -> tuple[Screen | None, str, list[int]]:
+        """Resolve an explicit screen code or exact screen name hint without guessing."""
+        if not hint:
+            return None, "missing", []
+        low = hint.strip().lower()
+        if low in self.by_code:
+            hit = self.by_code[low]
+            return hit, "screen_code_exact", [hit.id]
+        return self.by_name(hint)
 
     def by_name(self, target: str | None, title: str | None = None) -> tuple[Screen | None, str, list[int]]:
         """Return (screen, match_rule, candidate_ids). Exact or unique token-subset only."""
@@ -453,6 +517,7 @@ def resolve_navigation(screens: list[Screen], connections: list[dict[str, Any]])
     unresolved with candidates; nothing is guessed.
     """
     idx = _ScreenIndex(screens)
+    screens_by_id = {s.id: s for s in screens}
     edges: list[dict[str, Any]] = []
     unresolved: list[dict[str, Any]] = []
     map_node_screen: dict[str, tuple[Screen | None, str, list[int], dict[str, Any]]] = {}
@@ -488,9 +553,11 @@ def resolve_navigation(screens: list[Screen], connections: list[dict[str, Any]])
             action_type = (conn.get("action") or {}).get("type")
             trigger = {
                 "type": (conn.get("trigger") or {}).get("type") if isinstance(conn.get("trigger"), dict) else conn.get("trigger"),
+                "timeout": (conn.get("trigger") or {}).get("timeout") if isinstance(conn.get("trigger"), dict) else None,
                 "locatorId": conn.get("sourceLocatorId"),
                 "nodeId": conn.get("sourceNodeId"),
                 "name": conn.get("sourceName"),
+                "direction": conn.get("direction"),
             }
             if src and dst and src.id != dst.id:
                 _add_edge(
@@ -500,18 +567,28 @@ def resolve_navigation(screens: list[Screen], connections: list[dict[str, Any]])
                     confidence="high",
                     trigger=trigger,
                     navigation=nav,
-                    overlay=nav == "OVERLAY",
+                    transition=conn.get("transition"),
+                    direction=conn.get("direction"),
+                    duration=conn.get("duration"),
+                    overlay=bool(conn.get("overlay")) or nav == "OVERLAY",
                     conditional=bool(conn.get("conditional")),
+                    condition=conn.get("condition"),
                     source_ref=conn.get("id"),
                 )
-            elif action_type in {"BACK", "CLOSE"}:
+            elif action_type == "SET_VARIABLE" or nav == "CHANGE_TO" or conn.get("stateChange"):
+                # Component state change within a screen — not an unresolved cross-screen navigation flow.
+                continue
+            elif action_type in {"BACK", "CLOSE"} or nav in {"BACK", "CLOSE", "CLOSE_OVERLAY"}:
                 unresolved.append(
                     {
                         "source_ref": conn.get("id"),
                         "evidence": "figma_reaction",
                         "from_screen_id": src.id if src else None,
+                        "source_screen_name": src.name if src else None,
                         "trigger": trigger,
-                        "reason": f"{action_type} action returns to the previous screen; destination depends on history",
+                        "navigation": nav or action_type,
+                        "reason": f"{nav or action_type} action returns to the previous screen or closes overlay; destination depends on history",
+                        "resolution_status": "history_dependent",
                         "candidates": [],
                     }
                 )
@@ -521,8 +598,17 @@ def resolve_navigation(screens: list[Screen], connections: list[dict[str, Any]])
                         "source_ref": conn.get("id"),
                         "evidence": "figma_reaction",
                         "from_screen_id": src.id if src else None,
+                        "source_screen_name": src.name if src else None,
                         "trigger": trigger,
-                        "reason": "Reaction destination is not a known screen",
+                        "navigation": nav or action_type,
+                        "reason": (
+                            f"Reaction destination node '{conn.get('destinationNodeId')}' is outside the imported screen set"
+                            if conn.get("destinationNodeId")
+                            else "Reaction has no destination screen in Figma"
+                        ),
+                        "resolution_status": (
+                            "missing_destination_screen" if conn.get("destinationNodeId") else "missing_destination"
+                        ),
                         "destination_node_id": conn.get("destinationNodeId"),
                         "candidates": [],
                     }
@@ -631,8 +717,131 @@ def resolve_navigation(screens: list[Screen], connections: list[dict[str, Any]])
                             "candidates": sorted(set((src_cands if src is None else []) + (dst_cands if dst is None else []))),
                         }
                     )
+        elif kind == "visual_navigation_route":
+            geom = conn.get("geometry") if isinstance(conn.get("geometry"), dict) else {}
+            start_pt = geom.get("startPoint")
+            end_pt = geom.get("endPoint")
+            src_hint = conn.get("sourceHint")
+            dst_hint = conn.get("destinationHint")
+
+            src, src_rule, src_cands = idx.by_point(start_pt)
+            if src is None and src_hint:
+                h_src, h_rule, h_cands = idx.by_hint(src_hint)
+                if h_src is not None:
+                    src, src_rule, src_cands = h_src, h_rule, h_cands
+                else:
+                    src_cands = sorted(set(src_cands + h_cands))
+
+            dst, dst_rule, dst_cands = idx.by_point(end_pt)
+            if dst is None and dst_hint:
+                h_dst, h_rule, h_cands = idx.by_hint(dst_hint)
+                if h_dst is not None:
+                    dst, dst_rule, dst_cands = h_dst, h_rule, h_cands
+                else:
+                    dst_cands = sorted(set(dst_cands + h_cands))
+
+            route_meta = {
+                "connector_node_id": conn.get("connectorNodeId"),
+                "connector_name": conn.get("connectorName"),
+                "label_node_id": conn.get("labelNodeId"),
+                "label_text": conn.get("labelText"),
+                "container_node_id": conn.get("containerNodeId"),
+                "container_name": conn.get("containerName"),
+                "direction": conn.get("direction"),
+                "geometry": geom,
+                "source_hint": src_hint,
+                "destination_hint": dst_hint,
+            }
+            trigger = {
+                "type": None,
+                "label": conn.get("labelText") or conn.get("connectorName"),
+                "label_node_id": conn.get("labelNodeId"),
+                "connector_node_id": conn.get("connectorNodeId"),
+                "direction": conn.get("direction"),
+            }
+            if src and dst and src.id != dst.id:
+                existing_pairs = {
+                    (e["from_screen_id"], e["to_screen_id"])
+                    for e in edges
+                    if e.get("evidence") in {"figma_reaction", "visual_navigation_route"}
+                }
+                if (src.id, dst.id) in existing_pairs:
+                    # Native prototype reaction or earlier visual route already covers this transition.
+                    continue
+                # Guard against false weak-proximity bindings when label doesn't match and destination screen is missing
+                if src_rule == "bounds_proximity" and dst_rule == "bounds_proximity" and not (conn.get("labelText") or conn.get("connectorName")):
+                    continue
+                conf = "high" if {src_rule, dst_rule} <= {"bounds_proximity", "screen_code_exact"} else "medium"
+                _add_edge(
+                    src,
+                    dst,
+                    evidence="visual_navigation_route",
+                    confidence=conf,
+                    supplementary=True,
+                    match_rules=[src_rule, dst_rule],
+                    trigger=trigger,
+                    source_ref=conn.get("id"),
+                    **route_meta,
+                )
+            else:
+                # Skip unresolved visual route if a figma_reaction already covers the transition
+                # (either as an unresolved reaction with the same label from the same source,
+                # OR as a resolved figma_reaction from any candidate source to the destination / matching label).
+                lbl_norm = (conn.get("labelText") or conn.get("connectorName") or "").strip().lower()
+                cand_sources = set(src_cands) | ({src.id} if src else set())
+                already_covered_by_reaction = False
+                if dst is not None and cand_sources:
+                    already_covered_by_reaction = any(
+                        e.get("evidence") == "figma_reaction"
+                        and e.get("to_screen_id") == dst.id
+                        and e.get("from_screen_id") in cand_sources
+                        for e in edges
+                    )
+                if not already_covered_by_reaction and lbl_norm and cand_sources:
+                    already_covered_by_reaction = any(
+                        e.get("evidence") == "figma_reaction"
+                        and e.get("from_screen_id") in cand_sources
+                        and (
+                            lbl_norm in ((e.get("trigger") or {}).get("name") or "").lower()
+                            or lbl_norm in (
+                                (screens_by_id.get(e.get("to_screen_id")).name or "").lower()
+                                if screens_by_id.get(e.get("to_screen_id"))
+                                else ""
+                            )
+                        )
+                        for e in edges
+                    )
+                if already_covered_by_reaction:
+                    continue
+                if src and lbl_norm and any(
+                    u.get("from_screen_id") == src.id
+                    and u.get("evidence") == "figma_reaction"
+                    and lbl_norm in ((u.get("trigger") or {}).get("name") or "").lower()
+                    for u in unresolved
+                ):
+                    continue
+                unresolved.append(
+                    {
+                        "source_ref": conn.get("id"),
+                        "evidence": "visual_navigation_route",
+                        "from_screen_id": src.id if src else None,
+                        "source_screen_name": src.name if src else None,
+                        "to_screen_id": dst.id if dst else None,
+                        "trigger": trigger,
+                        "reason": (
+                            "Visual navigation route has no imported mobile screen frames to bind to"
+                            if not screens
+                            else f"Visual navigation route endpoints could not be unambiguously resolved (src={src_rule}, dst={dst_rule})"
+                        ),
+                        "resolution_status": "unresolved_visual_route",
+                        "candidates": sorted(set((src_cands if src is None else []) + (dst_cands if dst is None else []))),
+                        **route_meta,
+                    }
+                )
         elif kind == "interactive_trigger":
             if conn.get("role") not in _NAV_ROLES:
+                continue
+            if (conn.get("sourceName") or "").strip().lower() in {"buttons", "button group", "actions"}:
                 continue
             src = idx.by_node.get(str(conn.get("sourceScreenId") or ""))
             locator_id = conn.get("locatorId")
@@ -675,16 +884,32 @@ def resolve_navigation(screens: list[Screen], connections: list[dict[str, Any]])
                         source_ref=conn.get("id"),
                     )
                 else:
-                    unresolved.append(
-                        {
-                            "source_ref": conn.get("id"),
-                            "evidence": "tid_trigger",
-                            "from_screen_id": src.id if src else None,
-                            "trigger": trigger,
-                            "reason": "Trigger has no Figma prototype destination; target screen must be clarified",
-                            "candidates": [],
-                        }
-                    )
+                    # Do not pollute nav_flows with fake unresolved navigation flows for unwired UI controls
+                    # that have no Figma prototype reaction or visual route; track as unwired metadata only.
+                    continue
+
+    # Deduplicate unresolved figma_reaction rows by (from_screen_id, nodeId, trigger_type, destination_node_id)
+    # and drop dest=None ghosts when a concrete destination_node_id exists for the same trigger node.
+    rx_with_dest = {
+        (u.get("from_screen_id"), (u.get("trigger") or {}).get("nodeId"), (u.get("trigger") or {}).get("type"))
+        for u in unresolved
+        if u.get("evidence") == "figma_reaction" and u.get("destination_node_id")
+    }
+    deduped_unresolved: list[dict[str, Any]] = []
+    seen_unres: set[tuple[Any, ...]] = set()
+    for u in unresolved:
+        if u.get("evidence") == "figma_reaction":
+            tk = (u.get("from_screen_id"), (u.get("trigger") or {}).get("nodeId"), (u.get("trigger") or {}).get("type"))
+            if not u.get("destination_node_id") and tk in rx_with_dest:
+                continue
+            sig = (*tk, u.get("destination_node_id"))
+        else:
+            sig = (u.get("evidence"), u.get("from_screen_id"), u.get("source_ref"))
+        if sig in seen_unres:
+            continue
+        seen_unres.add(sig)
+        deduped_unresolved.append(u)
+    unresolved = deduped_unresolved
 
     # Same edge from multiple sources: keep strongest evidence first, preserve alternates.
     edges.sort(key=lambda e: (_EVIDENCE_ORDER.index(e["evidence"]), e["from_screen_id"], e["to_screen_id"]))
@@ -724,8 +949,25 @@ def rebuild_figma_nav_flows(db: Session, project_id: int, export: dict[str, Any]
     User clarifications (``figma.nav.clarified.*``) are preserved across rebuilds.
     """
     connections = list(((export.get("applicationFlow") or {}).get("connections") or []))
-    screens = list(db.scalars(select(Screen).where(Screen.project_id == project_id)).all())
+    screens = list(
+        db.scalars(
+            select(Screen).where(Screen.project_id == project_id).execution_options(include_removed_screens=True)
+        ).all()
+    )
     resolved = resolve_navigation(screens, connections)
+    removed_ids = {s.id for s in screens if s.removed_at is not None}
+    if removed_ids:
+        resolved["edges"] = [
+            e for e in resolved["edges"] if e["from_screen_id"] not in removed_ids and e["to_screen_id"] not in removed_ids
+        ]
+        resolved["unresolved"] = [u for u in resolved["unresolved"] if u.get("from_screen_id") not in removed_ids]
+        resolved["summary"] = {
+            **resolved["summary"],
+            "resolved_edges": len(resolved["edges"]),
+            "unresolved": len(resolved["unresolved"]),
+        }
+    scoped = bool(export.get("_portal_scope_node_id"))
+    # Scoped fetches must never supersede links belonging to other pages/screens.
     existing = {r.flow_key: r for r in list_nav_flows(db, project_id)}
     clarified_refs = {
         _loads_dict(r.steps_json).get("clarifies")
@@ -733,6 +975,30 @@ def rebuild_figma_nav_flows(db: Session, project_id: int, export: dict[str, Any]
         if k.startswith(NAV_V2_PREFIX + "clarified.")
     }
     written: set[str] = set()
+    # Persist Figma flowStartingPoints so NAV-PATH-001 automatically detects the launch screen.
+    screens_by_node = {str(s.figma_node_id): s for s in screens if s.figma_node_id and s.removed_at is None}
+    for conn in connections:
+        if conn.get("kind") != "flow_starting_point":
+            continue
+        src = screens_by_node.get(str(conn.get("sourceScreenId") or ""))
+        if not src:
+            continue
+        fsp_key = f"{NAV_V2_PREFIX}flow_starting_point.{_short_hash(src.figma_node_id)}"
+        _upsert_flow(
+            db,
+            project_id,
+            fsp_key,
+            steps={
+                "kind": "flow_starting_point",
+                "name": conn.get("name"),
+                "schema_source": conn.get("schemaSource") or "flowStartingPoints",
+                "screen_code": src.screen_code,
+                "screen_name": src.name,
+            },
+            from_screen_id=src.id,
+            to_screen_id=None,
+        )
+        written.add(fsp_key)
     for edge in resolved["edges"]:
         key = f"{NAV_V2_PREFIX}edge.{edge['from_code']}->{edge['to_code']}.{edge['evidence']}.{_short_hash(edge.get('source_ref'))}"
         steps = {"kind": "resolved_edge", "resolution": "auto", **{k: v for k, v in edge.items() if k not in {"from_screen_id", "to_screen_id"}}}
@@ -749,8 +1015,17 @@ def rebuild_figma_nav_flows(db: Session, project_id: int, export: dict[str, Any]
         _upsert_flow(db, project_id, key, steps=steps, from_screen_id=item.get("from_screen_id"), to_screen_id=None)
         written.add(key)
     superseded = 0
+    scoped_screen_ids = {
+        screens_by_node[str(s.get("id"))].id
+        for s in ((export.get("analysis") or {}).get("screens") or [])
+        if isinstance(s, dict) and str(s.get("id") or "") in screens_by_node
+    }
     for key, row in existing.items():
         if key in written or key.startswith(NAV_V2_PREFIX + "clarified."):
+            continue
+        # For scoped fetches, supersede stale/duplicate auto-derived rows belonging to screens
+        # in the current scoped export, while leaving other pages/screens untouched.
+        if scoped and row.from_screen_id is not None and row.from_screen_id not in scoped_screen_ids:
             continue
         is_figma_legacy = key.startswith("figma.") and not key.startswith(NAV_V2_PREFIX)
         is_stale_v2 = key.startswith(NAV_V2_PREFIX)
@@ -766,6 +1041,64 @@ def rebuild_figma_nav_flows(db: Session, project_id: int, export: dict[str, Any]
             f"{resolved['summary']['unresolved']} unresolved (clarification required)"
         ),
         "missing": False,
+    }
+
+
+def re_resolve_visual_navigation_routes(db: Session, project_id: int) -> dict[str, Any]:
+    """Merge previously imported visual navigation routes with newly imported screens (multi-node import)."""
+    existing_rows = list_nav_flows(db, project_id)
+    visual_conns: list[dict[str, Any]] = []
+    source_rows_by_ref: dict[str, NavFlow] = {}
+    for row in existing_rows:
+        payload = _loads_dict(row.steps_json)
+        if payload.get("superseded_by"):
+            continue
+        if payload.get("evidence") != "visual_navigation_route":
+            continue
+        if payload.get("kind") != "unresolved":
+            continue
+        ref = str(payload.get("source_ref") or row.flow_key)
+        source_rows_by_ref[ref] = row
+        visual_conns.append(
+            {
+                "id": ref,
+                "kind": "visual_navigation_route",
+                "connectorNodeId": payload.get("connector_node_id"),
+                "connectorName": payload.get("connector_name"),
+                "labelNodeId": payload.get("label_node_id"),
+                "labelText": payload.get("label_text"),
+                "containerNodeId": payload.get("container_node_id"),
+                "containerName": payload.get("container_name"),
+                "direction": payload.get("direction"),
+                "geometry": payload.get("geometry") or {},
+                "sourceHint": payload.get("source_hint"),
+                "destinationHint": payload.get("destination_hint"),
+            }
+        )
+    if not visual_conns:
+        return {"checked": 0, "newly_resolved": 0, "still_unresolved": 0}
+
+    screens = list(db.scalars(select(Screen).where(Screen.project_id == project_id)).all())
+    resolved = resolve_navigation(screens, visual_conns)
+    newly_resolved = 0
+    for edge in resolved["edges"]:
+        key = f"{NAV_V2_PREFIX}edge.{edge['from_code']}->{edge['to_code']}.{edge['evidence']}.{_short_hash(edge.get('source_ref'))}"
+        steps = {
+            "kind": "resolved_edge",
+            "resolution": "auto_merged_multi_node",
+            **{k: v for k, v in edge.items() if k not in {"from_screen_id", "to_screen_id"}},
+        }
+        _upsert_flow(db, project_id, key, steps=steps, from_screen_id=edge["from_screen_id"], to_screen_id=edge["to_screen_id"])
+        old_row = source_rows_by_ref.get(str(edge.get("source_ref") or ""))
+        if old_row is not None:
+            _mark_superseded(old_row, key)
+        newly_resolved += 1
+    if newly_resolved:
+        db.commit()
+    return {
+        "checked": len(visual_conns),
+        "newly_resolved": newly_resolved,
+        "still_unresolved": len(resolved["unresolved"]),
     }
 
 
@@ -1042,15 +1375,143 @@ def action_label_from_steps_json(raw: str | None) -> str | None:
     return None
 
 
+def _clean_human_action_label(payload: dict[str, Any]) -> str | None:
+    trigger = payload.get("trigger") if isinstance(payload.get("trigger"), dict) else {}
+    for candidate in (
+        trigger.get("label"),
+        payload.get("label_text"),
+        trigger.get("name"),
+        payload.get("connector_name"),
+        payload.get("action"),
+    ):
+        txt = str(candidate or "").strip()
+        if not txt:
+            continue
+        cleaned = re.sub(r"^prototype\s*[·:\-/]\s*", "", txt, flags=re.IGNORECASE).strip()
+        if cleaned and not cleaned.startswith("figma.nav."):
+            return cleaned
+    return None
+
+
+def _is_redundant_unresolved_flow(
+    flow: NavFlow,
+    payload: dict[str, Any],
+    edges: list[dict[str, Any]],
+    screens_by_id: dict[int, Screen],
+) -> tuple[bool, str | None]:
+    """Deterministically detect unresolved flow rows already covered by an explicit resolved edge."""
+    # 1. Unresolved row whose flow_key was already clarified into a resolved edge
+    for e in edges:
+        if e.get("trigger_locator") and e.get("trigger_locator") == flow.flow_key:
+            return True, f"nav_flow:{e['id']}:clarified"
+
+    # 2. Unresolved visual_navigation_route already covered by a native figma_reaction edge
+    evidence = str(payload.get("evidence") or payload.get("kind") or "").lower()
+    if evidence == "visual_navigation_route":
+        cands = {int(c) for c in (payload.get("candidates") or []) if str(c).isdigit()}
+        if flow.from_screen_id is not None:
+            cands.add(flow.from_screen_id)
+        dst_id = flow.to_screen_id or payload.get("to_screen_id")
+        lbl_norm = (_clean_human_action_label(payload) or "").lower()
+        for e in edges:
+            if e.get("evidence") != "figma_reaction":
+                continue
+            if cands and e.get("from_screen_id") not in cands:
+                continue
+            if dst_id is not None and e.get("to_screen_id") == dst_id:
+                return True, f"nav_flow:{e['id']}:figma_reaction"
+            dst_sc = screens_by_id.get(e.get("to_screen_id"))
+            dst_name = (dst_sc.name or "").lower() if dst_sc else ""
+            act_name = str(e.get("action") or "").lower()
+            if lbl_norm and len(lbl_norm) >= 4 and (lbl_norm in dst_name or lbl_norm in act_name):
+                return True, f"nav_flow:{e['id']}:figma_reaction"
+    return False, None
+
+
+def reconcile_redundant_navigation_flows(db: Session, project_id: int) -> dict[str, Any]:
+    """Persist superseded_by on stale unresolved nav_flows already covered by explicit Figma/QA edges."""
+    flows = list_nav_flows(db, project_id)
+    screens_by_id = {
+        s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
+    }
+    edges: list[dict[str, Any]] = []
+    for flow in flows:
+        payload = _loads_dict(flow.steps_json)
+        if payload.get("superseded_by"):
+            continue
+        if flow.from_screen_id is not None and flow.to_screen_id is not None:
+            trigger = payload.get("trigger") if isinstance(payload.get("trigger"), dict) else {}
+            edges.append(
+                {
+                    "id": flow.id,
+                    "flow_key": flow.flow_key,
+                    "from_screen_id": flow.from_screen_id,
+                    "to_screen_id": flow.to_screen_id,
+                    "evidence": payload.get("evidence"),
+                    "trigger_locator": trigger.get("locatorId"),
+                    "action": action_label_from_steps_json(flow.steps_json)
+                    or trigger.get("label")
+                    or trigger.get("name"),
+                }
+            )
+    superseded_ids: list[int] = []
+    for flow in flows:
+        payload = _loads_dict(flow.steps_json)
+        if payload.get("superseded_by"):
+            continue
+        if flow.from_screen_id is not None and flow.to_screen_id is not None:
+            # Also supersede supplementary proximity-bound visual_navigation_route edges whose
+            # destination & label are already covered by an authoritative native figma_reaction edge
+            # (prevents a wrong bounds-proximity source from hijacking shortest launch-to-target paths).
+            if str(payload.get("evidence") or "").lower() == "visual_navigation_route":
+                lbl_norm = (_clean_human_action_label(payload) or "").lower()
+                dst_sc = screens_by_id.get(flow.to_screen_id)
+                dst_name = (dst_sc.name or "").lower() if dst_sc else ""
+                covering = next(
+                    (
+                        e
+                        for e in edges
+                        if e.get("id") != flow.id
+                        and e.get("evidence") == "figma_reaction"
+                        and e.get("to_screen_id") == flow.to_screen_id
+                        and (
+                            e.get("from_screen_id") == flow.from_screen_id
+                            or (lbl_norm and len(lbl_norm) >= 4 and lbl_norm in dst_name)
+                        )
+                    ),
+                    None,
+                )
+                if covering is not None:
+                    payload["superseded_by"] = f"nav_flow:{covering['id']}:figma_reaction"
+                    payload["resolution"] = "superseded_by_figma_reaction"
+                    flow.steps_json = json.dumps(payload, ensure_ascii=False)
+                    superseded_ids.append(flow.id)
+            continue
+        is_red, reason = _is_redundant_unresolved_flow(flow, payload, edges, screens_by_id)
+        if is_red and reason:
+            payload["superseded_by"] = reason
+            payload["resolution"] = "clarified" if reason.endswith(":clarified") else "superseded_by_figma_reaction"
+            flow.steps_json = json.dumps(payload, ensure_ascii=False)
+            superseded_ids.append(flow.id)
+    if superseded_ids:
+        db.commit()
+    return {"project_id": project_id, "superseded_count": len(superseded_ids), "superseded_flow_ids": superseded_ids}
+
+
 def build_nav_flow_graph(db: Session, project_id: int) -> dict[str, Any]:
     """Directed graph from nav_flows + screens only (edges require both screen endpoints).
 
     Unresolved connections (missing source/dest) are listed for clarification — never invented.
+    Redundant visual routes or already-clarified placeholders covered by explicit resolved edges
+    are deterministically excluded.
     """
     flows = list_nav_flows(db, project_id)
+    screens_by_id = {
+        s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
+    }
     screen_ids: set[int] = set()
     edges: list[dict[str, Any]] = []
-    unresolved: list[dict[str, Any]] = []
+    pending_unresolved: list[tuple[NavFlow, dict[str, Any]]] = []
     superseded = 0
     clarified = 0
     for flow in flows:
@@ -1076,25 +1537,44 @@ def build_nav_flow_graph(db: Session, project_id: int) -> dict[str, Any]:
                     "to_screen_id": flow.to_screen_id,
                     "action": action_label_from_steps_json(flow.steps_json)
                     or trigger.get("label")
+                    or trigger.get("name")
                     or trigger.get("locatorId"),
                     "evidence": payload.get("evidence"),
                     "confidence": payload.get("confidence"),
                     "trigger_locator": trigger.get("locatorId"),
+                    "trigger_type": trigger.get("type"),
                     "path_name": path_meta.get("name"),
                     "path_index": path_meta.get("index"),
                 }
             )
             continue
+        pending_unresolved.append((flow, payload))
+
+    unresolved: list[dict[str, Any]] = []
+    for flow, payload in pending_unresolved:
+        is_red, reason = _is_redundant_unresolved_flow(flow, payload, edges, screens_by_id)
+        if is_red:
+            if reason and reason.endswith(":clarified"):
+                clarified += 1
+            else:
+                superseded += 1
+            continue
         kind = payload.get("kind")
-        locator_id = payload.get("locatorId") or (payload.get("trigger") or {}).get("locatorId")
+        trigger = payload.get("trigger") if isinstance(payload.get("trigger"), dict) else {}
+        locator_id = payload.get("locatorId") or trigger.get("locatorId")
+        eff_to = flow.to_screen_id if flow.to_screen_id is not None else payload.get("to_screen_id")
         unresolved.append(
             {
                 "id": flow.id,
                 "flow_key": flow.flow_key,
                 "from_screen_id": flow.from_screen_id,
-                "to_screen_id": flow.to_screen_id,
+                "to_screen_id": eff_to,
                 "kind": payload.get("evidence") or kind,
                 "locator_id": locator_id,
+                "action_label": _clean_human_action_label(payload),
+                "trigger_type": trigger.get("type"),
+                "direction": trigger.get("direction") or payload.get("direction"),
+                "connector_name": payload.get("connector_name"),
                 "candidates": payload.get("candidates") or [],
                 "map_nodes": payload.get("map_nodes"),
                 "clarification_required": True,
@@ -1155,9 +1635,11 @@ def build_navigation_diagnostics(db: Session, project_id: int) -> dict[str, Any]
     unresolved = graph.get("unresolved_connections") or []
 
     # Read latest cached/ingested Figma summary if available for raw interaction diagnostics
+    from app.services.figma_ingest import primary_version_clause
+
     latest_ver = db.scalar(
         select(FigmaVersion)
-        .where(FigmaVersion.project_id == project_id)
+        .where(FigmaVersion.project_id == project_id, primary_version_clause())
         .order_by(FigmaVersion.id.desc())
         .limit(1)
     )

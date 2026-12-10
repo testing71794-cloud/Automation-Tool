@@ -77,27 +77,11 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
         or 0
     )
 
-    cases_with_locators = (
-        db.scalar(
-            select(func.count(func.distinct(Locator.case_id))).where(
-                Locator.project_id == pid,
-                Locator.case_id.is_not(None),
-                Locator.case_id != "",
-            )
-        )
-        or 0
-    )
-    locators_verified_cases = (
-        db.scalar(
-            select(func.count(func.distinct(Locator.case_id))).where(
-                Locator.project_id == pid,
-                Locator.verification_status == "verified",
-                Locator.case_id.is_not(None),
-                Locator.case_id != "",
-            )
-        )
-        or 0
-    )
+    from app.services.locator_coverage import build_locator_coverage
+
+    _loc_cov = build_locator_coverage(db, pid, platform=platform)
+    cases_with_locators = int(_loc_cov.get("cases_with_locators", 0))
+    locators_verified_cases = int(_loc_cov.get("cases_with_verified_locators", 0))
 
     figma_screens = db.scalar(select(func.count()).select_from(Screen).where(Screen.project_id == pid)) or 0
     figma_elements = (
@@ -178,7 +162,14 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
     )
     from app.services.script_readiness import compute_script_readiness
 
-    script_readiness_counts = {"Draft": 0, "Blocked": 0, "Ready for Execution": 0, "Runtime Verified": 0}
+    script_readiness_counts = {
+        "Design Ready / Pending Runtime Validation": 0,
+        "Pending Developer ID Implementation": 0,
+        "Draft": 0,
+        "Blocked": 0,
+        "Ready for Execution": 0,
+        "Runtime Verified": 0,
+    }
     for sr in script_rows:
         st_val = compute_script_readiness(db, sr).value
         script_readiness_counts[st_val] = script_readiness_counts.get(st_val, 0) + 1

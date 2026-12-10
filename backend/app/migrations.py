@@ -23,7 +23,7 @@ from app.database import Base
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 15
 
 # Parents before children so the rebuilt FK targets exist when children are created.
 PROJECT_SCOPED_TABLES = [
@@ -52,6 +52,8 @@ ORCHESTRATION_TABLES = ["orchestration_jobs"]
 AUTH_TABLES = ["roles", "users", "project_memberships"]
 
 WORKER_TABLES = ["workers", "worker_devices"]
+
+DEVICE_CAPTURE_TABLES = ["device_captures", "device_captured_elements"]
 
 DEPLOYMENT_TABLES = ["deployment_gate_approvals"]
 
@@ -98,6 +100,7 @@ PERFORMANCE_INDEXES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("ix_locator_evidence_project_locator", "locator_evidence", ("project_id", "locator_id")),
     ("ix_qa_clarifications_project_status", "qa_clarifications", ("project_id", "status")),
     ("ix_execution_plans_project_created", "execution_plans", ("project_id", "created_at")),
+    ("ix_screens_project_hierarchy", "screens", ("project_id", "module_name", "flow_order", "screen_order")),
 )
 
 
@@ -133,6 +136,27 @@ OPTIONAL_SCREEN_ID_COLUMNS = (
 OPTIONAL_PROJECT_FIGMA_COLUMNS = (
     ("projects", "figma_file_url", "TEXT"),
     ("projects", "figma_file_key", "VARCHAR(256)"),
+    ("screens", "removed_at", "TIMESTAMP"),
+    ("screens", "removed_by", "VARCHAR(320)"),
+    ("screens", "removed_reason", "TEXT"),
+    ("elements", "screen_removed", "BOOLEAN"),
+    ("locators", "screen_removed", "BOOLEAN"),
+    ("nav_flows", "screen_removed", "BOOLEAN"),
+    ("test_cases", "sequence_index", "INTEGER"),
+    ("test_cases", "sequence_source", "VARCHAR(64)"),
+    ("test_cases", "sequence_status", "VARCHAR(32)"),
+    ("screens", "module_name", "VARCHAR(256)"),
+    ("screens", "module_node_id", "VARCHAR(128)"),
+    ("screens", "flow_name", "VARCHAR(256)"),
+    ("screens", "flow_node_id", "VARCHAR(128)"),
+    ("screens", "flow_order", "INTEGER"),
+    ("screens", "screen_order", "INTEGER"),
+    ("screens", "design_notes", "TEXT"),
+    ("locators", "review_status", "VARCHAR(32)"),
+    ("locators", "review_replacement_id", "VARCHAR(256)"),
+    ("locators", "review_notes", "TEXT"),
+    ("locators", "reviewed_by", "VARCHAR(320)"),
+    ("locators", "reviewed_at", "TIMESTAMP"),
 )
 
 
@@ -648,6 +672,49 @@ def ensure_knowledge_schema(engine: Engine) -> dict[str, object]:
             conn.execute("ROLLBACK")
             raise
         log.warning("Knowledge migration complete: %s", result)
+        return result
+    finally:
+        conn.isolation_level = previous_isolation
+        proxied.close()
+
+
+def ensure_device_capture_schema(engine: Engine) -> dict[str, object]:
+    """Schema v14 (additive): device-captured screens + elements (QA-approved locator fallback)."""
+    if not _is_sqlite(engine):
+        return _ensure_non_sqlite_additive(engine, tables=DEVICE_CAPTURE_TABLES)
+    proxied = engine.raw_connection()
+    conn: sqlite3.Connection = proxied.driver_connection  # type: ignore[assignment]
+    previous_isolation = conn.isolation_level
+    result: dict[str, object] = {"created_tables": [], "backup": None}
+    try:
+        if not _table_exists(conn, "projects"):
+            return result
+        missing = [name for name in DEVICE_CAPTURE_TABLES if not _table_exists(conn, name)]
+        if not missing:
+            return result
+        backup = _backup(conn, engine.url.database, "pre-device-capture")
+        result["backup"] = str(backup) if backup else None
+        log.warning("Device-capture migration: backup written to %s", backup)
+        conn.isolation_level = None
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for name in missing:
+                table = Base.metadata.tables[name]
+                conn.execute(str(CreateTable(table).compile(dialect=engine.dialect)))
+                for index in table.indexes:
+                    conn.execute(str(CreateIndex(index).compile(dialect=engine.dialect)))
+                result["created_tables"].append(name)  # type: ignore[union-attr]
+            if int(conn.execute("PRAGMA user_version").fetchone()[0]) < SCHEMA_VERSION:
+                conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError(f"Foreign key violations after device-capture migration: {violations[:10]}")
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        log.warning("Device-capture migration complete: %s", result)
         return result
     finally:
         conn.isolation_level = previous_isolation

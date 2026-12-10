@@ -9,10 +9,12 @@ import hashlib
 import json
 import logging
 import re
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 import httpx
 from sqlalchemy import select
@@ -21,7 +23,7 @@ from sqlalchemy.orm import Session
 from app.config import DATA_DIR, settings
 from app.models import AppConfig, FigmaVersion, Project
 from app.services.figma_api_parse import normalize_figma_rest_file, rebuild_export_from_legacy_flat
-from app.services.figma_fetch_strategy import fetch_file_via_incremental_nodes, meta_path_for
+from app.services.figma_fetch_strategy import fetch_figma_document, meta_path_for, fetch_selected_node
 from app.services.figma_rate_limit import (
     FigmaHttpClient,
     file_fetch_lock,
@@ -39,6 +41,75 @@ FIGMA_URL_RE = re.compile(
 )
 TOKEN_CONFIG_KEY = "figma_access_token"
 TOKEN_SAVED_AT_KEY = "figma_token_saved_at"
+ACCOUNT_ID_KEY = "figma_account_id"
+ACCOUNT_EMAIL_KEY = "figma_account_email"
+ACCOUNT_HANDLE_KEY = "figma_account_handle"
+ACCOUNT_CHECKED_AT_KEY = "figma_account_checked_at"
+
+# Thread-safe in-memory real-time progress per project_id for GET /api/figma/fetch/progress.
+_FETCH_PROGRESS_LOCK = threading.Lock()
+_FETCH_PROGRESS: dict[int, dict[str, Any]] = {}
+
+
+def set_fetch_progress(
+    project_id: int,
+    *,
+    status: str,
+    stage: str,
+    label: str,
+    percent: int,
+    detail: str | None = None,
+    file_key: str | None = None,
+    scope_node_id: str | None = None,
+    bytes_received: int | None = None,
+    started_at: float | None = None,
+) -> dict[str, Any]:
+    now = time.time()
+    with _FETCH_PROGRESS_LOCK:
+        prev = _FETCH_PROGRESS.get(project_id) or {}
+        eff_started = started_at if started_at is not None else (prev.get("_started_ts") if status == "running" else now)
+        if eff_started is None:
+            eff_started = now
+        entry = {
+            "project_id": project_id,
+            "status": status,  # idle | running | completed | warning | rate_limited | failed
+            "stage": stage,
+            "label": label,
+            "detail": detail,
+            "percent": max(0, min(100, int(percent))),
+            "file_key": file_key if file_key is not None else prev.get("file_key"),
+            "scope_node_id": scope_node_id if scope_node_id is not None else prev.get("scope_node_id"),
+            "bytes_received": bytes_received if bytes_received is not None else prev.get("bytes_received"),
+            "elapsed_ms": int(max(0.0, (now - float(eff_started)) * 1000)),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "_started_ts": eff_started,
+        }
+        _FETCH_PROGRESS[project_id] = entry
+        return {k: v for k, v in entry.items() if not k.startswith("_")}
+
+
+def get_fetch_progress(project_id: int) -> dict[str, Any]:
+    with _FETCH_PROGRESS_LOCK:
+        entry = _FETCH_PROGRESS.get(project_id)
+        if not entry:
+            return {
+                "project_id": project_id,
+                "status": "idle",
+                "stage": "idle",
+                "label": "Idle",
+                "detail": None,
+                "percent": 0,
+                "file_key": None,
+                "scope_node_id": None,
+                "bytes_received": None,
+                "elapsed_ms": 0,
+                "updated_at": None,
+            }
+        now = time.time()
+        out = {k: v for k, v in entry.items() if not k.startswith("_")}
+        if entry.get("status") == "running" and entry.get("_started_ts"):
+            out["elapsed_ms"] = int(max(0.0, (now - float(entry["_started_ts"])) * 1000))
+        return out
 TOKEN_VALIDITY_DAYS = 90
 FIGMA_API_BASE = "https://api.figma.com/v1"
 
@@ -99,6 +170,56 @@ def _delete_config_key(db: Session, project_id: int, key: str) -> None:
         db.delete(row)
 
 
+def _clear_cached_figma_account(db: Session, project_id: int) -> None:
+    for key in (ACCOUNT_ID_KEY, ACCOUNT_EMAIL_KEY, ACCOUNT_HANDLE_KEY, ACCOUNT_CHECKED_AT_KEY):
+        _delete_config_key(db, project_id, key)
+
+
+def _store_figma_account(db: Session, project_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    """Persist non-secret /v1/me fields for UI (never stores the token)."""
+    account_id = str(payload.get("id") or "").strip() or None
+    email = str(payload.get("email") or "").strip() or None
+    handle = str(payload.get("handle") or "").strip() or None
+    checked_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    if account_id:
+        _upsert_config_value(db, project_id, ACCOUNT_ID_KEY, account_id)
+    else:
+        _delete_config_key(db, project_id, ACCOUNT_ID_KEY)
+    if email:
+        _upsert_config_value(db, project_id, ACCOUNT_EMAIL_KEY, email)
+    else:
+        _delete_config_key(db, project_id, ACCOUNT_EMAIL_KEY)
+    if handle:
+        _upsert_config_value(db, project_id, ACCOUNT_HANDLE_KEY, handle)
+    else:
+        _delete_config_key(db, project_id, ACCOUNT_HANDLE_KEY)
+    _upsert_config_value(db, project_id, ACCOUNT_CHECKED_AT_KEY, checked_at)
+    db.commit()
+    return {
+        "id": account_id,
+        "email": email,
+        "handle": handle,
+        "checked_at": checked_at,
+    }
+
+
+def cached_figma_account(db: Session | None, project_id: int | None) -> dict[str, Any] | None:
+    if db is None or project_id is None:
+        return None
+    email = _get_config_value(db, project_id, ACCOUNT_EMAIL_KEY)
+    handle = _get_config_value(db, project_id, ACCOUNT_HANDLE_KEY)
+    account_id = _get_config_value(db, project_id, ACCOUNT_ID_KEY)
+    checked_at = _get_config_value(db, project_id, ACCOUNT_CHECKED_AT_KEY)
+    if not any((email, handle, account_id)):
+        return None
+    return {
+        "id": account_id,
+        "email": email,
+        "handle": handle,
+        "checked_at": checked_at,
+    }
+
+
 def parse_figma_file_key(url_or_key: str | None) -> str | None:
     if not url_or_key:
         return None
@@ -151,6 +272,7 @@ def figma_connection_status(
     """Dry token/expiry validation; optional GET /v1/me (no file JSON download)."""
     status = token_status(db, project_id)
     rl = rate_limit_state(db, project_id)
+    account = cached_figma_account(db, project_id)
     base: dict[str, Any] = {
         "configured": bool(status.get("configured")),
         "expired": bool(status.get("expired")),
@@ -163,6 +285,7 @@ def figma_connection_status(
         "message": status.get("hint"),
         "ping_mode": "me" if ping else "dry",
         "rate_limit": rl,
+        "account": account,
         "fetch_strategy": "incremental_nodes",
     }
     if not status.get("configured"):
@@ -191,13 +314,33 @@ def figma_connection_status(
         with httpx.Client(timeout=12.0) as client:
             resp = client.get(f"{FIGMA_API_BASE}/me", headers={"X-Figma-Token": token})
         if resp.status_code == 200:
-            return {**base, "ok": True, "message": "Figma API reachable (GET /v1/me OK).", "http_status": 200}
+            # /me uses a separate endpoint and does not prove file quota recovered.
+            me: dict[str, Any] = {}
+            try:
+                raw = resp.json()
+                if isinstance(raw, dict):
+                    me = raw
+            except Exception:
+                me = {}
+            account = _store_figma_account(db, project_id, me)
+            label = account.get("email") or account.get("handle") or account.get("id") or "unknown"
+            return {
+                **base,
+                "ok": True,
+                "message": f"Figma API reachable (GET /v1/me OK) · account {label}.",
+                "http_status": 200,
+                "account": account,
+                "rate_limit": rate_limit_state(db, project_id),
+            }
         if resp.status_code in (401, 403):
+            _clear_cached_figma_account(db, project_id)
+            db.commit()
             return {
                 **base,
                 "ok": False,
                 "message": "Figma rejected the token (unauthorized).",
                 "http_status": resp.status_code,
+                "account": None,
             }
         return {
             **base,
@@ -208,7 +351,6 @@ def figma_connection_status(
     except httpx.HTTPError as exc:
         log.warning("figma_connection_ping_failed", extra={"error": type(exc).__name__})
         return {**base, "ok": False, "message": f"Could not reach Figma API: {type(exc).__name__}"}
-
 
 def token_status(db: Session | None = None, project_id: int | None = None) -> dict[str, Any]:
     """Token presence + masked preview + 90-day expiry metadata. Never returns full token."""
@@ -305,9 +447,17 @@ def update_project_figma_config(
     elif project.figma_file_url and not project.figma_file_key:
         project.figma_file_key = parse_figma_file_key(project.figma_file_url)
 
+    prior_effective_token = resolve_figma_token(db, project.id)
     if clear_token:
         _delete_config_key(db, project.id, TOKEN_CONFIG_KEY)
         _delete_config_key(db, project.id, TOKEN_SAVED_AT_KEY)
+        _clear_cached_figma_account(db, project.id)
+        # Old account's cached 429 window must not block a replacement token.
+        from app.services.figma_rate_limit import clear_rate_limit_block
+
+        db.flush()
+        if prior_effective_token != resolve_figma_token(db, project.id):
+            clear_rate_limit_block(db, project.id, credentials_changed=True)
     elif figma_access_token is not None:
         value = figma_access_token.strip()
         if value:
@@ -319,11 +469,18 @@ def update_project_figma_config(
                 TOKEN_SAVED_AT_KEY,
                 datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             )
+            # Account cache is stale until the next /v1/me ping.
+            _clear_cached_figma_account(db, project.id)
+            # New token (often a different Figma account) gets a fresh rate-limit budget.
+            from app.services.figma_rate_limit import clear_rate_limit_block
+
+            db.flush()
+            if prior_effective_token != resolve_figma_token(db, project.id):
+                clear_rate_limit_block(db, project.id, credentials_changed=True)
 
     db.commit()
     db.refresh(project)
     return project
-
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -356,7 +513,11 @@ def _archive_normalized_fetch(
     http_status: int,
     response_bytes: int,
     source_note: str,
+    scope_node_id: str | None = None,
 ) -> dict[str, Any]:
+    if scope_node_id:
+        normalized["_portal_scope_node_id"] = scope_node_id
+        source_note = f"supplement:scoped_node:{scope_node_id}"
     screen_count, locator_id_count, reaction_count = _summary_counts(normalized)
     if screen_count <= 0:
         return {
@@ -414,6 +575,7 @@ def _archive_normalized_fetch(
         "mode": "figma_api" if source_note.startswith("fetch:") else "figma_cache",
         "file_key": key,
         "source_hash": source_hash,
+        "scope_node_id": scope_node_id,
         "export_path": str(dest),
         "figma_version_id": version.id,
         "screens": screen_count,
@@ -436,12 +598,13 @@ def _reparse_from_local_cache(
     project: Project,
     *,
     key: str,
+    scope_key: str | None = None,
 ) -> dict[str, Any] | None:
     dest_dir = DATA_DIR / "figma" / project.slug
     if not dest_dir.is_dir():
         return None
 
-    raw_paths = sorted(dest_dir.glob(f"figma_raw_{key}.*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    raw_paths = sorted(dest_dir.glob(f"figma_raw_{scope_key or key}.*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
     for raw_path in raw_paths:
         try:
             raw_bytes = raw_path.read_bytes()
@@ -460,9 +623,10 @@ def _reparse_from_local_cache(
             http_status=200,
             response_bytes=len(raw_bytes),
             source_note="fetch:figma_raw_cache",
+            scope_node_id=api_payload.get("_portal_scope_node_id"),
         )
 
-    legacy_paths = sorted(dest_dir.glob(f"figma_api_{key}.*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    legacy_paths = sorted(dest_dir.glob(f"figma_api_{key}.*.json") if not scope_key or scope_key == key else [], key=lambda p: p.stat().st_mtime, reverse=True)
     for legacy_path in legacy_paths:
         try:
             legacy = json.loads(legacy_path.read_text(encoding="utf-8"))
@@ -513,8 +677,9 @@ def _serve_cached_fetch(
     data_source: str,
     message_prefix: str,
     rate_limit: dict[str, Any] | None = None,
+    scope_key: str | None = None,
 ) -> dict[str, Any] | None:
-    cached = _reparse_from_local_cache(db, project, key=key)
+    cached = _reparse_from_local_cache(db, project, key=key, scope_key=scope_key)
     if cached and cached.get("ok"):
         cached["rate_limited_live_fetch"] = data_source == "cache"
         cached["message"] = f"{message_prefix} ({cached.get('screens')} screens)."
@@ -536,7 +701,10 @@ def fetch_figma_file(
     Without a token, returns a clear non-secret message and does not raise for missing auth
     so callers can fall back to ingest-from-export.
     """
-    key = file_key or parse_figma_file_key(file_url) or project.figma_file_key
+    url_key = parse_figma_file_key(file_url)
+    if file_key and url_key and file_key != url_key:
+        return {"ok": False, "mode": "blocked", "message": "Figma URL and file key disagree."}
+    key = file_key or url_key or project.figma_file_key
     if not key and file_url:
         key = parse_figma_file_key(file_url)
     if not key and project.figma_file_url:
@@ -562,6 +730,20 @@ def fetch_figma_file(
             "token": token_status(db, project.id),
         }
 
+    if not re.fullmatch(r"[A-Za-z0-9]{10,128}", key):
+        return {"ok": False, "mode": "blocked", "message": "Invalid Figma file key."}
+    scope_url = file_url if file_url is not None else project.figma_file_url
+    node_id = None
+    if scope_url and parse_figma_file_key(scope_url) == key:
+        raw_node = parse_qs(urlparse(scope_url).query).get("node-id", [None])[0]
+        if raw_node:
+            if not re.fullmatch(r"\d+[:-]\d+", raw_node):
+                return {"ok": False, "mode": "blocked", "message": "Invalid selected Figma node ID."}
+            node_id = raw_node.replace("-", ":")
+            if node_id in {"0:0", "0:1"}:
+                node_id = None
+    # Selected-node caches are isolated from full-file caches and from other credentials.
+    scope_key = key + ("_node_" + node_id.replace(":", "-") + "_" + hashlib.sha256(token.encode()).hexdigest()[:16] if node_id else "")
     if persist_config:
         if file_url:
             project.figma_file_url = file_url.strip() or project.figma_file_url
@@ -569,12 +751,34 @@ def fetch_figma_file(
         db.commit()
         db.refresh(project)
 
+    started_ts = time.time()
+    set_fetch_progress(
+        project.id,
+        status="running",
+        stage="validating",
+        label="Validating Figma URL, token & rate-limit state…",
+        percent=10,
+        file_key=key,
+        scope_node_id=node_id,
+        bytes_received=0,
+        started_at=started_ts,
+    )
     blocked, rl_state = is_live_fetch_blocked(db, project.id, force_live=force_live_fetch)
     if blocked:
+        set_fetch_progress(
+            project.id,
+            status="running",
+            stage="cache",
+            label="Rate-limit window active; checking cached Figma snapshot…",
+            percent=65,
+            file_key=key,
+            scope_node_id=node_id,
+        )
         served = _serve_cached_fetch(
             db,
             project,
             key=key,
+            scope_key=scope_key,
             data_source="cache",
             message_prefix="Figma live fetch blocked until rate-limit window ends; served cache",
             rate_limit=rl_state,
@@ -588,8 +792,7 @@ def fetch_figma_file(
                 "mode": "rate_limited",
                 "file_key": key,
                 "message": (
-                    f"Figma API rate-limited until {until}. Use cache ingest or pass force_live_fetch "
-                    "only when the window has passed."
+                    f"Figma API rate-limited until {until}. Use cache or JSON import; retry only when the provider window has passed."
                 ),
                 "http_status": 429,
                 "token": {"configured": True, "source": token_status(db, project.id).get("source")},
@@ -600,15 +803,48 @@ def fetch_figma_file(
 
     lock = file_fetch_lock(key)
     with lock:
+        # Recheck after waiting for another fetch, which may have received a 429.
+        blocked_again, state_again = is_live_fetch_blocked(db, project.id, force_live=force_live_fetch)
+        if blocked_again:
+            served = _serve_cached_fetch(db, project, key=key, scope_key=scope_key, data_source="cache",
+                message_prefix="Figma provider cooldown active; served matching cache", rate_limit=state_again)
+            return served or _attach_fetch_context({"ok": False, "mode": "rate_limited", "file_key": key,
+                "http_status": 429, "message": "Figma provider cooldown active; use JSON import or retry after expiry."},
+                data_source="blocked", rate_limit=state_again)
         try:
             http = FigmaHttpClient(token)
-            assembled, progress, outcome = fetch_file_via_incremental_nodes(
+            if node_id:
+                set_fetch_progress(
+                    project.id,
+                    status="running",
+                    stage="downloading",
+                    label=f"Downloading selected Figma node {node_id}…",
+                    percent=30,
+                    file_key=key,
+                    scope_node_id=node_id,
+                )
+                assembled, progress, outcome = fetch_selected_node(
+                    http, file_key=key, node_id=node_id, project_slug=project.slug,
+                    scope_key=scope_key, data_dir=DATA_DIR, db=db, project_id=project.id,
+                    force_live_fetch=force_live_fetch)
+            else:
+                set_fetch_progress(
+                    project.id,
+                    status="running",
+                    stage="downloading",
+                    label=f"Downloading Figma file {key}…",
+                    percent=30,
+                    file_key=key,
+                    scope_node_id=None,
+                )
+                assembled, progress, outcome = fetch_figma_document(
                 http,
                 file_key=key,
                 project_slug=project.slug,
                 data_dir=DATA_DIR,
                 db=db,
                 project_id=project.id,
+                force_live_fetch=force_live_fetch,
             )
         except httpx.HTTPError as exc:
             log.warning("Figma incremental fetch failed file_key=%s: %s", key, type(exc).__name__)
@@ -616,6 +852,7 @@ def fetch_figma_file(
                 db,
                 project,
                 key=key,
+                scope_key=scope_key,
                 data_source="cache",
                 message_prefix="Figma request failed; served cache",
                 rate_limit=rate_limit_state(db, project.id),
@@ -630,10 +867,13 @@ def fetch_figma_file(
                 "token": {"configured": True, "source": token_status(db, project.id).get("source")},
             }
         except RuntimeError as exc:
+            if re.search(r"HTTP (401|403|404)\b|Selected Figma node not returned|Select an application screen", str(exc)):
+                return {"ok": False, "mode": "api_error", "file_key": key, "message": str(exc)}
             served = _serve_cached_fetch(
                 db,
                 project,
                 key=key,
+                scope_key=scope_key,
                 data_source="cache",
                 message_prefix=str(exc) + "; served cache",
                 rate_limit=rate_limit_state(db, project.id),
@@ -654,13 +894,17 @@ def fetch_figma_file(
                 db,
                 project,
                 key=key,
+                scope_key=scope_key,
                 data_source="cache",
                 message_prefix="Figma rate-limited during incremental fetch; served cache",
                 rate_limit=rl_now,
             )
             if served:
                 return _attach_fetch_context(served, data_source="cache", rate_limit=rl_now, progress=progress)
-            retry = rl_now.get("seconds_remaining")
+            figma_until = rl_now.get("figma_suggested_until")
+            upgrade = rl_now.get("upgrade_link")
+            account = cached_figma_account(db, project.id)
+            acct = (account or {}).get("email") or (account or {}).get("handle") or "current Figma account"
             return _attach_fetch_context(
                 {
                     "ok": False,
@@ -668,18 +912,32 @@ def fetch_figma_file(
                     "file_key": key,
                     "http_status": 429,
                     "message": (
-                        "Figma API rate limit exceeded during incremental fetch."
-                        + (f" Retry after ~{retry}s." if retry else "")
+                        f"Figma provider rate limit reached for {acct} "
+                        f"(plan {rl_now.get('plan_tier') or 'unknown'}, seat type "
+                        f"{rl_now.get('rate_limit_type') or 'unknown'}). "
+                        "Provider budgets depend on the owning plan and seat — this portal uses "
+                        "one scoped node GET or full-file GET + cache. Serve cache / Ingest JSON, or upgrade seat. "
+                        "Docs: https://developers.figma.com/docs/rest-api/rate-limits/"
+                        + (f" · Retry-After until {figma_until}" if figma_until else "")
+                        + (f" · Upgrade: {upgrade}" if upgrade else "")
                     ),
                     "token": {"configured": True, "source": token_status(db, project.id).get("source")},
+                    "account": account,
+                    "upgrade_link": upgrade,
                 },
                 data_source="rate_limited",
                 rate_limit=rl_now,
                 progress=progress,
             )
 
+        if outcome == "live_shallow":
+            return _attach_fetch_context({
+                "ok": False, "mode": "partial_snapshot", "file_key": key,
+                "message": "Figma returned an incomplete snapshot; existing project data has not been superseded. Use a complete export or retry after the cooldown.",
+            }, data_source="blocked", rate_limit=rl_now, progress=progress)
+
         if outcome == "not_modified" or assembled is None:
-            meta = load_file_meta(meta_path_for(project.slug, key, DATA_DIR))
+            meta = load_file_meta(meta_path_for(project.slug, scope_key, DATA_DIR))
             raw_path_text = meta.get("assembled_raw_path")
             if raw_path_text:
                 raw_path = Path(str(raw_path_text))
@@ -690,6 +948,7 @@ def fetch_figma_file(
                     db,
                     project,
                     key=key,
+                    scope_key=scope_key,
                     data_source="cache",
                     message_prefix="Figma file unchanged; served cache",
                     rate_limit=rl_now,
@@ -700,18 +959,46 @@ def fetch_figma_file(
         assert assembled is not None
         raw = json.dumps(assembled, ensure_ascii=False).encode("utf-8")
         source_hash = _sha256_bytes(raw)
+        set_fetch_progress(
+            project.id,
+            status="running",
+            stage="parsing",
+            label="Parsing screens, elements, annotations & navigation routes…",
+            percent=65,
+            file_key=key,
+            scope_node_id=node_id,
+            bytes_received=len(raw),
+        )
         dest_dir = DATA_DIR / "figma" / project.slug
         dest_dir.mkdir(parents=True, exist_ok=True)
-        raw_dest = dest_dir / f"figma_raw_{key}.{source_hash[:12]}.json"
+        raw_dest = dest_dir / f"figma_raw_{scope_key}.{source_hash[:12]}.json"
         if not raw_dest.exists():
             raw_dest.write_bytes(raw)
 
-        meta_file = meta_path_for(project.slug, key, DATA_DIR)
+        meta_file = meta_path_for(project.slug, scope_key, DATA_DIR)
         meta = load_file_meta(meta_file)
         meta["assembled_raw_path"] = str(raw_dest)
         save_file_meta(meta_file, meta)
 
         normalized = normalize_figma_api_file(assembled, file_key=key)
+        scope_validation = normalized.get("scopeValidation") or (
+            (normalized.get("applicationFlow") or {}).get("summary") or {}
+        ).get("scopeValidation")
+        note = (
+            "fetch:figma_shallow_fallback"
+            if outcome == "live_shallow"
+            else "fetch:figma_incremental"
+        )
+        set_fetch_progress(
+            project.id,
+            status="running",
+            stage="archiving",
+            label="Archiving normalized Figma snapshot…",
+            percent=78,
+            file_key=key,
+            scope_node_id=node_id,
+            bytes_received=len(raw),
+        )
         result = _archive_normalized_fetch(
             db,
             project,
@@ -721,7 +1008,26 @@ def fetch_figma_file(
             version_hint=str(assembled.get("version") or ""),
             http_status=200,
             response_bytes=len(raw),
-            source_note="fetch:figma_incremental",
+            source_note=note,
+            scope_node_id=node_id,
         )
-        data_src = "cache" if outcome == "not_modified" else "live"
+        if isinstance(scope_validation, dict):
+            result["scope_validation"] = scope_validation
+            if scope_validation.get("status") == "navigation_only_scope":
+                result["mode"] = "navigation_only_scope"
+                result["message"] = scope_validation.get("warning") or result.get("message")
+        if outcome == "live_shallow" and result.get("ok"):
+            screens_n = result.get("screens")
+            result["message"] = (
+                f"{result.get('message') or 'Figma shallow inventory saved'} "
+                f"· Starter /nodes quota hit mid-fetch; kept depth-2 screen inventory"
+                f"{f' ({screens_n} screens)' if screens_n is not None else ''}. "
+                "Re-Fetch later or Ingest a full JSON export for deep elements/locators."
+            )
+            result["mode"] = "live_shallow"
+        data_src = (
+            "cache"
+            if outcome == "not_modified"
+            else ("live_shallow" if outcome == "live_shallow" else "live")
+        )
         return _attach_fetch_context(result, data_source=data_src, rate_limit=rl_now, progress=progress)

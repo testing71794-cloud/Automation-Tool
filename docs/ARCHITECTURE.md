@@ -10,11 +10,11 @@ Local-first **Intelligent Mobile Automation Portal** — React/Vite UI (`:5173`)
 | API | `backend/app/api/routes.py`, `auth/permissions.py` | `/api` prefix + strict RBAC route allowlist |
 | Services | `backend/app/services/*` | Workflow orchestration, locator management, semantic script gen, `script_execution_adapter.py` + **protected** `executor.py` |
 | Runtime automation | `backend/app/automation/*` | Session, **nav.py** (DFD), helpers (**protected**) |
-| Data | `data/portal.db`, `data/suite_build/`, `data/uploads/`, `data/dfd/<slug>/` | SQLite active (SCHEMA_VERSION=12, +5 DFD/AI tables, WAL + `busy_timeout=15000`, composite indexes, PostgreSQL-compatible DDL & migrations) |
+| Data | `data/portal.db`, `data/suite_build/`, `data/uploads/`, `data/dfd/<slug>/` | SQLite active (SCHEMA_VERSION=15, Module/Flow/Screen hierarchy + Automation ID review columns, WAL + `busy_timeout=15000`, composite indexes, PostgreSQL-compatible DDL & migrations) |
 
 ## Workflow data flow
 
-**Figma REST:** incremental `depth=1/2` + batched `/nodes` (not full-file GET); per-token spacing, `Retry-After` persistence, single-flight per `file_key`, version/ETag cache under `data/figma/<slug>/`.
+**Figma REST (`figma_api_parse.py` v4, `figma_hierarchy.py`):** Supports both full canvas / selected-node (`GET /v1/files/:key/nodes` with `force_live_fetch` cache bypass) and Starter-safe single-file fetches under `data/figma/<slug>/`. Recursively extracts `Project → Module → Flow → Screen/State → Element → Automation ID` hierarchy (preserving `module_name`, `module_node_id`, `flow_name`, `flow_node_id`, `flow_order`, `screen_order`, `design_notes`), excludes hidden/obsolete and decorative `Section Header` frames, unwraps screen card chrome, reconciles misclassified container screens safely (`figma_ingest.py`), and exposes `GET /api/figma/hierarchy` + `/api/locators/automation-id-review*` (`FigmaHierarchyTree.tsx`, `AutomationIdReviewPanel.tsx`).
 
 ```text
 Figma ingest → screens/elements → figma_extracted locators (repo sync)

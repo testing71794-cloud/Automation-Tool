@@ -1,0 +1,8 @@
+{
+  "portal_api_base": "https://portal.example.invalid/api",
+  "display_name": "QA Lab Windows",
+  "project_ids": [],
+  "adb_path": "C:\\android\\platform-tools\\adb.exe",
+  "appium_url": "http://127.0.0.1:4723",
+  "allow_local_http": false
+}

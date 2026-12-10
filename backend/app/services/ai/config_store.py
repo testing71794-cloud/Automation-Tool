@@ -152,7 +152,7 @@ def module_availability(db: Session, module: str) -> dict[str, Any]:
         return {"module": module, "available": False, "reason": f"AI is disabled for '{AI_MODULES[module]}'"}
     if not cursor_ok and not gemini_ok:
         return {"module": module, "available": False,
-                "reason": "No AI provider configured — add a Cursor API key (or enable Gemini fallback) in Settings → AI Configuration"}
+                "reason": "No AI provider configured — configure a Gemini API key in Settings → AI Configuration (Cursor integration is optional)."}
     return {"module": module, "available": True, "reason": None,
             "providers": [p for p, ok in (("cursor", cursor_ok), ("gemini", gemini_ok)) if ok]}
 

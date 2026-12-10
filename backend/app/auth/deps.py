@@ -21,7 +21,9 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
 
 
 def _project_id_for_request(request: Request, db: Session) -> int | None:
-    raw = request.query_params.get("project_id")
+    # Resource path determines the authorized project. A conflicting query must
+    # never override it or authorize another project's endpoint.
+    raw = request.path_params.get("project_id") or request.query_params.get("project_id")
     if raw:
         try:
             return int(raw)

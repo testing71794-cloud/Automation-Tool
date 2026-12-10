@@ -48,6 +48,21 @@ class ClearModuleDataRequest(BaseModel):
     confirm: str
 
 
+class ScreenRemoveRequest(BaseModel):
+    screen_ids: list[int]
+    reason: str | None = None
+
+
+class ScreenRestoreRequest(BaseModel):
+    screen_ids: list[int]
+
+
+class ScreenDeletePermanentRequest(BaseModel):
+    screen_ids: list[int]
+    confirm: str
+    include_draft_cases: bool = False
+
+
 class TestCaseOut(BaseModel):
     id: int
     project_id: int
@@ -70,6 +85,9 @@ class TestCaseOut(BaseModel):
     serial_no: int | None = None
     dfd_order: int | None = None
     screen_id: int | None = None
+    sequence_index: int | None = None
+    sequence_source: str | None = None
+    sequence_status: str | None = None
     is_e2e_flow: bool = False
     android_status: str
     ios_status: str
@@ -108,6 +126,14 @@ class TestCaseApproveRequest(BaseModel):
     admin_override_nav_path: bool = False
 
 
+class TestCaseDeleteRequest(BaseModel):
+    """Delete test cases by case_id. Drafts by default; approved / executed need explicit flags."""
+
+    case_ids: list[str] = Field(default_factory=list)
+    include_approved: bool = False
+    include_with_results: bool = False
+
+
 class TestCaseGenerateRequest(BaseModel):
     """Generate automation drafts from Screens/Elements + NavFlow.
 
@@ -129,6 +155,7 @@ class TestCaseGenerateRequest(BaseModel):
 
 
 class TestCaseCoverageReport(BaseModel):
+    proposed: list[str] = Field(default_factory=list)
     covered: list[str] = Field(default_factory=list)
     uncovered: list[str] = Field(default_factory=list)
     duplicates: list[str] = Field(default_factory=list)
@@ -141,6 +168,9 @@ class TestCaseCoverageReport(BaseModel):
 
 
 class TestCaseGenerateCandidate(BaseModel):
+    clarification_required: bool | str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    expected_navigation: list[str] = Field(default_factory=list)
     case_id: str
     category: str | None = None
     module: str | None = None
@@ -183,6 +213,8 @@ class TestCaseGenerateResult(BaseModel):
     skipped_gaps_already_covered: int = 0
     coverage_inventory: dict[str, Any] = Field(default_factory=dict)
     coverage_report: TestCaseCoverageReport | dict[str, Any] = Field(default_factory=dict)
+    nav_path: dict[str, Any] | None = None
+    tc_seq: dict[str, Any] | None = None
     message: str = ""
 
 
@@ -228,9 +260,29 @@ class LocatorOut(BaseModel):
     figma_element_node_id: str | None = None
     figma_element_name: str | None = None
     provenance_status: str | None = None
+    review_status: str | None = None
+    review_replacement_id: str | None = None
+    review_notes: str | None = None
+    reviewed_by: str | None = None
+    reviewed_at: datetime | None = None
 
     class Config:
         from_attributes = True
+
+
+class AutomationIdFeedbackItem(BaseModel):
+    locator_id: int
+    decision: str = Field(
+        ...,
+        description="One of: approved | change_requested | removed | needs_clarification",
+    )
+    replacement_id: str | None = None
+    notes: str | None = None
+    create_clarification: bool = False
+
+
+class AutomationIdFeedbackRequest(BaseModel):
+    items: list[AutomationIdFeedbackItem] = Field(default_factory=list)
 
 
 class LocatorDiscoverRequest(BaseModel):
@@ -329,6 +381,12 @@ class ScriptOut(BaseModel):
     updated_at: datetime
     content: str | None = None
     readiness_status: str = "Generated"
+    module: str | None = None
+    case_title: str | None = None
+    sequence_index: int | None = None
+    automation_tag: str | None = None
+    manual_only: bool = False
+    is_stale: bool = False
 
     class Config:
         from_attributes = True
@@ -341,10 +399,21 @@ class ScriptGenerateRequest(BaseModel):
     bulk_all: bool = False
     only_ready: bool = False
     use_page_object_layout: bool = False
+    exclude_manual: bool = False
 
 
 class ScriptUpdateRequest(BaseModel):
     content: str
+
+
+class ExecutionPrepareRequest(BaseModel):
+    scope: str = "selected"  # selected | module | all
+    platform: str = "android"
+    case_ids: list[str] = Field(default_factory=list)
+    script_ids: list[int] = Field(default_factory=list)
+    module: str | None = None
+    auto_generate_missing: bool = True
+    require_approved: bool = True
 
 
 class ExecutionStartRequest(BaseModel):
@@ -364,12 +433,19 @@ class ScriptAdapterStartRequest(BaseModel):
     platform: str = "android"
     case_ids: list[str] = Field(default_factory=list)
     script_ids: list[int] = Field(default_factory=list)
+    module: str | None = None
+    run_all: bool = False
     device_udid: str | None = None
+    device_udids: list[str] = Field(default_factory=list)
     appium_url: str | None = None
+    appium_urls_by_device: dict[str, str] = Field(default_factory=dict)
     app_package: str | None = None
     app_activity: str | None = None
     app_build_path: str | None = None
     bundle_id: str | None = None
+    reset_strategy: str = "clean_run_start"
+    preserve_state_authorized: bool = False
+    auto_generate_scripts: bool = True
     allow_draft: bool = False
     authorize_device: bool = False
 
@@ -616,7 +692,16 @@ class FigmaIngestResult(BaseModel):
     screens_upserted: int
     elements_upserted: int
     nav_flows: dict[str, Any] | None = None
+    classification: dict[str, Any] | None = None
+    figma_readiness: dict[str, Any] | None = None
     message: str
+
+
+class FigmaAccountOut(BaseModel):
+    id: str | None = None
+    email: str | None = None
+    handle: str | None = None
+    checked_at: str | None = None
 
 
 class FigmaConfigOut(BaseModel):
@@ -633,6 +718,9 @@ class FigmaConfigOut(BaseModel):
     token_seconds_remaining: int | None = None
     token_expired: bool = False
     token_validity_days: int = 90
+    account: FigmaAccountOut | None = None
+    rate_limit_limited: bool = False
+    rate_limit_until: str | None = None
 
 
 class FigmaConfigUpdate(BaseModel):
@@ -641,6 +729,7 @@ class FigmaConfigUpdate(BaseModel):
     # Optional project-scoped token (prefer env FIGMA_ACCESS_TOKEN). Never returned.
     figma_access_token: str | None = None
     clear_token: bool = False
+    clear_rate_limit: bool = False
 
 
 class FigmaFetchRequest(BaseModel):
@@ -650,8 +739,11 @@ class FigmaFetchRequest(BaseModel):
     ingest_after_fetch: bool = True
     seed_nav_flows: bool = True
     force_live_fetch: bool = Field(
-        default=False,
-        description="Bypass rate-limit block and attempt live Figma (use sparingly).",
+        default=True,
+        description=(
+            "Bypass the cached portal rate-limit lock and attempt live Figma. "
+            "Default true for explicit Fetch clicks; pipelines may set false."
+        ),
     )
 
 
@@ -710,10 +802,25 @@ class ScreenOut(BaseModel):
     figma_node_id: str
     name: str | None = None
     fingerprint: str | None = None
+    removed_at: datetime | None = None
+    removed_by: str | None = None
+    removed_reason: str | None = None
     created_at: datetime
     updated_at: datetime
     element_count: int | None = None
     locator_count: int | None = None
+    original_name: str | None = None
+    display_name: str | None = None
+    functional_module: str | None = None
+    module_status: str | None = None
+    page_name: str | None = None
+    module_name: str | None = None
+    module_node_id: str | None = None
+    flow_name: str | None = None
+    flow_node_id: str | None = None
+    flow_order: int | None = None
+    screen_order: int | None = None
+    design_notes: str | None = None
 
     class Config:
         from_attributes = True
@@ -1013,7 +1120,7 @@ class WorkerHeartbeatDeviceIn(BaseModel):
 class WorkerHeartbeatRequest(BaseModel):
     status: str = "online"
     capabilities: dict[str, Any] | None = None
-    devices: list[WorkerHeartbeatDeviceIn] = Field(default_factory=list)
+    devices: list[WorkerHeartbeatDeviceIn] | None = None
 
 
 class WorkerDeviceReserveRequest(BaseModel):

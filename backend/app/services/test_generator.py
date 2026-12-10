@@ -21,7 +21,8 @@ from app.services.test_coverage_inventory import (
 )
 
 CASE_PREFIX = "AUTO-UI"
-DEFAULT_CATEGORIES: tuple[str, ...] = CATEGORIES
+# Never generate speculative 'additional' bundles by default; focus on evidence-backed navigation, functional, and UI cases.
+DEFAULT_CATEGORIES: tuple[str, ...] = ("navigation", "functional", "ui")
 
 # Cap additive inserts when dry_run=false and no explicit limit (avoids accidental huge writes).
 DEFAULT_INSERT_LIMIT = 500
@@ -137,18 +138,39 @@ def _norm_title(title: str | None) -> str:
     return re.sub(r"\s+", " ", (title or "").strip().lower())
 
 
+def _screen_label(screen: Screen) -> str:
+    """Stable, human-readable screen label; includes screen_code when it differs from name.
+
+    Duplicate display names (common in Figma exports) must not collapse into one title, or
+    Convert Selected Screens skips every later screen as ``skipped_existing_title``.
+    """
+    name = (screen.name or "").strip()
+    code = (screen.screen_code or "").strip()
+    if name and code and _norm_title(name) != _norm_title(code):
+        return f"{name} [{code}]"
+    return name or code or f"screen:{screen.id}"
+
+
 def _screen_prefix(screen: Screen) -> str:
     code = (screen.screen_code or "").strip().upper()
     return code.split("_", 1)[0] if code else ""
 
 
-def _screen_priority_rank(screen: Screen) -> tuple[int, str, int]:
+def _screen_priority_rank(screen: Screen) -> tuple[int, int, int, str, int]:
+    if screen.flow_order is not None:
+        return (
+            0,
+            int(screen.flow_order),
+            int(screen.screen_order) if screen.screen_order is not None else 9999,
+            (screen.screen_code or ""),
+            screen.id,
+        )
     prefix = _screen_prefix(screen)
     try:
         band = _PRIORITY_PREFIX_ORDER.index(prefix)
     except ValueError:
         band = len(_PRIORITY_PREFIX_ORDER)
-    return (band, (screen.screen_code or ""), screen.id)
+    return (1, band, 0, (screen.screen_code or ""), screen.id)
 
 
 def _fallback_nav_lines(screen: Screen) -> list[str]:
@@ -157,12 +179,27 @@ def _fallback_nav_lines(screen: Screen) -> list[str]:
 
 
 def _apply_nav_path_templates(db: Session, project_id: int, candidates: list[dict[str, Any]]) -> None:
-    """NAV-PATH-001: replace candidate navigation with the confirmed launch-to-target path (or a blocked marker)."""
-    from app.services.navigation_completeness import build_nav_path_context, resolve_screen_nav_path
+    """NAV-PATH-001: replace candidate navigation with the confirmed launch-to-target path (or a blocked marker).
+
+    TC-SEQ-001: candidates are then emitted in navigation-sequence order (screen position along the launch
+    tree; within a screen UI → navigation → functional → additional).
+    """
+    from app.services.navigation_completeness import resolve_screen_nav_path
+    from app.services.test_case_sequence import build_sequence_context
 
     if not candidates:
         return
-    ctx = build_nav_path_context(db, project_id)
+    ctx = build_sequence_context(db, project_id)
+    seq_screens = ctx["sequence"]["screens"]
+    cat_rank = {"ui": 0, "navigation": 1, "functional": 2, "additional": 3}
+    original = {id(c): i for i, c in enumerate(candidates)}
+    candidates.sort(
+        key=lambda c: (
+            (seq_screens.get(c.get("screen_id")) or {}).get("position", 10**6),
+            cat_rank.get(str(c.get("category") or ""), 4),
+            original[id(c)],
+        )
+    )
     cache: dict[Any, dict[str, Any]] = {}
     for cand in candidates:
         sid = cand.get("screen_id")
@@ -188,6 +225,8 @@ def _apply_nav_path_templates(db: Session, project_id: int, candidates: list[dic
             + "; intermediate steps are not assumed",
         ]
         cand["navigation_steps_structured"] = []
+        cand["automation_feasible"] = "No — navigation clarification required"
+        meta["clarification_required"] = True
 
 
 def _automation_feasible_label(
@@ -244,7 +283,19 @@ def parse_structured_test_data(case: TestCase) -> dict[str, Any] | None:
         data = json.loads(raw)
     except json.JSONDecodeError:
         return None
-    return data if isinstance(data, dict) and data.get("category") else data if isinstance(data, dict) and data.get("actions") else None
+    if isinstance(data, dict) and any(
+        k in data
+        for k in (
+            "category",
+            "actions",
+            "assertions",
+            "navigation_path",
+            "navigation_steps_structured",
+            "required_locator_keys",
+        )
+    ):
+        return data
+    return None
 
 
 def _automation_tag_for(feasible: str | None, blocked: str | None) -> str:
@@ -257,17 +308,18 @@ def _automation_tag_for(feasible: str | None, blocked: str | None) -> str:
 
 
 def _screen_module(screen: Screen) -> str:
-    code = (screen.screen_code or "").strip().upper()
-    prefix = code.split("_", 1)[0] if code else ""
-    if prefix in _MODULE_BY_PREFIX:
-        return _MODULE_BY_PREFIX[prefix]
-    name = (screen.name or code or "Generated").strip()
-    # First segment before underscore often encodes the module family.
-    token = name.split("_", 1)[0].strip()
-    return token or "Generated"
+    from app.services.screen_naming import classify_screen_name, read_naming_from_fingerprint
+    stored = read_naming_from_fingerprint(screen.fingerprint)
+    if stored.get("functional_module") and stored.get("module_status") == "confirmed":
+        return str(stored["functional_module"])
+    return str(classify_screen_name(screen.name or screen.screen_code,
+                                    page_name=stored.get("page_name"))["functional_module"])
 
 
 def _is_decorative(el: Element) -> bool:
+    from app.services.figma_locator_sync import extract_exact_figma_locator
+    if extract_exact_figma_locator(el):
+        return False
     et = (el.type or "").strip().lower()
     if et in DECORATIVE_TYPES:
         return True
@@ -369,6 +421,23 @@ def _format_numbered(lines: list[str]) -> str:
     return "\n".join(f"{i}. {line}" for i, line in enumerate(lines, 1))
 
 
+def _real_figma_locator_keys(elements: list[Element]) -> list[str]:
+    """Return ONLY real extracted Figma/developer locator IDs — never fabricate slugified element keys."""
+    from app.services.figma_locator_sync import extract_exact_figma_locator
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for el in elements:
+        exact = extract_exact_figma_locator(el)
+        if not exact:
+            continue
+        key = (el.element_key or exact[1] or "").strip()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out
+
+
 def _locator_key_for(el: Element) -> str:
     key = (el.element_key or "").strip()
     if key.lower().startswith("tid:"):
@@ -427,7 +496,7 @@ def _pick_flow_for_screen(
 
 def _existing_indexes(
     db: Session, project_id: int
-) -> tuple[set[str], set[str], set[int], set[str]]:
+) -> tuple[set[str], set[str], set[int], set[str], dict[int, set[str]]]:
     rows = db.execute(
         select(TestCase.case_id, TestCase.title, TestCase.screen_id, TestCase.scenario).where(
             TestCase.project_id == project_id
@@ -436,13 +505,22 @@ def _existing_indexes(
     case_ids = {str(r[0]) for r in rows if r[0]}
     titles = {_norm_title(r[1]) for r in rows if r[1]}
     scenarios = {_norm_title(r[3]) for r in rows if r[3]}
+    titles_by_screen: dict[int, set[str]] = {}
     # Also index scenario / screen-name style titles for dedupe.
     for r in rows:
         if r[3]:
             titles.add(_norm_title(f"Verify interactive elements on {r[3]}"))
             titles.add(_norm_title(f"Verify all documented elements on {r[3]}"))
+        if r[2] is not None:
+            sid = int(r[2])
+            bucket = titles_by_screen.setdefault(sid, set())
+            if r[1]:
+                bucket.add(_norm_title(r[1]))
+            if r[3]:
+                bucket.add(_norm_title(f"Verify interactive elements on {r[3]}"))
+                bucket.add(_norm_title(f"Verify all documented elements on {r[3]}"))
     screen_ids_covered = {int(r[2]) for r in rows if r[2] is not None}
-    return case_ids, titles, screen_ids_covered, scenarios
+    return case_ids, titles, screen_ids_covered, scenarios, titles_by_screen
 
 
 def _next_auto_seq(existing_ids: set[str]) -> int:
@@ -497,7 +575,7 @@ def build_candidate_for_screen(
             continue
         seen_keys.add(key)
         ranked.append(el)
-    locator_keys = [_locator_key_for(el) for el in ranked[:40]]
+    locator_keys = _real_figma_locator_keys(ranked[:40])
     missing_locators = [k for k in locator_keys if k not in verified_keys]
 
     blocked = _hardware_blocked(screen, actionable, flow)
@@ -618,7 +696,7 @@ def _shared_screen_context(
 ) -> dict[str, Any]:
     actionable = [el for el in elements if _is_actionable(el)]
     blocked = _hardware_blocked(screen, actionable, flow)
-    target = screen.name or screen.screen_code
+    target = _screen_label(screen)
     return {
         "module": _screen_module(screen),
         "flow_id": flow.flow_key if flow else None,
@@ -658,9 +736,16 @@ def build_navigation_candidate(
     )
     target = ctx["target_screen"]
     nav_lines, nav_struct, clarify = resolve_launch_journey(screen, flows, screen_by_id)
+    # NAV-PATH-001: missing/ambiguous launch path → draft marked clarification_required
+    # (never skip the navigation case; never invent intermediate steps).
     if not nav_lines and not nav_struct:
-        return None
-    nav_lines = [*_NAV_PATH_START_STEPS, *(nav_lines or [])[1:]]
+        nav_lines = _fallback_nav_lines(screen)
+        nav_struct = []
+        clarify = clarify or (
+            "No launch→target path in nav_flows graph or DFD steps for this screen."
+        )
+    else:
+        nav_lines = [*_NAV_PATH_START_STEPS, *(nav_lines or [])[1:]]
     exec_lines = [
         f"Confirm arrival on '{target}' ({screen.screen_code})",
         "Verify back navigation returns to the prior screen in the journey when applicable",
@@ -672,7 +757,7 @@ def build_navigation_candidate(
     if ctx["blocked_reason"]:
         readiness = "draft|hardware_blocked"
     actionable = ctx["actionable"]
-    locator_keys = list(dict.fromkeys(_locator_key_for(el) for el in actionable[:40]))
+    locator_keys = _real_figma_locator_keys(actionable[:40])
     inv_ids = [f"navigation:{screen.id}:journey"]
     for f in flows:
         payload = _loads(f.steps_json)
@@ -752,7 +837,7 @@ def build_functional_candidate(
             (el.name or el.element_key or ""),
         ),
     )
-    locator_keys = list(dict.fromkeys(_locator_key_for(el) for el in ranked))
+    locator_keys = _real_figma_locator_keys(ranked)
     missing = [k for k in locator_keys if k not in verified_keys]
     target = ctx["target_screen"]
     nav_lines, nav_struct, _ = resolve_launch_journey(screen, flows, screen_by_id)
@@ -765,49 +850,85 @@ def build_functional_candidate(
     actions: list[dict[str, Any]] = []
     assertions: list[dict[str, Any]] = []
     test_data: dict[str, Any] | None = None
-    for el in ranked:
-        label = (el.name or el.element_key or "element").strip()
-        et = (el.type or "element").strip().lower()
-        key = _locator_key_for(el)
-        if et in {"button", "link", "tab", "navigation", "list_item"}:
-            exec_lines.append(f"Tap '{label}' ({et}) and verify UI response")
-            expected.append(f"'{label}' interaction behaves as documented")
-            actions.append({"kind": "tap", "element_key": el.element_key, "locator_key": key})
-            assertions.append({"kind": "enabled", "locator_key": key})
-        elif et in {"toggle", "checkbox"}:
-            exec_lines.append(f"Toggle '{label}' ({et}) and verify state change")
-            expected.append(f"'{label}' toggles state as documented")
-            actions.append({"kind": "toggle", "element_key": el.element_key, "locator_key": key})
-            assertions.append({"kind": "enabled", "locator_key": key})
-        elif et == "dropdown":
-            exec_lines.append(f"Open dropdown '{label}' and select an option")
-            expected.append(f"Dropdown '{label}' displays selectable options")
-            actions.append({"kind": "select", "element_key": el.element_key, "locator_key": key})
-            assertions.append({"kind": "enabled", "locator_key": key})
-        elif et == "gesture_region":
-            exec_lines.append(f"Swipe on '{label}' gesture region")
-            expected.append(f"Gesture on '{label}' responds as documented")
-            actions.append({"kind": "swipe", "element_key": el.element_key, "locator_key": key, "direction": "left"})
-            assertions.append({"kind": "visible", "locator_key": key})
-        elif et == "input":
-            exec_lines.append(f"Enter sample text into '{label}' and verify acceptance")
-            expected.append(f"Input '{label}' accepts entry")
-            actions.append({"kind": "type", "element_key": el.element_key, "locator_key": key, "sample": "automation@test.example"})
-            assertions.append({"kind": "editable", "locator_key": key})
-            test_data = test_data or {"valid_sample": "automation@test.example", "invalid_sample": "", "boundary_max": "a" * 255}
-        elif et == "validation":
-            exec_lines.append(f"Trigger validation on '{label}' with invalid input when applicable")
-            assertions.append({"kind": "validation_message", "locator_key": key})
-        else:
-            copy = (el.expected_copy or "").strip()
-            if copy:
-                exec_lines.append(f"Assert '{label}' displays expected text '{copy}'")
-                expected.append(f"'{label}' displays '{copy}'")
-                assertions.append({"kind": "text", "locator_key": key, "expected_copy": copy})
+
+    # Prefer source-backed native Figma prototype transitions over speculative grouped heuristics.
+    confirmed_reactions: list[tuple[NavFlow, dict[str, Any], Screen]] = []
+    for f in flows:
+        if f.from_screen_id != screen.id or f.to_screen_id is None:
+            continue
+        st = _loads(f.steps_json)
+        if not isinstance(st, dict) or st.get("superseded_by"):
+            continue
+        if st.get("evidence") not in {"figma_reaction", "visual_navigation_route"}:
+            continue
+        dst = screen_by_id.get(int(f.to_screen_id))
+        if dst is not None and dst.id != screen.id:
+            confirmed_reactions.append((f, st, dst))
+
+    if confirmed_reactions:
+        for f, st, dst in confirmed_reactions:
+            trig = st.get("trigger") if isinstance(st.get("trigger"), dict) else {}
+            ttype = str(trig.get("type") or "").upper()
+            raw_name = (trig.get("name") or trig.get("label") or st.get("connector_name") or "").strip()
+            clean_name = re.sub(r"^prototype\s*[·:\-/]\s*", "", raw_name, flags=re.IGNORECASE).strip()
+            dst_label = _screen_label(dst)
+            if ttype == "AFTER_TIMEOUT":
+                exec_lines.append(f"Wait for automatic transition on '{target}' (Figma after-timeout)")
+                expected.append(f"App automatically navigates from '{target}' to '{dst_label}'")
+            elif ttype in {"DRAG", "ON_DRAG", "SWIPE", "ON_SWIPE"}:
+                direction = (trig.get("direction") or st.get("direction") or "").lower()
+                if not direction and clean_name:
+                    m_dir = re.search(r"\bswipe\s+(left|right|up|down)\b", clean_name, re.IGNORECASE)
+                    direction = m_dir.group(1).lower() if m_dir else ""
+                act_desc = f"Swipe {direction}" if direction else f"Perform gesture '{clean_name or 'drag'}'"
+                exec_lines.append(f"{act_desc} on '{target}'")
+                expected.append(f"App navigates from '{target}' to '{dst_label}'")
             else:
-                exec_lines.append(f"Assert '{label}' ({et}) is visible")
-                expected.append(f"'{label}' is visible")
-                assertions.append({"kind": "visible", "locator_key": key})
+                act_label = clean_name or trig.get("locatorId") or "navigation control"
+                exec_lines.append(f"Trigger '{act_label}' on '{target}' (source: {st.get('evidence')})")
+                expected.append(f"App navigates from '{target}' to '{dst_label}'")
+            actions.append(
+                {
+                    "kind": "verify_figma_transition",
+                    "flow_id": f.id,
+                    "trigger_type": ttype or None,
+                    "trigger_name": clean_name or None,
+                    "destination_screen_id": dst.id,
+                    "destination_screen_code": dst.screen_code,
+                    "evidence": st.get("evidence"),
+                }
+            )
+            assertions.append({"kind": "screen_visible", "screen_code": dst.screen_code})
+    else:
+        from app.services.figma_screen_evidence import (
+            extract_screen_design_evidence,
+            format_test_data_summary,
+        )
+
+        ev = extract_screen_design_evidence(screen, elements)
+        summary_td = format_test_data_summary(ev)
+        if ev.get("is_error_screen") and summary_td.get("expected_validation_message"):
+            val_msg = summary_td["expected_validation_message"]
+            exec_lines.append(f"Verify error state '{target}' displays validation message '{val_msg}'")
+            expected.append(f"Validation message '{val_msg}' is displayed on '{target}'")
+            for rule in summary_td.get("expected_button_states") or []:
+                exec_lines.append(f"Verify button state per Figma design note: {rule}")
+                expected.append(rule)
+            actions.append({"kind": "verify_validation_state", "screen_code": screen.screen_code, "evidence": "figma_screen_elements"})
+            assertions.append({"kind": "validation_message", "expected_copy": val_msg})
+            test_data = summary_td
+        else:
+            controls = ev.get("visible_controls") or []
+            labels = list(dict.fromkeys((c.get("copy") or c.get("name") or "").strip() for c in controls if (c.get("copy") or c.get("name"))))
+            if labels:
+                exec_lines.append(f"Verify documented controls are visible on '{target}': {', '.join(repr(x) for x in labels[:10])}")
+                expected.append(f"Documented controls on '{target}' are visible and match Figma design evidence")
+            else:
+                exec_lines.append(f"Verify documented elements on '{target}' are visible")
+                expected.append(f"'{target}' matches Figma design evidence")
+            actions.append({"kind": "verify_screen_controls", "screen_code": screen.screen_code, "evidence": "figma_screen_elements", "control_count": len(labels)})
+            assertions.append({"kind": "screen_visible", "screen_code": screen.screen_code})
+            test_data = {"verified_controls": labels[:15]} if labels else None
     blocked = ctx["blocked_reason"]
     readiness = "draft|hardware_blocked" if blocked else ("draft|needs_locators" if missing else "draft|locators_verified")
     return {
@@ -897,9 +1018,7 @@ def build_ui_candidate(
     clarify = None
     if clarify_parts:
         clarify = f"Visual/manual checks for: {', '.join(clarify_parts[:8])}"
-    locator_keys = list(
-        dict.fromkeys(_locator_key_for(el) for el in visible if _is_actionable(el))
-    )
+    locator_keys = _real_figma_locator_keys(visible)
     return {
         "case_id": case_id,
         "category": "ui",
@@ -1096,7 +1215,7 @@ def build_additional_candidate(
                 structured_actions.append({"kind": "type", "locator_key": _locator_key_for(inp), "sample": "x" * 255, "boundary": "max_length"})
                 structured_assertions.append({"kind": "editable", "locator_key": _locator_key_for(inp)})
 
-    locator_keys = list(dict.fromkeys(_locator_key_for(el) for el in actionable))
+    locator_keys = _real_figma_locator_keys(actionable)
     return {
         "case_id": case_id,
         "category": "additional",
@@ -1142,23 +1261,40 @@ def _category_covered(
     existing_titles: set[str],
     existing_categories: set[str],
 ) -> bool:
-    target = screen.name or screen.screen_code
-    patterns = {
-        "navigation": {f"navigate to {target}".lower(), f"verify navigation to {target}".lower()},
-        "functional": {
-            f"verify interactive elements on {target}".lower(),
-            f"verify all documented elements on {target}".lower(),
-        },
-        "ui": {f"verify ui presentation on {target}".lower()},
-        "additional": {f"additional coverage on {target}".lower()},
-    }
+    """True when this screen already has a case for ``category`` (inventory id or title).
+
+    Title matching is scoped to this screen's labels only — never treat another screen's
+    same display-name title as coverage for this screen_id.
+    """
     if f"{category}:{screen.id}" in existing_categories:
         return True
-    for p in patterns.get(category, set()):
-        if any(_norm_title(t).startswith(_norm_title(p)) for t in existing_titles):
-            return True
-        if _norm_title(p) in existing_titles:
-            return True
+    labels = {
+        _norm_title(screen.name),
+        _norm_title(screen.screen_code),
+        _norm_title(_screen_label(screen)),
+    }
+    labels.discard("")
+    patterns_by_cat = {
+        "navigation": ("navigate to ", "verify navigation to "),
+        "functional": ("verify interactive elements on ", "verify all documented elements on "),
+        "ui": ("verify ui presentation on ",),
+        "additional": ("additional coverage on ",),
+    }
+    prefixes = patterns_by_cat.get(category, ())
+    for title in existing_titles:
+        nt = _norm_title(title)
+        for prefix in prefixes:
+            if not nt.startswith(prefix):
+                continue
+            rest = nt[len(prefix) :]
+            # Strip trailing " from app launch" / " (kinds…)" suffixes used by builders.
+            for suffix in (" from app launch",):
+                if rest.endswith(suffix):
+                    rest = rest[: -len(suffix)]
+            if "(" in rest and category == "additional":
+                rest = rest.split(" (", 1)[0]
+            if rest in labels or any(rest.startswith(f"{lab} ") or rest == lab for lab in labels):
+                return True
     return False
 
 
@@ -1172,8 +1308,8 @@ def generate_candidates(
     fix_gaps_only: bool = False,
 ) -> dict[str, Any]:
     """Build automation-focused case drafts. Does not write to DB."""
-    existing_ids, existing_titles, screens_with_cases, existing_scenarios = _existing_indexes(
-        db, project_id
+    existing_ids, existing_titles, screens_with_cases, existing_scenarios, titles_by_screen = (
+        _existing_indexes(db, project_id)
     )
     existing_count = len(existing_ids)
     active_categories = [c for c in (categories or list(DEFAULT_CATEGORIES)) if c in CATEGORIES]
@@ -1198,7 +1334,14 @@ def generate_candidates(
     screen_query = select(Screen).where(Screen.project_id == project_id)
     if screen_ids:
         screen_query = screen_query.where(Screen.id.in_(screen_ids))
-    screens = list(db.scalars(screen_query).all())
+    raw_screens = list(db.scalars(screen_query).all())
+    # Guardrail: never generate test cases from navigation-documentation overlays or invalid non-screen frames.
+    from app.services.figma_api_parse import _is_documentation_map_frame, _is_non_screen_frame
+
+    invalid_doc_screens = [
+        s for s in raw_screens if _is_documentation_map_frame(s.name) or _is_non_screen_frame(s.name)
+    ]
+    screens = [s for s in raw_screens if s not in invalid_doc_screens]
     screens.sort(key=_screen_priority_rank)
 
     flows = list(
@@ -1206,6 +1349,36 @@ def generate_candidates(
             select(NavFlow).where(NavFlow.project_id == project_id).order_by(NavFlow.flow_key)
         ).all()
     )
+
+    if not screens:
+        has_visual_routes = any(
+            (_loads(f.steps_json) or {}).get("evidence") == "visual_navigation_route"
+            for f in flows
+            if isinstance(_loads(f.steps_json), dict)
+        )
+        is_nav_only = bool(invalid_doc_screens) or has_visual_routes
+        block_reason = "navigation_only_scope" if is_nav_only else "no_valid_screens"
+        block_msg = (
+            "Test case generation blocked: navigation-only scope; import actual screen frames."
+            if is_nav_only
+            else "Test case generation blocked: no valid mobile application screens imported."
+        )
+        inv = build_coverage_inventory(db, project_id, screen_ids=[])
+        return {
+            "existing_case_count": existing_count,
+            "candidates": [],
+            "candidate_count": 0,
+            "generation_blocked": True,
+            "block_reason": block_reason,
+            "excluded_invalid_screens": len(invalid_doc_screens),
+            "skipped_existing_title": 0,
+            "skipped_existing_screen": 0,
+            "skipped_decorative_only": 0,
+            "skipped_no_elements": 0,
+            "coverage_inventory": inv,
+            "coverage_report": build_coverage_report(inv, []),
+            "message": block_msg,
+        }
     all_ids = {s.id for s in screens} | {f.from_screen_id for f in flows if f.from_screen_id} | {
         f.to_screen_id for f in flows if f.to_screen_id
     }
@@ -1235,7 +1408,8 @@ def generate_candidates(
 
     next_seq = _next_auto_seq(existing_ids)
     proposed_ids = set(existing_ids)
-    proposed_titles: set[str] = set(existing_titles)
+    # Per-screen title keys ("{screen_id}:{norm_title}"); existing coverage uses _category_covered.
+    proposed_titles: set[str] = set()
     candidates: list[dict[str, Any]] = []
     duplicate_titles: list[str] = []
     skipped_title = 0
@@ -1254,7 +1428,7 @@ def generate_candidates(
             continue
 
         actionable = [el for el in elements if _is_actionable(el)]
-        target = screen.name or screen.screen_code
+        target = _screen_label(screen)
 
         flow, sequence = _pick_flow_for_screen(screen, flows, screen_by_id)
         verified = _verified_locator_keys(db, project_id, screen.id)
@@ -1262,8 +1436,13 @@ def generate_candidates(
         for cat in active_categories:
             if limit is not None and len(candidates) >= limit:
                 break
-            if fix_gaps_only and _category_covered(
-                screen, cat, existing_titles=existing_titles, existing_categories=existing_categories
+            # Always gap-fill by screen+category so Convert does not no-op on title collisions
+            # across duplicate Figma display names, and does not re-insert covered categories.
+            if _category_covered(
+                screen,
+                cat,
+                existing_titles=titles_by_screen.get(screen.id, set()),
+                existing_categories=existing_categories,
             ):
                 skipped_gap += 1
                 continue
@@ -1297,19 +1476,24 @@ def generate_candidates(
                 proposed_ids.discard(case_id)
                 continue
             nt = _norm_title(draft.get("title"))
-            if nt in proposed_titles:
+            # Scope title uniqueness per screen so identical display names stay independent.
+            title_key = f"{screen.id}:{nt}"
+            if title_key in proposed_titles:
                 duplicate_titles.append(draft.get("title") or case_id)
                 skipped_title += 1
                 proposed_ids.discard(case_id)
                 continue
             proposed_ids.add(case_id)
-            proposed_titles.add(nt)
+            proposed_titles.add(title_key)
             candidates.append(draft)
 
         if not actionable and not any(c["screen_id"] == screen.id for c in candidates):
             skipped_decorative += 1
 
     _apply_nav_path_templates(db, project_id, candidates)
+    from app.services.generation_evidence import enforce_candidate_evidence
+    for candidate in candidates:
+        enforce_candidate_evidence(candidate)
     coverage_report = build_coverage_report(inventory, candidates, duplicate_titles=duplicate_titles)
     return {
         "existing_case_count": existing_count,
@@ -1438,10 +1622,22 @@ def insert_candidates(
             regenerate_scripts=False,
             actor="test_generator",
         )
+    seq_result: dict[str, Any] | None = None
+    if inserted_ids:
+        from app.services.test_case_sequence import apply_sequence_rule
+
+        seq_result = apply_sequence_rule(
+            db, project_id, create_clarifications=False, case_ids=inserted_ids, actor="test_generator"
+        )
     return {
         "nav_path": (
             {k: nav_path_result[k] for k in ("rule", "after", "corrected_case_ids", "blocked")}
             if nav_path_result
+            else None
+        ),
+        "tc_seq": (
+            {k: seq_result[k] for k in ("rule", "after", "by_sequence_source", "failing_by_gap", "element_verifications_added")}
+            if seq_result
             else None
         ),
         "inserted": len(inserted_ids),
@@ -1480,10 +1676,28 @@ def generate_test_cases(
         "skipped_existing": 0,
         "inserted_case_ids": [],
     }
+    skip_bits = []
+    for key, label in (
+        ("skipped_gaps_already_covered", "already covered"),
+        ("skipped_existing_title", "duplicate title"),
+        ("skipped_no_elements", "no elements"),
+        ("skipped_decorative_only", "decorative only"),
+        ("skipped_existing_screen", "screen already has cases"),
+    ):
+        n = int(built.get(key) or 0)
+        if n:
+            skip_bits.append(f"{label}={n}")
+    skip_note = f" (skipped: {', '.join(skip_bits)})" if skip_bits else ""
+
+    if built.get("generation_blocked"):
+        result["message"] = str(built.get("message") or "Test case generation blocked: invalid screen inventory.")
+        return result
+
     if dry_run:
         result["message"] = (
             f"Dry-run preview: {built['candidate_count']} candidate(s); "
             f"existing cases unchanged ({built['existing_case_count']})"
+            f"{skip_note}"
         )
         return result
 
@@ -1504,6 +1718,7 @@ def generate_test_cases(
         f"Inserted {insert_info['inserted']} new draft case(s); "
         f"skipped_existing={insert_info['skipped_existing']}; "
         f"suite now {result['existing_case_count']} case(s)"
+        f"{skip_note}"
     )
     return result
 
@@ -1529,7 +1744,9 @@ def approve_test_cases(
     from app.services.navigation_completeness import (
         STATUS_BLOCKED,
         STATUS_INCOMPLETE,
+        blocked_reasons,
         build_nav_path_context,
+        ensure_gap_clarifications,
         ensure_launch_screen_clarification,
         validate_case,
     )
@@ -1547,33 +1764,102 @@ def approve_test_cases(
         return {"updated": 0, "status": normalized, "case_ids": [], "message": "No test cases selected"}
 
     rows = list(db.scalars(stmt).all())
+    if not rows:
+        if approve_all_drafts:
+            total = db.query(TestCase).filter(TestCase.project_id == project_id).count()
+            msg = (
+                "No draft test cases to approve — every case is already approved or rejected"
+                if total
+                else "No test cases in this project yet — generate or import test cases first"
+            )
+        else:
+            msg = f"None of the selected test case(s) exist in this project: {', '.join(case_ids or [])}"
+        return {"updated": 0, "status": normalized, "case_ids": [], "message": msg,
+                "nav_path_rejected": [], "nav_path_warnings": []}
     now = datetime.now(timezone.utc) if normalized == "approved" else None
+    created_questions = 0
     updated_ids: list[str] = []
     nav_rejected: list[dict[str, Any]] = []
     nav_warnings: list[dict[str, Any]] = []
-    nav_ctx = build_nav_path_context(db, project_id) if normalized == "approved" and rows else None
+    repair_summary: dict[str, Any] | None = None
+    from app.services import test_case_sequence as tc_seq
+
+    # Automatically repair eligible legacy speculative / incomplete draft cases before approval gates.
+    if normalized == "approved" and rows:
+        from app.services.test_case_repair import repair_project_cases
+
+        repair_summary = repair_project_cases(
+            db,
+            project_id,
+            case_ids=None if approve_all_drafts else [r.case_id for r in rows],
+            split_independent_transitions=True,
+            commit=False,
+            correct_draft_nav=approve_all_drafts,
+        )
+        if repair_summary.get("repaired_count") or repair_summary.get("created_count"):
+            if approve_all_drafts:
+                rows = list(
+                    db.scalars(
+                        select(TestCase).where(
+                            TestCase.project_id == project_id,
+                            (TestCase.approval_status.is_(None)) | (TestCase.approval_status == "draft"),
+                        )
+                    ).all()
+                )
+            else:
+                target_ids = list(dict.fromkeys([*(case_ids or []), *(repair_summary.get("created_case_ids") or [])]))
+                rows = list(
+                    db.scalars(
+                        select(TestCase).where(
+                            TestCase.project_id == project_id,
+                            TestCase.case_id.in_(target_ids),
+                        )
+                    ).all()
+                )
+
+    # TC-SEQ-001 context is a superset of the NAV-PATH-001 context (one build per approval call).
+    nav_ctx = tc_seq.build_sequence_context(db, project_id) if normalized == "approved" and rows else None
     launch_question = ensure_launch_screen_clarification(db, nav_ctx) if nav_ctx is not None else None
     for row in rows:
         if nav_ctx is not None:
+            data = parse_structured_test_data(row) or {}
+            meta = data.get("metadata") or {}
+            if meta.get("generation_evidence") == "unconfirmed_behavior":
+                reason_txt = meta.get("clarification_reason") or "Approved behavior, test data, and expected outcome are required."
+                nav_rejected.append({
+                    "case_id": row.case_id,
+                    "rule": "GEN-EVIDENCE-001",
+                    "nav_path_status": "blocked_by_qa",
+                    "reasons": [reason_txt],
+                    "missing_requirement": reason_txt,
+                    "affected_step": "Execution steps (unconfirmed speculative behavior)",
+                    "evidence_checked": ["Figma screen elements", "Figma prototype reactions", "Approved DFD", "Approved QA clarifications"],
+                    "auto_resolution_reason": "No documented Figma transition or validation evidence matched this speculative draft.",
+                    "blocking_clarification_ids": [],
+                    "related_clarification_ids": [],
+                })
+                continue
             v = validate_case(nav_ctx, row)
             if v["status"] == STATUS_INCOMPLETE or (v["status"] == STATUS_BLOCKED and not admin_override_nav_path):
-                refs = ", ".join(f"QA-{c:04d}" for c in v["blocking_clarification_ids"])
-                reasons = list(v["missing"]) or [
-                    (
-                        "Launch screen not confirmed — answer and approve "
-                        f"{refs or 'the launch-screen question'} on the QA Clarifications page"
-                        if g["gap"] == "launch_screen"
-                        else f"Navigation path blocked by pending QA clarification ({g['gap'].replace('_', ' ')})"
-                        + (f": {refs}" if refs else "")
-                    )
-                    for g in v["blocking_gaps"]
-                ]
+                if v["status"] == STATUS_BLOCKED:
+                    created_questions += len(ensure_gap_clarifications(db, nav_ctx, v, row))
+                reasons = list(v["missing"]) or blocked_reasons(nav_ctx, v)
                 nav_rejected.append(
                     {
                         "case_id": row.case_id,
+                        "rule": "NAV-PATH-001",
                         "nav_path_status": v["status"],
                         "reasons": reasons,
+                        "missing_requirement": reasons[0] if reasons else "Incomplete launch-to-target navigation path",
+                        "affected_step": "Navigation path steps",
+                        "evidence_checked": ["Figma prototype reactions", "Visual navigation routes", "Approved DFD", "Approved QA clarifications"],
+                        "auto_resolution_reason": (
+                            "Pending QA clarification required before path can be confirmed."
+                            if v["status"] == STATUS_BLOCKED
+                            else "Navigation steps did not match the calculated launch-to-target graph path."
+                        ),
                         "blocking_clarification_ids": v["blocking_clarification_ids"],
+                        "related_clarification_ids": v.get("related_clarification_ids", []),
                     }
                 )
                 continue
@@ -1586,18 +1872,65 @@ def approve_test_cases(
                         "blocking_clarification_ids": v["blocking_clarification_ids"],
                     }
                 )
+            sv = tc_seq.validate_sequence_case(nav_ctx, row)
+            if sv["status"] == STATUS_INCOMPLETE or (sv["status"] == STATUS_BLOCKED and not admin_override_nav_path):
+                if sv["status"] == STATUS_BLOCKED:
+                    created_questions += len(tc_seq.ensure_case_clarifications(db, nav_ctx, sv, row))
+                sv_reasons = tc_seq.reasons_for(nav_ctx, sv)
+                nav_rejected.append(
+                    {
+                        "case_id": row.case_id,
+                        "rule": tc_seq.TC_SEQ_RULE_ID,
+                        "nav_path_status": sv["status"],
+                        "reasons": sv_reasons,
+                        "missing_requirement": sv_reasons[0] if sv_reasons else "Sequence or element verification incomplete",
+                        "affected_step": "Element verification / execution sequence",
+                        "evidence_checked": ["Figma navigation graph", "Approved DFD", "Suite-level UI Verification cases"],
+                        "auto_resolution_reason": (
+                            "Sequence blocked by unresolved navigation or conflict clarification."
+                            if sv["status"] == STATUS_BLOCKED
+                            else "Target screen element verification is missing or outdated."
+                        ),
+                        "blocking_clarification_ids": sv["blocking_clarification_ids"],
+                        "related_clarification_ids": [],
+                    }
+                )
+                continue
+            if sv["status"] == STATUS_BLOCKED:
+                nav_warnings.append(
+                    {
+                        "case_id": row.case_id,
+                        "rule": tc_seq.TC_SEQ_RULE_ID,
+                        "nav_path_status": sv["status"],
+                        "reasons": [g["gap"] for g in sv["blocking_gaps"]],
+                        "blocking_clarification_ids": sv["blocking_clarification_ids"],
+                    }
+                )
         row.approval_status = normalized
         row.approved_by = user_email if normalized in {"approved", "rejected"} else None
         row.approved_at = now
         updated_ids.append(row.case_id)
-    if updated_ids or launch_question is not None:
+    if normalized == "approved" and updated_ids:
+        from app.services.test_case_locator_mapper import remap_project_test_case_locators
+
+        remap_project_test_case_locators(db, project_id, platform="android", commit=False)
+    if updated_ids or launch_question is not None or created_questions or (repair_summary and (repair_summary.get("repaired_count") or repair_summary.get("created_count"))):
         db.commit()
     message = f"Updated {len(updated_ids)} test case(s) to '{normalized}'"
-    if nav_rejected:
+    if repair_summary and (repair_summary.get("repaired_count") or repair_summary.get("created_count")):
         message += (
-            f"; NAV-PATH-001 rejected {len(nav_rejected)} case(s) whose launch-to-target navigation is "
-            "incomplete or blocked by pending QA clarifications"
+            f" (auto-repaired {repair_summary['repaired_count']} case(s), "
+            f"split {repair_summary['created_count']} independent functional case(s))"
         )
+    if nav_rejected:
+        by_rule: dict[str, int] = {}
+        for item in nav_rejected:
+            rk = str(item.get("rule") or "NAV-PATH-001")
+            by_rule[rk] = by_rule.get(rk, 0) + 1
+        breakdown = ", ".join(f"{rk}: {cnt}" for rk, cnt in sorted(by_rule.items()))
+        message += f"; rejected {len(nav_rejected)} case(s) ({breakdown})"
+    if created_questions:
+        message += f"; created {created_questions} QA question(s) for the missing navigation"
     if nav_warnings:
         message += (
             f"; admin override: {len(nav_warnings)} case(s) approved while blocked by QA — still blocked "
@@ -1608,6 +1941,7 @@ def approve_test_cases(
         "status": normalized,
         "case_ids": updated_ids,
         "message": message,
+        "repair_summary": repair_summary,
         "nav_path_rejected": nav_rejected,
         "nav_path_warnings": nav_warnings,
     }

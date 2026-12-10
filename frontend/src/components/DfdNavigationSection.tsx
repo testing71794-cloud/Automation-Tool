@@ -237,6 +237,197 @@ function NavigationGraph({ edges, startName }: { edges: DfdEdge[]; startName?: s
   )
 }
 
+const PIPELINE_STAGE_LABELS: Record<string, string> = {
+  validate: 'Validate',
+  extract: 'Extract navigation',
+  map: 'Map screens to Figma',
+  compare: 'Compare with Figma',
+  approve: 'Approve DFD',
+  resolve: 'Resolve questions',
+  regenerate: 'Re-validate impacted cases',
+  ai_suggestions: 'AI suggestions',
+  summary: 'Summary',
+}
+
+function PipelineSummary({ result, onOpen }: { result: any; onOpen: (path: string) => void }) {
+  const bySource: Record<string, number> = result.auto_resolution?.by_source || {}
+  const mapping: Record<string, number> = result.mapping || {}
+  const ai = result.ai || {}
+  const link = (label: string, path: string) => (
+    <button type="button" className="text-accent underline" onClick={() => onOpen(path)}>{label}</button>
+  )
+  return (
+    <div className="rounded-lg border border-border p-3 text-xs space-y-2" data-testid="dfd-pipeline-summary">
+      <div className="font-semibold text-navy-950 dark:text-white">
+        DFD auto-resolution summary — v{result.version_no} ({result.status === 'pending_approval' ? 'pending approval' : result.status})
+      </div>
+      {result.status === 'pending_approval' && (
+        <AlertBanner tone="warning" message={result.message} />
+      )}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+        <div>Edges extracted: <strong>{result.edges_extracted ?? 0}</strong></div>
+        <div>
+          Screens mapped: <strong>{(mapping.confirmed || 0) + (mapping.pseudo || 0)}</strong> · suggested {mapping.suggested || 0} ·{' '}
+          ambiguous {mapping.ambiguous || 0} · unmapped {mapping.unmapped || 0}
+        </div>
+        <div>Conflicts: <strong>{result.comparison?.conflicts ?? 0}</strong> (QA questions with both evidences)</div>
+        <div>New QA questions: <strong>{(result.comparison?.questions_created ?? 0) + (result.comparison?.questions_discovered ?? 0)}</strong></div>
+      </div>
+      <div>
+        Auto-resolved: <strong>{result.auto_resolution?.resolved ?? 0}</strong>
+        {Object.keys(bySource).length > 0 && ' — '}
+        {Object.entries(bySource).map(([src, n], i) => (
+          <span key={src}>
+            {i > 0 && ', '}
+            {link(`${src}: ${n}`, `/clarifications?status=approved&resolution_source=${encodeURIComponent(src)}`)}
+          </span>
+        ))}
+        {result.auto_resolution?.note && <span className="text-muted"> — {result.auto_resolution.note}</span>}
+      </div>
+      <div>
+        AI suggestions created: <strong>{ai.created ?? 0}</strong>
+        {ai.cached_reused ? ` · ${ai.cached_reused} already had one` : ''}
+        {ai.tokens_in || ai.tokens_out ? ` · tokens ${ai.tokens_in} in / ${ai.tokens_out} out` : ''}
+        {ai.skipped_by_batch_limit ? ` · ${ai.skipped_by_batch_limit} deferred (batch limit — run AI Suggestions on QA Clarifications)` : ''}
+        {ai.status && ai.status !== 'ok' && <span className="text-muted"> · {ai.status}{ai.reason ? `: ${ai.reason}` : ai.message ? `: ${ai.message}` : ''}</span>}
+        {' · '}{link('AI suggestions — need QA approval', '/clarifications?status=open&ai=pending')}
+      </div>
+      <div>
+        Still open: <strong>{result.open_remaining ?? 0}</strong> · needing manual QA: <strong>{result.needs_manual_qa ?? 0}</strong>{' '}
+        · {link('Open questions', '/clarifications?status=open')}
+      </div>
+      {result.regeneration && (
+        <div className="text-muted">
+          Impacted cases re-validated: {result.regeneration.corrected_case_ids?.length || 0} corrected (IDs kept),{' '}
+          {result.regeneration.requires_reapproval_case_ids?.length || 0} sent to re-approval, {result.regeneration.scripts_regenerated || 0} script(s) regenerated.
+        </div>
+      )}
+    </div>
+  )
+}
+
+function DfdAutoResolvePanel({
+  version,
+  canApprove,
+  canSuggest,
+  approveOnUpload,
+  setApproveOnUpload,
+  requestAi,
+  setRequestAi,
+  job,
+  setJob,
+  onDone,
+}: {
+  version: DfdVersion | null
+  canApprove: boolean
+  canSuggest: boolean
+  approveOnUpload: boolean
+  setApproveOnUpload: (v: boolean) => void
+  requestAi: boolean
+  setRequestAi: (v: boolean) => void
+  job: any | null
+  setJob: (j: any | null) => void
+  onDone: () => void
+}) {
+  const navigate = useNavigate()
+  const [error, setError] = useState<string | null>(null)
+  const running = job?.status === 'running'
+
+  useEffect(() => {
+    if (!job || job.status !== 'running') return
+    const t = setTimeout(async () => {
+      try {
+        const next = await api.dfdPipelineJob(job.job_id)
+        setJob(next)
+        if (next.status !== 'running') onDone()
+      } catch (e) {
+        setError(String((e as Error).message || e))
+      }
+    }, 1000)
+    return () => clearTimeout(t)
+  }, [job, setJob, onDone])
+
+  const start = async (approve: boolean) => {
+    if (!version) return
+    setError(null)
+    try {
+      const r = await api.dfdAutoResolve(version.id, { approve, request_ai: requestAi })
+      setJob(r.job)
+    } catch (e) {
+      setError(String((e as Error).message || e))
+    }
+  }
+
+  const cancel = async () => {
+    try {
+      setJob(await api.dfdPipelineCancel(job.job_id))
+    } catch (e) {
+      setError(String((e as Error).message || e))
+    }
+  }
+
+  const done = new Set<string>((job?.log || []).map((l: any) => l.stage))
+  const approved = version?.approval_status === 'approved'
+  return (
+    <div className="rounded-lg border border-accent/30 bg-blue-50/30 dark:bg-blue-950/10 p-3 space-y-2" data-testid="dfd-auto-resolve">
+      <div className="text-xs font-semibold text-navy-950 dark:text-white">Automatic navigation-question resolution</div>
+      <p className="text-[11px] text-muted">
+        Every upload/replace runs: validate → extract → map screens to Figma → compare (conflicts become QA questions) → resolve
+        questions from the DFD <strong>only if it is approved</strong> → Cursor AI suggestions for what is still open (never auto-approved).
+      </p>
+      <div className="flex flex-wrap items-center gap-3 text-xs">
+        {canApprove ? (
+          <label className="flex items-center gap-1.5" data-testid="dfd-approve-on-upload">
+            <input type="checkbox" checked={approveOnUpload} onChange={(e) => setApproveOnUpload(e.target.checked)} />
+            Approve this DFD as the navigation source (on upload)
+          </label>
+        ) : (
+          <span className="text-muted">Only a QA Lead / Administrator can approve a DFD as the navigation source.</span>
+        )}
+        <label className="flex items-center gap-1.5" title={canSuggest ? undefined : 'Requires the ai:suggest permission'}>
+          <input type="checkbox" checked={requestAi && canSuggest} disabled={!canSuggest} onChange={(e) => setRequestAi(e.target.checked)} />
+          Request Cursor AI suggestions for remaining questions
+        </label>
+      </div>
+      {version && (
+        <div className="flex flex-wrap items-center gap-2">
+          {canApprove && !approved && (
+            <Button size="sm" variant="accent" disabled={running || version.extraction_status === 'failed'}
+              onClick={() => start(true)} data-testid="dfd-approve-and-resolve">
+              Approve &amp; Resolve Questions
+            </Button>
+          )}
+          <Button size="sm" variant="secondary" disabled={running} onClick={() => start(false)}>
+            {approved ? 'Re-run Auto-Resolution' : 'Run Pipeline (no approval)'}
+          </Button>
+          {running && (
+            <Button size="sm" variant="ghost" onClick={cancel} disabled={job?.cancel_requested}>
+              {job?.cancel_requested ? 'Cancelling…' : 'Cancel'}
+            </Button>
+          )}
+        </div>
+      )}
+      {job && (
+        <div className="space-y-1 text-xs" data-testid="dfd-pipeline-progress">
+          <div className="flex flex-wrap gap-1.5">
+            {(job.stages || []).map((s: string) => (
+              <span key={s} className={cn('rounded px-1.5 py-0.5 border',
+                job.stage === s && running ? 'border-accent text-accent' : done.has(s) ? 'border-emerald-300 text-emerald-700' : 'border-border text-muted')}>
+                {PIPELINE_STAGE_LABELS[s] || s}
+              </span>
+            ))}
+          </div>
+          <div className={cn(job.status === 'failed' ? 'text-red-600' : 'text-muted')}>
+            {running ? `Running: ${job.message}` : `${job.status}: ${job.message}`}
+          </div>
+        </div>
+      )}
+      {error && <AlertBanner tone="error" message={error} />}
+      {job?.result && <PipelineSummary result={job.result} onOpen={(p) => navigate(p)} />}
+    </div>
+  )
+}
+
 export function DfdNavigationSection({ highlight = false }: { highlight?: boolean }) {
   const navigate = useNavigate()
   const fileRef = useRef<HTMLInputElement>(null)
@@ -255,6 +446,9 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
   const [filters, setFilters] = useState({ edge_type: '', comparison: '', status: '', screen: '' })
   const [mapPick, setMapPick] = useState<Record<number, string>>({})
   const [compare, setCompare] = useState<any | null>(null)
+  const [approveOnUpload, setApproveOnUpload] = useState(false)
+  const [requestAi, setRequestAi] = useState(true)
+  const [job, setJob] = useState<any | null>(null)
 
   const versions: DfdVersion[] = useMemo(
     () => (state?.documents || []).flatMap((d: any) => d.versions as DfdVersion[]),
@@ -311,11 +505,17 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
 
   const upload = (file: File | undefined) => {
     if (!file) return
-    run('upload', () => api.dfdUpload(file), (r) => {
+    run('upload', () => api.dfdUpload(file, undefined, { approve_as_source: approveOnUpload, request_ai: requestAi }), (r) => {
       setSelectedId(r.version.id)
-      return r.message
+      if (r.pipeline?.job) setJob(r.pipeline.job)
+      return `${r.message} Automatic navigation resolution started${approveOnUpload ? ' (approved as navigation source)' : ' (pending approval — nothing will be resolved until approved)'}.`
     })
   }
+
+  const onPipelineDone = useCallback(() => {
+    loadState()
+    loadDetail()
+  }, [loadState, loadDetail])
 
   const onDrop = (e: DragEvent) => {
     e.preventDefault()
@@ -418,6 +618,19 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
               </table>
             </div>
           )}
+
+          <DfdAutoResolvePanel
+            version={v}
+            canApprove={!!state?.can_approve}
+            canSuggest={state?.can_suggest !== false}
+            approveOnUpload={approveOnUpload}
+            setApproveOnUpload={setApproveOnUpload}
+            requestAi={requestAi}
+            setRequestAi={setRequestAi}
+            job={job}
+            setJob={setJob}
+            onDone={onPipelineDone}
+          />
 
           {showPreview && v && <DfdPreview version={v} />}
 

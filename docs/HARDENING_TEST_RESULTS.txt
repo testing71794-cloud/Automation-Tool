@@ -1,0 +1,16 @@
+Final targeted regression suite
+51 passed, 19 warnings in 8.10s
+Exit code: 0
+No live Figma, AI calls, or physical device sessions; isolated test database.
+
+tests/test_figma_rate_limit.py
+tests/test_figma_api_parse.py
+tests/test_figma_readiness_master_dec8.py
+tests/test_strict_figma_locators.py
+tests/test_test_generator.py
+tests/test_connectivity_platform.py
+tests/test_worker_registry.py
+tests/test_nav_path_001.py
+tests/test_tc_seq_001.py
+tests/test_convert_selected_coverage.py
+tests/test_production_hardening.py

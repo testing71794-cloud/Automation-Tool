@@ -18,19 +18,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import SessionLocal
-from app.models import Execution, ExecutionResult, GeneratedScript, Project, TestCase
+from app.models import AppConfig, Execution, ExecutionResult, GeneratedScript, KnowledgeRecord, Project, Screen, TestCase
 from app.services.devices import (
     list_android_devices,
     list_ios_devices_via_host,
     parse_installed_packages,
     preflight,
+    resolve_android_launch_activity,
 )
 from app.services.reports import generate_all_reports
+from app.services.script_generator import (
+    cleanup_stale_and_duplicate_scripts,
+    generate_script_for_case,
+    is_case_manual_only,
+    is_script_stale,
+)
 from app.services.script_readiness import ScriptReadinessStatus, compute_script_readiness
 
 _PROGRESS_LOCK = threading.Lock()
@@ -59,8 +66,229 @@ def get_adapter_progress(run_id: str) -> dict[str, Any] | None:
 
 def _set_progress(run_id: str, **fields: Any) -> None:
     with _PROGRESS_LOCK:
-        entry = _PROGRESS.setdefault(run_id, {"run_id": run_id})
+        entry = _PROGRESS.setdefault(run_id, {"run_id": run_id, "logs": []})
         entry.update(fields)
+
+
+def _append_log(run_id: str, message: str) -> None:
+    with _PROGRESS_LOCK:
+        entry = _PROGRESS.setdefault(run_id, {"run_id": run_id, "logs": []})
+        logs = entry.setdefault("logs", [])
+        logs.append({"ts": _utcnow().strftime("%H:%M:%S"), "message": message})
+        if len(logs) > 400:
+            del logs[:-400]
+
+
+def _case_sequence_sort_key(tc: TestCase | None, fallback_case_id: str) -> tuple[int, int, int, int, str]:
+    """Deterministic approved Figma/DFD navigation sequence sort key (TC-SEQ-001)."""
+    if tc is None:
+        return (1, 10**9, 10**9, 10**9, fallback_case_id)
+    has_seq = 0 if tc.sequence_index is not None else 1
+    seq = int(tc.sequence_index) if tc.sequence_index is not None else 10**9
+    dfd = int(tc.dfd_order) if tc.dfd_order is not None else 10**9
+    serial = int(tc.serial_no) if tc.serial_no is not None else 10**9
+    return (has_seq, seq, dfd, serial, tc.case_id or fallback_case_id)
+
+
+def get_script_metrics_summary(db: Session, project_id: int) -> dict[str, Any]:
+    """Return accurate separated script metrics (unique cases vs Android vs iOS vs total files)."""
+    cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
+    valid_ids = {c.case_id for c in cases}
+    scripts = list(db.scalars(select(GeneratedScript).where(GeneratedScript.project_id == project_id)).all())
+
+    seen_pairs: set[tuple[str, str]] = set()
+    duplicates = 0
+    orphans = 0
+    android_cases: set[str] = set()
+    ios_cases: set[str] = set()
+    unique_cases: set[str] = set()
+    for s in scripts:
+        if s.case_id not in valid_ids:
+            orphans += 1
+            continue
+        pair = (s.case_id, s.platform)
+        if pair in seen_pairs:
+            duplicates += 1
+            continue
+        seen_pairs.add(pair)
+        unique_cases.add(s.case_id)
+        if s.platform == "android":
+            android_cases.add(s.case_id)
+        elif s.platform == "ios":
+            ios_cases.add(s.case_id)
+
+    manual_only_count = sum(1 for c in cases if is_case_manual_only(c))
+    approved_count = sum(1 for c in cases if (c.approval_status or "").lower() == "approved")
+    eligible_count = sum(
+        1 for c in cases if (c.approval_status or "").lower() == "approved" and not is_case_manual_only(c)
+    )
+    return {
+        "project_id": project_id,
+        "total_cases": len(cases),
+        "approved_cases": approved_count,
+        "eligible_cases": eligible_count,
+        "manual_only_cases": manual_only_count,
+        "unique_cases_with_scripts": len(unique_cases),
+        "android_scripts": len(android_cases),
+        "ios_scripts": len(ios_cases),
+        "total_script_files": len(scripts),
+        "duplicates_found": duplicates,
+        "orphans_found": orphans,
+    }
+
+
+def _project_evidence_matches_package(db: Session, project: Project, candidate_pkg: str) -> bool:
+    """True only when project name, screens, or KB records explicitly match the package brand token."""
+    tokens = [t.lower() for t in candidate_pkg.split(".") if len(t) >= 4 and t.lower() not in {"com", "org", "net", "app", "android", "mobile", "global", "caglobal"}]
+    if not tokens:
+        return False
+    corpus_parts = [project.name or "", project.slug or "", project.description or ""]
+    corpus_parts.extend(
+        s.name or "" for s in db.scalars(select(Screen).where(Screen.project_id == project.id).limit(25)).all()
+    )
+    corpus_parts.extend(
+        k.title or "" for k in db.scalars(select(KnowledgeRecord).where(KnowledgeRecord.project_id == project.id).limit(25)).all()
+    )
+    corpus = " ".join(corpus_parts).lower()
+    return any(tok in corpus for tok in tokens)
+
+
+def resolve_execution_app_config(
+    db: Session,
+    project: Project,
+    *,
+    platform: str = "android",
+    device_udid: str | None = None,
+    app_build_path: str | None = None,
+) -> dict[str, Any]:
+    """Auto-populate package, bundle ID, and launch activity from project config, build, or device.
+
+    Read-only: inspects uploaded APK manifest and installed packages without launching any app.
+    """
+    from app.services.apk_inventory import inspect_apk
+    from app.services.executor import _KNOWN_ANDROID_ACTIVITIES
+
+    builds = list_project_app_builds(project.slug)
+    platform_builds = [b for b in builds if b.get("platform") == platform]
+    eff_build_path = app_build_path or (platform_builds[0]["path"] if platform_builds else None)
+
+    apk_pkg: str | None = None
+    apk_activity: str | None = None
+    if platform == "android" and eff_build_path and Path(eff_build_path).is_file() and eff_build_path.lower().endswith(".apk"):
+        try:
+            inv = inspect_apk(Path(eff_build_path))
+            apk_pkg = inv.get("package") or None
+            apk_activity = inv.get("launch_activity") or None
+        except Exception:
+            pass
+
+    saved_activity_cfg = db.scalar(
+        select(AppConfig).where(AppConfig.project_id == project.id, AppConfig.key == "app_activity")
+    )
+    saved_activity = (saved_activity_cfg.value or "").strip() if saved_activity_cfg else None
+
+    eff_package: str | None = None
+    eff_activity: str | None = None
+    eff_bundle: str | None = None
+    sources: dict[str, str | None] = {
+        "app_package": None,
+        "app_activity": None,
+        "bundle_id": None,
+    }
+    installed_candidates: list[str] = []
+
+    if platform == "android":
+        if app_build_path and apk_pkg:
+            eff_package = apk_pkg
+            sources["app_package"] = "uploaded_build"
+        elif project.app_package:
+            eff_package = project.app_package.strip()
+            sources["app_package"] = "project_config"
+        elif apk_pkg:
+            eff_package = apk_pkg
+            sources["app_package"] = "uploaded_build"
+
+        # Read-only device package detection only when a connected device_udid is explicitly supplied
+        # (keeps GET /api/execution/app-config instant when no device is connected or selected yet).
+        probe_udid = (device_udid or "").strip() or None
+
+        if probe_udid:
+            try:
+                installed = parse_installed_packages(probe_udid)
+                proj_tokens = [
+                    t.lower()
+                    for t in (project.slug or "").replace("-", " ").split()
+                    if len(t) >= 3
+                ]
+                default_pkg = (settings.default_project_app_package or "").strip()
+                for pkg in installed:
+                    low = pkg.lower()
+                    if (eff_package and pkg == eff_package) or (default_pkg and pkg == default_pkg):
+                        installed_candidates.insert(0, pkg)
+                    elif proj_tokens and any(tok in low for tok in proj_tokens):
+                        installed_candidates.append(pkg)
+                installed_candidates = list(dict.fromkeys(installed_candidates))[:10]
+                if not eff_package and installed_candidates:
+                    if default_pkg and default_pkg in installed_candidates and _project_evidence_matches_package(db, project, default_pkg):
+                        eff_package = default_pkg
+                        sources["app_package"] = "installed_device"
+                    elif proj_tokens:
+                        eff_package = installed_candidates[0]
+                        sources["app_package"] = "installed_device"
+            except Exception:
+                pass
+
+        # Project-evidence matched default package (never leaks across unrelated projects)
+        if not eff_package:
+            default_pkg = (settings.default_project_app_package or "").strip()
+            if default_pkg and _project_evidence_matches_package(db, project, default_pkg):
+                eff_package = default_pkg
+                sources["app_package"] = "project_evidence_default"
+
+        # Resolve launch activity deterministically
+        if app_build_path and apk_activity:
+            eff_activity = apk_activity
+            sources["app_activity"] = "uploaded_build"
+        elif saved_activity:
+            eff_activity = saved_activity
+            sources["app_activity"] = "project_config"
+        elif apk_activity:
+            eff_activity = apk_activity
+            sources["app_activity"] = "uploaded_build"
+        elif eff_package and probe_udid:
+            try:
+                resolved = resolve_android_launch_activity(probe_udid, eff_package)
+                if resolved:
+                    eff_activity = resolved
+                    sources["app_activity"] = "installed_device"
+            except Exception:
+                pass
+        if not eff_activity and eff_package and eff_package in _KNOWN_ANDROID_ACTIVITIES:
+            eff_activity = _KNOWN_ANDROID_ACTIVITIES[eff_package]
+            sources["app_activity"] = "known_package"
+    else:
+        if project.bundle_id:
+            eff_bundle = project.bundle_id.strip()
+            sources["bundle_id"] = "project_config"
+        elif settings.default_project_app_package and _project_evidence_matches_package(
+            db, project, settings.default_project_app_package
+        ):
+            eff_bundle = settings.default_project_app_package.strip()
+            sources["bundle_id"] = "project_evidence_default"
+
+    return {
+        "project_id": project.id,
+        "project_name": project.name,
+        "platform": platform,
+        "app_package": eff_package,
+        "app_activity": eff_activity,
+        "bundle_id": eff_bundle,
+        "app_build_path": eff_build_path,
+        "appium_url": settings.default_appium_url if platform == "android" else settings.ios_appium_url,
+        "sources": sources,
+        "builds": platform_builds,
+        "installed_candidates": installed_candidates,
+    }
 
 
 def list_project_app_builds(project_slug: str) -> list[dict[str, Any]]:
@@ -113,7 +341,7 @@ def validate_script_run_plan(
     app_build_path: str | None = None,
     allow_draft: bool = False,
 ) -> dict[str, Any]:
-    """Validate selected generated scripts, readiness statuses, and optional APK installation status."""
+    """Validate selected generated scripts in approved Figma/DFD sequence, excluding manual-only cases."""
     stmt = select(GeneratedScript).where(
         GeneratedScript.project_id == project_id,
         GeneratedScript.platform == platform,
@@ -122,32 +350,74 @@ def validate_script_run_plan(
         stmt = stmt.where(GeneratedScript.id.in_(script_ids))
     elif case_ids:
         stmt = stmt.where(GeneratedScript.case_id.in_(case_ids))
-    scripts = list(db.scalars(stmt.order_by(GeneratedScript.case_id)).all())
+    raw_scripts = list(db.scalars(stmt).all())
+
+    tc_map: dict[str, TestCase] = {
+        tc.case_id: tc
+        for tc in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all()
+    }
+    scripts = sorted(raw_scripts, key=lambda s: _case_sequence_sort_key(tc_map.get(s.case_id), s.case_id))
 
     executable: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
+    excluded_manual: list[dict[str, Any]] = []
     for s in scripts:
+        tc = tc_map.get(s.case_id)
+        if tc is not None and is_case_manual_only(tc):
+            excluded_manual.append(
+                {
+                    "script_id": s.id,
+                    "case_id": s.case_id,
+                    "module": tc.module,
+                    "case_title": tc.title,
+                    "sequence_index": tc.sequence_index,
+                    "reason": "Manual-only verification case (excluded from Appium automation execution)",
+                }
+            )
+            continue
         readiness = compute_script_readiness(db, s)
         file_exists = Path(s.file_path).is_file()
         item = {
             "script_id": s.id,
             "case_id": s.case_id,
+            "module": tc.module if tc else None,
+            "case_title": tc.title if tc else None,
+            "sequence_index": tc.sequence_index if tc else None,
             "file_path": s.file_path,
             "syntax_valid": s.syntax_valid,
             "readiness": readiness.value,
             "file_exists": file_exists,
         }
-        if not file_exists or not s.syntax_valid or readiness == ScriptReadinessStatus.BLOCKED:
+        if (
+            not file_exists
+            or not s.syntax_valid
+            or readiness in {ScriptReadinessStatus.BLOCKED, ScriptReadinessStatus.PENDING_DEVELOPER_ID}
+        ):
             item["reason"] = (
                 "Script file missing on disk"
                 if not file_exists
-                else (s.syntax_message if not s.syntax_valid else "Script readiness is Blocked (unsupported steps or missing locators)")
+                else (
+                    s.syntax_message
+                    if not s.syntax_valid
+                    else (
+                        "Pending Developer ID Implementation: Figma Automation ID missing for a navigation trigger or screen anchor"
+                        if readiness == ScriptReadinessStatus.PENDING_DEVELOPER_ID
+                        else "Script readiness is Blocked (unsupported steps or missing locators)"
+                    )
+                )
             )
             blocked.append(item)
         elif readiness == ScriptReadinessStatus.DRAFT and not allow_draft:
-            item["reason"] = "Script is Draft (locators are not runtime-verified); verify locators first"
+            item["reason"] = "Script is Draft; regenerate or authorize execution with allow_draft"
             blocked.append(item)
         else:
+            # Design Ready / Ready for Execution / Runtime Verified scripts are directly executable;
+            # actual locator availability is validated automatically during Appium execution.
+            item["runtime_locator_validation"] = (
+                "pre_verified"
+                if readiness in {ScriptReadinessStatus.READY_FOR_EXECUTION, ScriptReadinessStatus.RUNTIME_VERIFIED}
+                else "automatic_during_execution"
+            )
             executable.append(item)
 
     app_installed: bool | None = None
@@ -162,15 +432,168 @@ def validate_script_run_plan(
     return {
         "project_id": project_id,
         "platform": platform,
-        "total_selected": len(scripts),
+        "total_selected": len(executable) + len(blocked),
         "executable_count": len(executable),
         "blocked_count": len(blocked),
+        "excluded_manual_count": len(excluded_manual),
         "executable": executable,
         "blocked": blocked,
+        "excluded_manual": excluded_manual,
         "app_package": app_package,
         "app_installed": app_installed,
         "app_build_path": app_build_path,
         "app_build_exists": build_exists,
+    }
+
+
+def prepare_execution_handoff(
+    db: Session,
+    project_id: int,
+    *,
+    scope: str = "selected",
+    platform: str = "android",
+    case_ids: list[str] | None = None,
+    script_ids: list[int] | None = None,
+    module: str | None = None,
+    auto_generate_missing: bool = True,
+    require_approved: bool = True,
+) -> dict[str, Any]:
+    """Validate eligible cases/scripts in approved Figma/DFD sequence, auto-generating missing/stale scripts.
+
+    Never launches devices or Appium sessions. Excludes manual-only cases while keeping automatable gestures.
+    """
+    cleanup_stats = cleanup_stale_and_duplicate_scripts(db, project_id)
+
+    resolved_case_ids: list[str] = list(dict.fromkeys(c.strip() for c in (case_ids or []) if c and c.strip()))
+    if script_ids:
+        script_rows = list(
+            db.scalars(
+                select(GeneratedScript).where(
+                    GeneratedScript.project_id == project_id,
+                    GeneratedScript.id.in_(script_ids),
+                )
+            ).all()
+        )
+        for sr in script_rows:
+            if sr.case_id not in resolved_case_ids:
+                resolved_case_ids.append(sr.case_id)
+
+    tc_query = select(TestCase).where(TestCase.project_id == project_id)
+    if scope == "selected":
+        if not resolved_case_ids:
+            return {
+                "project_id": project_id,
+                "platform": platform,
+                "scope": scope,
+                "module": module,
+                "eligible_case_ids": [],
+                "executable_case_ids": [],
+                "executable_script_ids": [],
+                "blocked_case_ids": [],
+                "excluded_manual_cases": [],
+                "excluded_unapproved_cases": [],
+                "auto_generated_case_ids": [],
+                "cleanup": cleanup_stats,
+                "plan": validate_script_run_plan(db, project_id, platform=platform, case_ids=["__none__"]),
+                "message": "No test cases or scripts were selected.",
+            }
+        tc_query = tc_query.where(TestCase.case_id.in_(resolved_case_ids))
+    elif scope == "module":
+        if not (module or "").strip():
+            raise ValueError("Module name is required for module execution scope")
+        tc_query = tc_query.where(TestCase.module == module.strip())
+    elif scope == "all":
+        pass
+    else:
+        raise ValueError(f"Unsupported execution scope: {scope!r}")
+
+    matched_cases = sorted(
+        list(db.scalars(tc_query).all()),
+        key=lambda tc: _case_sequence_sort_key(tc, tc.case_id),
+    )
+
+    eligible_cases: list[TestCase] = []
+    excluded_manual: list[dict[str, Any]] = []
+    excluded_unapproved: list[dict[str, Any]] = []
+    for tc in matched_cases:
+        if is_case_manual_only(tc):
+            excluded_manual.append(
+                {
+                    "case_id": tc.case_id,
+                    "module": tc.module,
+                    "title": tc.title,
+                    "reason": "Manual-only case (excluded from automated execution)",
+                }
+            )
+            continue
+        if require_approved and (tc.approval_status or "").lower() != "approved":
+            excluded_unapproved.append(
+                {
+                    "case_id": tc.case_id,
+                    "module": tc.module,
+                    "title": tc.title,
+                    "approval_status": tc.approval_status,
+                    "reason": "Test case is not approved yet",
+                }
+            )
+            continue
+        eligible_cases.append(tc)
+
+    existing_by_case: dict[str, GeneratedScript] = {
+        s.case_id: s
+        for s in db.scalars(
+            select(GeneratedScript).where(
+                GeneratedScript.project_id == project_id,
+                GeneratedScript.platform == platform,
+            )
+        ).all()
+    }
+
+    auto_generated_case_ids: list[str] = []
+    if auto_generate_missing:
+        for tc in eligible_cases:
+            existing = existing_by_case.get(tc.case_id)
+            if is_script_stale(tc, existing):
+                new_script = generate_script_for_case(db, tc, platform=platform)
+                existing_by_case[tc.case_id] = new_script
+                auto_generated_case_ids.append(tc.case_id)
+
+    eligible_ids = [tc.case_id for tc in eligible_cases]
+    plan = (
+        validate_script_run_plan(db, project_id, platform=platform, case_ids=eligible_ids)
+        if eligible_ids
+        else validate_script_run_plan(db, project_id, platform=platform, case_ids=["__none__"])
+    )
+
+    executable_case_ids = [item["case_id"] for item in plan["executable"]]
+    executable_script_ids = [item["script_id"] for item in plan["executable"]]
+    blocked_case_ids = [item["case_id"] for item in plan["blocked"]]
+
+    parts = [f"{len(executable_case_ids)} executable"]
+    if auto_generated_case_ids:
+        parts.append(f"{len(auto_generated_case_ids)} auto-generated/refreshed")
+    if blocked_case_ids:
+        parts.append(f"{len(blocked_case_ids)} blocked")
+    if excluded_manual:
+        parts.append(f"{len(excluded_manual)} manual-only excluded")
+    if excluded_unapproved:
+        parts.append(f"{len(excluded_unapproved)} unapproved excluded")
+
+    return {
+        "project_id": project_id,
+        "platform": platform,
+        "scope": scope,
+        "module": module,
+        "eligible_case_ids": eligible_ids,
+        "executable_case_ids": executable_case_ids,
+        "executable_script_ids": executable_script_ids,
+        "blocked_case_ids": blocked_case_ids,
+        "excluded_manual_cases": excluded_manual,
+        "excluded_unapproved_cases": excluded_unapproved,
+        "auto_generated_case_ids": auto_generated_case_ids,
+        "cleanup": cleanup_stats,
+        "plan": plan,
+        "message": f"Prepared {platform.upper()} execution handoff: " + " · ".join(parts) + ".",
     }
 
 
@@ -436,7 +859,9 @@ def _execute_adapter_run(
         db.commit()
 
         run_dir = settings.reports_dir / run_id
-        log_lines: list[str] = [f"[{_utcnow().isoformat()}] Starting generated script adapter run {run_id}"]
+        start_msg = f"[{_utcnow().isoformat()}] Starting unified Appium Python execution {run_id} ({execution.platform}, device={execution.device_udid or 'auto'})"
+        log_lines: list[str] = [start_msg]
+        _append_log(run_id, start_msg)
 
         lock_key = execution.device_udid or f"adapter-{run_id}"
         with _device_run_lock(lock_key):
@@ -464,7 +889,9 @@ def _execute_adapter_run(
                 )
                 blocked += 1
                 completed += 1
-                log_lines.append(f"[BLOCKED] {item['case_id']}: {r.message}")
+                msg_line = f"[BLOCKED] {item['case_id']}: {r.message}"
+                log_lines.append(msg_line)
+                _append_log(run_id, msg_line)
 
             db.commit()
             _set_progress(
@@ -481,10 +908,13 @@ def _execute_adapter_run(
             for item in plan["executable"]:
                 db.refresh(execution)
                 if execution.cancel_requested:
-                    log_lines.append(f"[CANCELLED] Run {run_id} cancelled before {item['case_id']}")
+                    cancel_msg = f"[CANCELLED] Run {run_id} cancelled before {item['case_id']}"
+                    log_lines.append(cancel_msg)
+                    _append_log(run_id, cancel_msg)
                     break
                 cid = item["case_id"]
                 _set_progress(run_id, current_case=cid)
+                _append_log(run_id, f"[RUNNING] {cid} ({Path(item['file_path']).name})")
                 r = results_by_case.get(cid)
                 if not r:
                     continue
@@ -556,7 +986,9 @@ def _execute_adapter_run(
                 else:
                     error_infra += 1
                 completed += 1
-                log_lines.append(f"[{status.upper()}] {cid} ({dur:.2f}s): {msg}")
+                res_line = f"[{status.upper()}] {cid} ({dur:.2f}s): {msg}"
+                log_lines.append(res_line)
+                _append_log(run_id, res_line)
                 db.commit()
                 _set_progress(
                     run_id,
@@ -576,6 +1008,9 @@ def _execute_adapter_run(
         execution.finished_at = _utcnow()
         execution.duration_s = round(time.monotonic() - started, 3)
         execution.status = "cancelled" if execution.cancel_requested else "completed"
+        done_msg = f"[{execution.status.upper()}] Completed {completed} case(s): {passed} passed, {failed} failed, {blocked} blocked, {skipped} skipped, {error_infra} infra."
+        log_lines.append(done_msg)
+        _append_log(run_id, done_msg)
         if execution.log_path:
             Path(execution.log_path).write_text("\n".join(log_lines) + "\n", encoding="utf-8")
         db.commit()
@@ -657,3 +1092,262 @@ def retry_failed_execution(
         run_async=run_async,
         runner=runner,
     )
+
+
+def start_unified_execution(
+    db: Session,
+    *,
+    project_id: int,
+    platform: str = "android",
+    case_ids: list[str] | None = None,
+    script_ids: list[int] | None = None,
+    module: str | None = None,
+    run_all: bool = False,
+    device_udid: str | None = None,
+    device_udids: list[str] | None = None,
+    appium_url: str | None = None,
+    appium_urls_by_device: dict[str, str] | None = None,
+    app_package: str | None = None,
+    app_activity: str | None = None,
+    app_build_path: str | None = None,
+    bundle_id: str | None = None,
+    reset_strategy: str = "clean_run_start",
+    preserve_state_authorized: bool = False,
+    auto_generate_scripts: bool = True,
+    allow_draft: bool = False,
+    authorize_device: bool = False,
+    run_async: bool = True,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Unified execution orchestrator: auto-resolves app config, prepares/generates missing scripts
+    in approved Figma/DFD sequence, runs automatic preflight, and supports simultaneous multi-device execution.
+
+    Preserves protected execution engine (executor.py, session.py, nav.py, devices.py) untouched.
+    """
+    from app.services.clean_state_lifecycle import validate_reset_strategy
+
+    project = db.get(Project, project_id)
+    if not project:
+        raise LookupError(f"Project {project_id} not found")
+
+    # Validate clean-state strategy deterministically
+    strategy_info = validate_reset_strategy(reset_strategy, preserve_authorized=preserve_state_authorized)
+
+    # Resolve target devices (multi-device or single-device)
+    raw_targets: list[str] = []
+    for u in device_udids or []:
+        if u and u.strip() and u.strip() not in raw_targets:
+            raw_targets.append(u.strip())
+    if device_udid and device_udid.strip() and device_udid.strip() not in raw_targets:
+        raw_targets.append(device_udid.strip())
+
+    # Auto-resolve package, bundle ID, and launch activity when omitted
+    app_cfg = resolve_execution_app_config(
+        db,
+        project,
+        platform=platform,
+        device_udid=raw_targets[0] if raw_targets else None,
+        app_build_path=app_build_path,
+    )
+    eff_package = (app_package or "").strip() or app_cfg.get("app_package") if platform == "android" else None
+    eff_activity = (app_activity or "").strip() or app_cfg.get("app_activity") if platform == "android" else None
+    eff_bundle = (bundle_id or "").strip() or app_cfg.get("bundle_id") if platform == "ios" else None
+    eff_build = (app_build_path or "").strip() or app_cfg.get("app_build_path")
+    eff_appium = (appium_url or "").strip() or app_cfg.get("appium_url")
+
+    # Determine selection scope deterministically
+    if script_ids or case_ids:
+        scope = "selected"
+    elif module:
+        scope = "module"
+    else:
+        scope = "all"
+
+    handoff = prepare_execution_handoff(
+        db,
+        project_id,
+        scope=scope,
+        platform=platform,
+        case_ids=case_ids,
+        script_ids=script_ids,
+        module=module,
+        auto_generate_missing=auto_generate_scripts,
+        require_approved=not allow_draft,
+    )
+    plan = handoff["plan"]
+
+    # Auto-detect connected device(s) if none explicitly passed
+    target_devices = list(raw_targets)
+    if not target_devices and runner is None:
+        try:
+            detected = (
+                list_android_devices(app_package=eff_package)
+                if platform == "android"
+                else list_ios_devices_via_host(appium_url=eff_appium)
+            )
+            connected = [d.udid for d in detected if d.status == "connected"]
+            if connected:
+                target_devices = [connected[0]]
+        except Exception:
+            pass
+
+    # Run automatic preflight per target device (or once for auto-detect if 0 connected)
+    probe_targets: list[str | None] = list(target_devices) if target_devices else [None]
+    preflight_by_device: dict[str, dict[str, Any]] = {}
+    all_preflight_ok = True
+    exec_case_ids = [x["case_id"] for x in plan["executable"]]
+    for tgt in probe_targets:
+        key = tgt or "auto"
+        dev_appium = (appium_urls_by_device or {}).get(tgt or "") or eff_appium
+        if runner is not None:
+            preflight_by_device[key] = {"ok": True, "device_udid": tgt, "appium_url": dev_appium, "checks": []}
+        else:
+            pf = preflight(
+                platform=platform,
+                device_udid=tgt,
+                appium_url=dev_appium,
+                app_package=eff_package,
+                bundle_id=eff_bundle,
+                case_ids=exec_case_ids,
+                locator_ready=plan["executable_count"] > 0,
+            )
+            pf_dump = pf.model_dump()
+            pf_dump["device_udid"] = tgt
+            pf_dump["appium_url"] = dev_appium
+            preflight_by_device[key] = pf_dump
+            if not pf.ok:
+                all_preflight_ok = False
+
+    if not authorize_device:
+        return {
+            "started": False,
+            "requires_device_authorization": True,
+            "batch_id": None,
+            "project_id": project_id,
+            "platform": platform,
+            "scope": scope,
+            "reset_strategy": strategy_info,
+            "app_config": {
+                **app_cfg,
+                "app_package": eff_package,
+                "app_activity": eff_activity,
+                "bundle_id": eff_bundle,
+                "app_build_path": eff_build,
+                "appium_url": eff_appium,
+            },
+            "handoff": {
+                "eligible_count": len(handoff["eligible_case_ids"]),
+                "executable_count": len(handoff["executable_case_ids"]),
+                "blocked_count": len(handoff["blocked_case_ids"]),
+                "excluded_manual_count": len(handoff["excluded_manual_cases"]),
+                "excluded_unapproved_count": len(handoff["excluded_unapproved_cases"]),
+                "auto_generated_case_ids": handoff["auto_generated_case_ids"],
+                "excluded_manual_cases": handoff["excluded_manual_cases"],
+            },
+            "plan": plan,
+            "target_devices": target_devices,
+            "preflight_ok": all_preflight_ok,
+            "preflight_by_device": preflight_by_device,
+            "message": (
+                f"Preflight {'passed' if all_preflight_ok else 'reported issues'} · "
+                f"{plan['executable_count']} executable, {plan['blocked_count']} blocked"
+                + (
+                    f", {len(handoff['excluded_manual_cases'])} manual-only excluded"
+                    if handoff["excluded_manual_cases"]
+                    else ""
+                )
+                + f" across {len(target_devices) or 1} target device(s)."
+            ),
+        }
+
+    if plan["executable_count"] == 0:
+        raise ValueError(
+            f"0 executable scripts matched the selection ({plan['blocked_count']} blocked, "
+            f"{len(handoff['excluded_manual_cases'])} manual-only excluded)."
+        )
+
+    if runner is None and not all_preflight_ok:
+        failing = []
+        for dev_key, pfd in preflight_by_device.items():
+            for chk in pfd.get("checks") or []:
+                if chk.get("status") == "fail":
+                    failing.append(f"[{dev_key}] {chk.get('detail')}")
+        raise ValueError("Automatic preflight failed: " + "; ".join(failing))
+
+    # Persist explicitly confirmed app config to project when currently blank
+    changed_cfg = False
+    if platform == "android" and eff_package and not project.app_package:
+        project.app_package = eff_package
+        changed_cfg = True
+    if platform == "ios" and eff_bundle and not project.bundle_id:
+        project.bundle_id = eff_bundle
+        changed_cfg = True
+    if platform == "android" and eff_activity:
+        cfg_row = db.scalar(
+            select(AppConfig).where(AppConfig.project_id == project_id, AppConfig.key == "app_activity")
+        )
+        if not cfg_row:
+            db.add(AppConfig(project_id=project_id, key="app_activity", value=eff_activity))
+            changed_cfg = True
+    if changed_cfg:
+        db.commit()
+
+    # Dispatch simultaneous per-device execution runs
+    dispatch_targets: list[str | None] = list(target_devices) if target_devices else [None]
+    batch_id = f"batch-{uuid.uuid4().hex[:10]}" if len(dispatch_targets) > 1 else None
+    runs: list[dict[str, Any]] = []
+    for tgt in dispatch_targets:
+        dev_appium = (appium_urls_by_device or {}).get(tgt or "") or eff_appium
+        started_run = start_script_adapter_execution(
+            db,
+            project_id=project_id,
+            platform=platform,
+            case_ids=handoff["eligible_case_ids"],
+            device_udid=tgt,
+            appium_url=dev_appium,
+            app_package=eff_package,
+            app_activity=eff_activity,
+            app_build_path=eff_build,
+            bundle_id=eff_bundle,
+            allow_draft=allow_draft,
+            authorize_device=True,
+            run_async=run_async,
+            runner=runner,
+        )
+        runs.append(
+            {
+                "run_id": started_run["run_id"],
+                "execution_id": started_run["execution_id"],
+                "device_udid": tgt,
+                "appium_url": dev_appium,
+                "status": started_run["status"],
+            }
+        )
+
+    primary = runs[0]
+    return {
+        "started": True,
+        "requires_device_authorization": False,
+        "batch_id": batch_id,
+        "run_id": primary["run_id"],
+        "execution_id": primary["execution_id"],
+        "status": primary["status"],
+        "runs": runs,
+        "device_count": len(runs),
+        "plan": plan,
+        "handoff": {
+            "eligible_count": len(handoff["eligible_case_ids"]),
+            "executable_count": len(handoff["executable_case_ids"]),
+            "blocked_count": len(handoff["blocked_case_ids"]),
+            "excluded_manual_count": len(handoff["excluded_manual_cases"]),
+            "auto_generated_case_ids": handoff["auto_generated_case_ids"],
+        },
+        "preflight_by_device": preflight_by_device,
+        "app_config": {
+            "app_package": eff_package,
+            "app_activity": eff_activity,
+            "bundle_id": eff_bundle,
+            "app_build_path": eff_build,
+            "appium_url": eff_appium,
+        },
+    }

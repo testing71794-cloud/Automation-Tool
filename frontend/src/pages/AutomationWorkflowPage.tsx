@@ -172,14 +172,24 @@ export function AutomationWorkflowPage() {
 
   const refresh = async (selectJobId?: string) => {
     try {
-      const [res, dashData] = await Promise.all([api.workflowJobs(), api.dashboard().catch(() => null)])
-      setDash(dashData)
-      const list = res.items || []
-      setJobs(list)
-      const targetId = selectJobId || activeJob?.job_id || loadWorkflowContext(project?.id).activeJobId
-      const chosen = list.find((j: any) => j.job_id === targetId) || list[0] || null
-      setActiveJob(chosen)
-      if (chosen) syncContextFromJob(chosen)
+      setError(null)
+      const [jobsRes, dashRes] = await Promise.allSettled([api.workflowJobs(), api.dashboard(platform)])
+      if (dashRes.status === 'fulfilled') {
+        setDash(dashRes.value)
+      } else {
+        setDash(null)
+        setError(`Dashboard stats unavailable: ${String((dashRes.reason as Error)?.message || dashRes.reason)}`)
+      }
+      if (jobsRes.status === 'fulfilled') {
+        const list = jobsRes.value.items || []
+        setJobs(list)
+        const targetId = selectJobId || activeJob?.job_id || loadWorkflowContext(project?.id).activeJobId
+        const chosen = list.find((j: any) => j.job_id === targetId) || list[0] || null
+        setActiveJob(chosen)
+        if (chosen) syncContextFromJob(chosen)
+      } else {
+        setError(`Workflow jobs unavailable: ${String((jobsRes.reason as Error)?.message || jobsRes.reason)}`)
+      }
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     }
@@ -313,24 +323,36 @@ export function AutomationWorkflowPage() {
   const gate = activeJob?.gate
   const wf = (dash?.meta as any)?.workflow_counts || {}
 
-  // Actual DB counts & blocker hints per stage
+  // Actual DB counts & blocker hints per stage (never fabricate 0s when dashboard API failed)
   const stageStats = (key: string): { countText: string; pct: number; blocker?: string } => {
-    const screens = dash?.figma_screens ?? 0
-    const elements = dash?.figma_elements ?? 0
-    const resolvedNav = wf.resolved_nav_edges ?? dash?.nav_flows ?? 0
+    if (!dash) {
+      return {
+        countText: error ? 'Unavailable (API error)' : 'Loading…',
+        pct: 0,
+        blocker: error ? 'Failed to load project metrics from backend.' : undefined,
+      }
+    }
+    const screens = dash.figma_screens ?? 0
+    const elements = dash.figma_elements ?? 0
+    const resolvedNav = wf.resolved_nav_edges ?? dash.nav_flows ?? 0
     const unresolvedNav = wf.unresolved_nav_connections ?? 0
-    const totalCases = dash?.total_cases ?? dash?.total ?? 0
+    const totalCases = dash.total_cases ?? dash.total ?? 0
     const approvedCases = wf.approved_test_cases ?? 0
     const draftCases = wf.draft_test_cases ?? Math.max(0, totalCases - approvedCases)
     const verifiedLoc = wf.locator_tiers?.runtime_verified ?? 0
     const mappedLoc = wf.locator_tiers?.mapped ?? 0
     const figmaLoc = wf.locator_tiers?.figma_extracted ?? 0
     const totalLoc = verifiedLoc + mappedLoc + figmaLoc
-    const scripts = dash?.scripts_generated ?? 0
-    const validScripts = dash?.scripts_syntax_valid ?? 0
-    const readyScripts = wf.script_readiness?.['Ready for Execution'] ?? 0
+    const scripts = dash.scripts_generated ?? 0
+    const validScripts = dash.scripts_syntax_valid ?? 0
+    const designReadyScripts = wf.script_readiness?.['Design Ready / Pending Runtime Validation'] ?? 0
+    const pendingDevIdScripts = wf.script_readiness?.['Pending Developer ID Implementation'] ?? 0
+    const readyExecScripts =
+      (wf.script_readiness?.['Ready for Execution'] ?? 0) +
+      (wf.script_readiness?.['Runtime Verified'] ?? 0)
+    const readyScripts = designReadyScripts + readyExecScripts
     const blockedScripts = wf.script_readiness?.Blocked ?? 0
-    const runs = wf.total_executions ?? dash?.recent_executions?.length ?? 0
+    const runs = wf.total_executions ?? dash.recent_executions?.length ?? 0
 
     switch (key) {
       case 'figma_fetch':
@@ -354,8 +376,8 @@ export function AutomationWorkflowPage() {
       case 'locator_readiness':
         return {
           countText: `${verifiedLoc} verified · ${mappedLoc} mapped · ${figmaLoc} Figma`,
-          pct: totalLoc > 0 ? Math.round((verifiedLoc / totalLoc) * 100) : 0,
-          blocker: totalLoc > 0 && verifiedLoc === 0 ? 'No locators runtime-verified on physical device yet.' : undefined,
+          pct: totalLoc > 0 ? Math.round(((verifiedLoc + figmaLoc + mappedLoc) / totalLoc) * 100) : 0,
+          blocker: totalLoc > 0 && verifiedLoc === 0 ? 'No locators runtime-verified on physical device yet (Design Ready).' : undefined,
         }
       case 'script_generate':
         return {
@@ -365,19 +387,24 @@ export function AutomationWorkflowPage() {
         }
       case 'script_validate':
         return {
-          countText: `${validScripts} syntax-OK · ${readyScripts} ready · ${blockedScripts} blocked`,
+          countText: `${validScripts} syntax-OK · ${readyScripts} ready · ${pendingDevIdScripts} pending dev ID · ${blockedScripts} blocked`,
           pct: scripts > 0 ? Math.round((validScripts / scripts) * 100) : 0,
-          blocker: blockedScripts > 0 ? `${blockedScripts} script(s) have unresolved locator or step blockers.` : undefined,
+          blocker:
+            blockedScripts > 0
+              ? `${blockedScripts} script(s) have unresolved locator or step blockers.`
+              : pendingDevIdScripts > 0
+                ? `${pendingDevIdScripts} script(s) pending developer Automation ID implementation.`
+                : undefined,
         }
       case 'device_execution':
         return {
-          countText: `${runs} execution run(s) · ${dash?.connected_devices?.length ?? 0} device(s) online`,
+          countText: `${runs} execution run(s) · ${dash.connected_devices?.length ?? 0} device(s) online`,
           pct: runs > 0 ? 100 : 0,
-          blocker: (dash?.connected_devices?.length ?? 0) === 0 ? 'Connect a physical Android/iOS device & authorize execution.' : undefined,
+          blocker: (dash.connected_devices?.length ?? 0) === 0 ? 'Connect a physical Android/iOS device & authorize execution.' : undefined,
         }
       case 'report_generate':
         return {
-          countText: `${runs} run report(s) + CSV coverage/locator exports`,
+          countText: `${runs} run report(s) · ${totalCases} cases exportable`,
           pct: runs > 0 || totalCases > 0 ? 100 : 0,
         }
       default:

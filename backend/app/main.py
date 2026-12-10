@@ -10,7 +10,9 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.api.ai_routes import router as ai_router
 from app.api.auth_routes import router as auth_router
+from app.api.device_capture_routes import router as device_capture_router
 from app.api.dfd_routes import router as dfd_router
+from app.api.reference_doc_routes import router as reference_docs_router
 from app.api.routes import router
 from app.api.worker_routes import router as workers_router
 from app.config import ensure_directories, settings
@@ -18,6 +20,7 @@ from app.database import init_db
 from app.log_sanitize import install_secret_masking
 from app.middleware.api_path_normalize import ApiPathNormalizeMiddleware
 from app.middleware.login_rate_limit import LoginRateLimitMiddleware
+from app.middleware.browser_origin import BrowserOriginMiddleware
 
 
 def create_app() -> FastAPI:
@@ -28,6 +31,8 @@ def create_app() -> FastAPI:
     app = FastAPI(title=settings.app_name, version="1.0.0")
     app.add_middleware(ApiPathNormalizeMiddleware)
     app.add_middleware(LoginRateLimitMiddleware)
+    if settings.app_env != "local":
+        app.add_middleware(BrowserOriginMiddleware, trusted_origins=settings.trusted_web_origins)
     local_ui_origins = [
         "http://127.0.0.1:5173",
         "http://localhost:5173",
@@ -47,7 +52,7 @@ def create_app() -> FastAPI:
         SessionMiddleware,
         secret_key=settings.auth_secret_key,
         same_site="lax",
-        https_only=False,
+        https_only=settings.app_env != "local",
         max_age=60 * 60 * 24 * 14,
         path="/",
     )
@@ -55,6 +60,8 @@ def create_app() -> FastAPI:
     app.include_router(workers_router, prefix=settings.api_prefix)
     app.include_router(router, prefix=settings.api_prefix)
     app.include_router(dfd_router, prefix=settings.api_prefix)
+    app.include_router(reference_docs_router, prefix=settings.api_prefix)
+    app.include_router(device_capture_router, prefix=settings.api_prefix)
     app.include_router(ai_router, prefix=settings.api_prefix)
 
     from app.database import SessionLocal

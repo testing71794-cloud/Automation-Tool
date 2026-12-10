@@ -15,7 +15,7 @@ os.environ.setdefault("BOOTSTRAP_ADMIN_PASSWORD", "test-admin-pass")
 os.environ["GEMINI_API_KEY"] = ""
 os.environ["CURSOR_API_KEY"] = ""
 os.environ.pop("AI_SECRET_KEY", None)
-for _key in ("ARTIFACTS_DIR", "SCRIPTS_DIR", "REPORTS_DIR", "APPS_DIR", "IMPORTS_DIR", "BACKUPS_DIR", "DFD_DIR", "CONFIG_DIR"):
+for _key in ("ARTIFACTS_DIR", "SCRIPTS_DIR", "REPORTS_DIR", "APPS_DIR", "IMPORTS_DIR", "BACKUPS_DIR", "DFD_DIR", "CONFIG_DIR", "REFERENCE_DOCS_DIR"):
     os.environ[_key] = str(_TMP / _key.lower())
 
 

@@ -1,6 +1,7 @@
 """Knowledge base: deterministic seed from on-disk docs, keyword search (no AI)."""
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -51,6 +52,37 @@ NAV_PATH_RULE_BODY = (
     "cases are blocked with a pending QA clarification reference.\n"
     "- Unsuccessful actions verify the expected error and that the destination stays on the source screen "
     "unless explicitly documented otherwise (kb:permanent-rule:error-navigation-same-screen).\n\n"
+    "Resolution Source: Approved Knowledge Base Rule"
+)
+
+TC_SEQ_RULE_ID = "TC-SEQ-001"
+TC_SEQ_RULE_KEY = "kb:permanent-rule:test-case-sequence-figma-dfd-qa"
+TC_SEQ_RULE_TITLE = (
+    "TC-SEQ-001 — Test Cases Follow the Application Navigation Sequence (Figma → Approved DFD → QA) "
+    "and Verify Every Screen Element"
+)
+TC_SEQ_RULE_BODY = (
+    "Permanent rule TC-SEQ-001 (all current and future projects/applications) governing test case "
+    "generation, approval, Appium Python script generation and execution planning:\n\n"
+    "- Test cases are created and ordered in the application's navigation sequence, from the launch screen "
+    "through the confirmed navigation graph (sequence_index per case; case IDs are never renumbered).\n"
+    "- Sequence source priority: Figma (prototype connections, flowStartingPoints, prototype start node) → "
+    "approved DFD (start edge, edge order) → QA clarification. Missing, ambiguous or conflicting order is asked "
+    "to QA with the candidate orders and evidence — never assumed.\n"
+    "- Within a screen: comprehensive UI case first, then navigation, functional, positive, negative, boundary "
+    "and error cases.\n"
+    "- Every case contains the complete navigation from app launch to its target screen "
+    "(NAV-PATH-001, kb:permanent-rule:nav-path-001-self-contained-launch-path); intermediate screens are "
+    "verified before the next action.\n"
+    "- Every case verifies ALL Figma elements of its target screen (SoftAssertionCollector element "
+    "verification list). Elements without a Figma locator stay listed with their Figma name / node id and are "
+    "marked 'locator missing in Figma — blocked for automation'; they are never dropped and never given an "
+    "invented locator.\n"
+    "- Unsuccessful actions stay on the source screen (NAV-ERROR-STAY-001, "
+    "kb:permanent-rule:error-navigation-same-screen).\n"
+    "- Navigation resolution priority: Figma → approved DFD → approved project requirements → previous QA "
+    "answers → global KB rules → AI suggestions (QA approval required) → manual QA.\n"
+    "- Enforced at approval, script generation and execution readiness.\n\n"
     "Resolution Source: Approved Knowledge Base Rule"
 )
 
@@ -233,6 +265,57 @@ def ensure_nav_path_kb_rule(db: Session, *, commit: bool = True) -> KnowledgeRec
     return row
 
 
+def ensure_tc_seq_kb_rule(db: Session, *, commit: bool = True) -> KnowledgeRecord:
+    """Idempotently persist permanent global rule TC-SEQ-001 (linked to NAV-PATH-001 / NAV-ERROR-STAY-001)."""
+    existing = db.scalar(select(KnowledgeRecord).where(KnowledgeRecord.seed_key == TC_SEQ_RULE_KEY))
+    fields = {
+        "project_id": None,
+        "scope": "global",
+        "source": "docs/PROJECT_RULES.md",
+        "version": "1",
+        "category": "navigation:permanent-rules",
+        "title": TC_SEQ_RULE_TITLE,
+        "body": TC_SEQ_RULE_BODY,
+        "summary": _truncate(re.sub(r"\s+", " ", TC_SEQ_RULE_BODY), _SUMMARY_MAX),
+        "approval_status": "verified",
+        "confidence": 1.0,
+        "evidence_ref": "docs/MASTER_SPECIFICATION.md#tc-seq-001",
+        "applicability_json": json.dumps({"projects": "all", "rule_id": TC_SEQ_RULE_ID}),
+        "dependency_json": json.dumps(
+            {
+                "rules": [
+                    {"rule_id": NAV_PATH_RULE_ID, "kb_key": NAV_PATH_RULE_KEY},
+                    {"rule_id": "NAV-ERROR-STAY-001", "kb_key": PERMANENT_NAV_ERROR_RULE_KEY},
+                    {"rule_id": "AI-PRIORITY", "kb_key": AI_PRIORITY_RULE_KEY},
+                ],
+                "sequence_source_priority": ["Figma", "Approved DFD", "QA"],
+                "navigation_resolution_priority": [
+                    "Figma", "Approved DFD", "Approved Project Requirement", "Previous QA Resolution",
+                    "Approved Knowledge Base Rule", "AI suggestion (QA approval required)", "Manual QA",
+                ],
+            }
+        ),
+    }
+    if existing:
+        changed = False
+        for k, v in fields.items():
+            if getattr(existing, k) != v:
+                setattr(existing, k, v)
+                changed = True
+        if changed and commit:
+            db.commit()
+            db.refresh(existing)
+        return existing
+    row = KnowledgeRecord(seed_key=TC_SEQ_RULE_KEY, **fields)
+    db.add(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
+    return row
+
+
 def ensure_ai_kb_rules(db: Session, *, commit: bool = True) -> None:
     """Idempotently persist the permanent AI provider and processing-priority rules."""
     for key, title, body in AI_KB_RULES:
@@ -267,6 +350,7 @@ def seed_global_knowledge(db: Session) -> dict[str, int]:
     updated = 0
     ensure_permanent_navigation_kb_rules(db, commit=False)
     ensure_nav_path_kb_rule(db, commit=False)
+    ensure_tc_seq_kb_rule(db, commit=False)
     ensure_ai_kb_rules(db, commit=False)
     for path, category_prefix in _seed_sources():
         if not path.is_file():

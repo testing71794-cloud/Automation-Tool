@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   CheckCircle2,
@@ -43,6 +43,14 @@ const RESOLUTION_SOURCES = [
   'Manual QA Approval',
 ]
 
+const DRAFT_RANK: Record<string, number> = { high: 0, medium: 1, low: 2 }
+
+function draftTone(confidence: string) {
+  if (confidence === 'high') return 'bg-emerald-50 text-emerald-700 border-emerald-200'
+  if (confidence === 'medium') return 'bg-sky-50 text-sky-700 border-sky-200'
+  return 'bg-amber-50 text-amber-800 border-amber-200'
+}
+
 function SuggestionScreenPreview({ screenId }: { screenId: number }) {
   const [preview, setPreview] = useState<ScreenPreview | null>(null)
   useEffect(() => {
@@ -64,10 +72,18 @@ export function ClarificationsPage() {
   const { project } = useProject()
   const [searchParams] = useSearchParams()
   const [items, setItems] = useState<any[]>([])
-  const [summary, setSummary] = useState({ total: 0, open: 0, answered: 0, approved: 0, dismissed: 0 })
+  const [summary, setSummary] = useState<any>({
+    total: 0,
+    open: 0,
+    answered: 0,
+    approved: 0,
+    dismissed: 0,
+    by_source: {},
+    knowledge_resolved: 0,
+  })
   const [statusFilter, setStatusFilter] = useState(searchParams.get('status') || '')
   const [sourceFilter, setSourceFilter] = useState(searchParams.get('resolution_source') || '')
-  const [screenFilter] = useState(searchParams.get('screen_id') || '')
+  const [screenFilter, setScreenFilter] = useState(searchParams.get('screen_id') || '')
   const [moduleFilter, setModuleFilter] = useState(searchParams.get('module') || '')
   const [priorityFilter, setPriorityFilter] = useState(searchParams.get('priority') || '')
   const [aiPendingOnly, setAiPendingOnly] = useState(searchParams.get('ai') === 'pending')
@@ -75,12 +91,17 @@ export function ClarificationsPage() {
   const [suggestions, setSuggestions] = useState<any[]>([])
   const [aiStatus, setAiStatus] = useState<any | null>(null)
   const [categoryFilter, setCategoryFilter] = useState('')
+  const [blockedFilter, setBlockedFilter] = useState('')
+  const [draftFilter, setDraftFilter] = useState(searchParams.get('draft') || '')
+  const [sortBy, setSortBy] = useState(searchParams.get('sort') || '')
   const [q, setQ] = useState('')
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
   const [active, setActive] = useState<any | null>(null)
   const [answerText, setAnswerText] = useState('')
   const [selectedDestScreenId, setSelectedDestScreenId] = useState('')
   const [selectedSourceScreenId, setSelectedSourceScreenId] = useState('')
+  const [optionAction, setOptionAction] = useState<{ label: string; meta: Record<string, unknown> } | null>(null)
+  const [parsedPreview, setParsedPreview] = useState<any | null>(null)
   const [assignEmail, setAssignEmail] = useState('')
   const [showCreate, setShowCreate] = useState(false)
   const [newForm, setNewForm] = useState({
@@ -94,18 +115,54 @@ export function ClarificationsPage() {
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
-  const load = async (selectId?: number) => {
+  const prevProjectIdRef = useRef<number | undefined>(undefined)
+
+  const clearAllFilters = () => {
+    setStatusFilter('')
+    setSourceFilter('')
+    setScreenFilter('')
+    setModuleFilter('')
+    setPriorityFilter('')
+    setCategoryFilter('')
+    setBlockedFilter('')
+    setDraftFilter('')
+    setAiPendingOnly(false)
+    setRevalidationOnly(false)
+    setSortBy('')
+    setQ('')
+  }
+
+  const hasActiveFilters = Boolean(
+    statusFilter ||
+      sourceFilter ||
+      screenFilter ||
+      moduleFilter ||
+      priorityFilter ||
+      categoryFilter ||
+      blockedFilter ||
+      draftFilter ||
+      aiPendingOnly ||
+      revalidationOnly ||
+      q.trim(),
+  )
+
+  const load = async (selectId?: number, overrideClear = false) => {
     setError(null)
     const [data, sugg, ai] = await Promise.all([
-      api.clarifications({
-        status: statusFilter || undefined,
-        category: categoryFilter || undefined,
-        priority: priorityFilter || undefined,
-        q: q || undefined,
-        resolution_source: sourceFilter || undefined,
-        screen_id: screenFilter || undefined,
-        module: moduleFilter || undefined,
-      }),
+      api.clarifications(
+        overrideClear
+          ? {}
+          : {
+              status: statusFilter || undefined,
+              category: categoryFilter || undefined,
+              priority: priorityFilter || undefined,
+              q: q || undefined,
+              resolution_source: sourceFilter || undefined,
+              screen_id: screenFilter || undefined,
+              module: moduleFilter || undefined,
+              blocked_category: blockedFilter || undefined,
+            },
+      ),
       api.aiSuggestions().catch(() => ({ items: [] })),
       api.aiStatus().catch(() => null),
     ])
@@ -113,7 +170,9 @@ export function ClarificationsPage() {
     setAiStatus(ai)
     const pendingIds = new Set((sugg.items || []).filter((s: any) => s.status === 'pending').map((s: any) => s.clarification_id))
     data.items = (data.items || []).filter(
-      (x: any) => (!aiPendingOnly || pendingIds.has(x.id)) && (!revalidationOnly || x.revalidation_required),
+      (x: any) =>
+        (overrideClear || !aiPendingOnly || pendingIds.has(x.id)) &&
+        (overrideClear || !revalidationOnly || x.revalidation_required),
     )
     setItems(data.items || [])
     setSummary(data.summary || { total: 0, open: 0, answered: 0, approved: 0, dismissed: 0 })
@@ -125,15 +184,36 @@ export function ClarificationsPage() {
       setAssignEmail(found.assigned_to || '')
       setSelectedDestScreenId(found.answer_meta?.to_screen_id ? String(found.answer_meta.to_screen_id) : '')
       setSelectedSourceScreenId(found.answer_meta?.from_screen_id ? String(found.answer_meta.from_screen_id) : '')
+      if (found.id !== active?.id) setOptionAction(null)
     }
   }
 
   useEffect(() => {
     if (!project?.id) return
+    if (prevProjectIdRef.current !== undefined && prevProjectIdRef.current !== project.id) {
+      prevProjectIdRef.current = project.id
+      clearAllFilters()
+      setSelectedIds(new Set())
+      load(undefined, true).catch((e) => setError(String(e.message || e)))
+      return
+    }
+    prevProjectIdRef.current = project.id
     load().catch((e) => setError(String(e.message || e)))
-  }, [project?.id, statusFilter, categoryFilter, q, sourceFilter, moduleFilter, priorityFilter, aiPendingOnly, revalidationOnly])
+  }, [project?.id, statusFilter, categoryFilter, blockedFilter, q, sourceFilter, screenFilter, moduleFilter, priorityFilter, aiPendingOnly, revalidationOnly])
 
   const activeSuggestion = active ? suggestions.find((s) => s.clarification_id === active.id) || null : null
+  const activeDraft = active?.ai_draft || null
+
+  const visibleItems = items
+    .filter((x) => !draftFilter || (draftFilter === 'any' ? !!x.ai_draft : x.ai_draft?.confidence === draftFilter))
+    .sort((a, b) =>
+      sortBy === 'confidence'
+        ? (DRAFT_RANK[a.ai_draft?.confidence] ?? 9) - (DRAFT_RANK[b.ai_draft?.confidence] ?? 9) || a.id - b.id
+        : 0,
+    )
+  const highDraftIds = visibleItems
+    .filter((x) => x.status === 'answered' && x.ai_draft?.confidence === 'high' && x.ai_draft?.status === 'pending_qa')
+    .map((x) => x.id)
 
   const runAction = async (fn: () => Promise<any>, describe: (r: any) => string) => {
     setBusy(true)
@@ -184,7 +264,9 @@ export function ClarificationsPage() {
     setMessage(null)
     try {
       const res = await api.syncClarifications()
-      setMessage(`Synced QA questions: ${res.created} new, ${res.updated} refreshed (${res.open_count} open).`)
+      setMessage(
+        `Synced QA questions: ${res.created} new, ${res.updated} refreshed · ${res.auto_resolved || 0} auto-resolved deterministically (0 AI tokens) · ${res.open_count} open.`,
+      )
       await load()
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
@@ -192,6 +274,20 @@ export function ClarificationsPage() {
       setBusy(false)
     }
   }
+
+  const onAutoResolveAll = () =>
+    runAction(
+      () => api.autoResolveClarifications(false),
+      (r) =>
+        `${r.message || 'Auto-resolved unambiguous clarifications'} (${r.resolved_this_run ?? 0} resolved this run · 0 AI tokens).`,
+    )
+
+  const onReevaluate = () =>
+    runAction(
+      () => api.reevaluateClarifications(),
+      (r) =>
+        `${r.message || 'Re-evaluated from Figma & DFD'} (${r.classification_counts?.duplicates_obsolete ?? 0} duplicate/obsolete reconciled · 0 AI tokens).`,
+    )
 
   const onCreate = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -217,6 +313,27 @@ export function ClarificationsPage() {
     }
   }
 
+  const onPreviewParse = async () => {
+    if (!active || !answerText.trim()) return
+    setBusy(true)
+    setError(null)
+    try {
+      const meta: Record<string, unknown> = {}
+      if (selectedDestScreenId) meta.to_screen_id = Number(selectedDestScreenId)
+      if (selectedSourceScreenId) meta.from_screen_id = Number(selectedSourceScreenId)
+      if (optionAction) Object.assign(meta, optionAction.meta)
+      const res = await api.previewClarificationParse(active.id, {
+        answer: answerText.trim(),
+        answer_meta: meta,
+      })
+      setParsedPreview(res)
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const onAnswer = async (approve: boolean) => {
     if (!active || !answerText.trim()) return
     setBusy(true)
@@ -226,18 +343,30 @@ export function ClarificationsPage() {
       const meta: Record<string, unknown> = {}
       if (selectedDestScreenId) meta.to_screen_id = Number(selectedDestScreenId)
       if (selectedSourceScreenId) meta.from_screen_id = Number(selectedSourceScreenId)
+      if (optionAction) Object.assign(meta, optionAction.meta)
       const updated = await api.answerClarification(active.id, {
         answer: answerText.trim(),
         answer_meta: meta,
         approve,
       })
+      if (updated.propagation?.parsed) {
+        setParsedPreview(updated.propagation.parsed)
+      } else {
+        setParsedPreview(null)
+      }
       await load(updated.id)
       if (approve && updated.propagation?.status === 'failed') {
         setError(`${updated.question_id} saved but NOT approved: ${updated.propagation.message}`)
+      } else if (updated.propagation?.status === 'unchanged') {
+        setMessage(`${updated.question_id}: ${updated.propagation.message}`)
       } else {
+        const reval = updated.revalidation
+        const revalNote = reval?.nav_path_after
+          ? ` · Impacted cases revalidated (NAV-PATH complete: ${reval.nav_path_after.complete ?? 0}, blocked: ${reval.nav_path_after.blocked_by_qa ?? 0})`
+          : ''
         setMessage(
           approve
-            ? `${updated.question_id} approved and persisted for future generation.${updated.propagation?.message ? ` ${updated.propagation.message}` : ''}`
+            ? `${updated.question_id} approved and persisted for future generation.${updated.propagation?.message ? ` ${updated.propagation.message}` : ''}${revalNote}`
             : `${updated.question_id} answered (awaiting approval).`,
         )
       }
@@ -327,6 +456,26 @@ export function ClarificationsPage() {
               <RefreshCw className={cn('h-3.5 w-3.5', busy && 'animate-spin')} />
               Discover &amp; Sync Questions
             </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={onAutoResolveAll}
+              title="Deterministically auto-resolve clarifications using Figma, Approved DFD, requirements, previous QA answers, and Knowledge Base rules (0 AI tokens)."
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              Auto Resolve All
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={onReevaluate}
+              title="Re-evaluate Figma hierarchy, re-reconcile approved DFD mappings/edges, auto-resolve unambiguous questions, and revalidate impacted test cases (0 AI tokens)."
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', busy && 'animate-spin')} />
+              Re-evaluate from Figma and DFD
+            </Button>
             <Button size="sm" variant="secondary" onClick={() => setShowCreate((v) => !v)}>
               <Plus className="h-3.5 w-3.5" />
               Ask QA
@@ -338,12 +487,21 @@ export function ClarificationsPage() {
             <Button
               size="sm"
               variant="secondary"
+              disabled={busy || highDraftIds.length === 0}
+              onClick={() => setSelectedIds(new Set(highDraftIds))}
+              title="Select every high-confidence AI draft pending approval in the current list; review, then click Resolve Selected to approve them (each approval is versioned into the knowledge base)."
+            >
+              Select High-Confidence Drafts ({highDraftIds.length})
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
               disabled={busy || aiStatus?.ai?.available === false}
               onClick={() => onGenerateAi(selectedIds.size ? [...selectedIds] : [])}
               title={
                 aiStatus?.ai?.available === false
                   ? aiStatus.ai.reason
-                  : 'Deterministic auto-resolution runs first; Cursor AI (Gemini fallback) is only asked for the remaining open questions (batched, cached).'
+                  : 'Deterministic auto-resolution runs first (0 AI tokens); configured Gemini AI is used only for genuinely ambiguous questions (batched, cached).'
               }
             >
               <Sparkles className="h-3.5 w-3.5" />
@@ -502,6 +660,17 @@ export function ClarificationsPage() {
           </select>
           <select
             className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={blockedFilter}
+            onChange={(e) => setBlockedFilter(e.target.value)}
+            title="Locator questions Figma cannot answer yet (no test IDs on the layers)"
+          >
+            <option value="">All blockers</option>
+            <option value="figma_no_test_ids">Blocked: Figma has no test IDs</option>
+            <option value="figma_missing_some_test_ids">Blocked: Figma missing some test IDs</option>
+            <option value="none">Not blocked</option>
+          </select>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
           >
@@ -513,11 +682,33 @@ export function ClarificationsPage() {
           </select>
           <select
             className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={draftFilter}
+            onChange={(e) => setDraftFilter(e.target.value)}
+            aria-label="AI draft confidence"
+          >
+            <option value="">All (AI drafts or not)</option>
+            <option value="any">AI drafts only</option>
+            <option value="high">AI draft: high confidence</option>
+            <option value="medium">AI draft: medium confidence</option>
+            <option value="low">AI draft: low confidence (QA must decide)</option>
+          </select>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            aria-label="Sort"
+          >
+            <option value="">Sort: status, ID</option>
+            <option value="confidence">Sort: draft confidence</option>
+          </select>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
             value={sourceFilter}
             onChange={(e) => setSourceFilter(e.target.value)}
             aria-label="Resolution source"
           >
             <option value="">All resolution sources</option>
+            <option value="__knowledge__">Existing Knowledge (KB / Req / Prev QA)</option>
             {RESOLUTION_SOURCES.map((s) => (
               <option key={s} value={s}>
                 {s}
@@ -550,6 +741,89 @@ export function ClarificationsPage() {
             Needs revalidation
           </label>
           {screenFilter && <Badge className="bg-blue-50 text-blue-700 border-blue-200">Screen #{screenFilter}</Badge>}
+          {hasActiveFilters && (
+            <Button size="sm" variant="ghost" onClick={clearAllFilters}>
+              Clear All Filters
+            </Button>
+          )}
+        </div>
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {[
+            {
+              key: 'all',
+              label: `All (${summary.total ?? 0})`,
+              active: !statusFilter && !sourceFilter && !aiPendingOnly,
+              onClick: () => {
+                setStatusFilter('')
+                setSourceFilter('')
+                setAiPendingOnly(false)
+              },
+            },
+            {
+              key: 'manual',
+              label: `Manual clarification required (${summary.open ?? 0})`,
+              active: statusFilter === 'open' && !sourceFilter && !aiPendingOnly,
+              onClick: () => {
+                setStatusFilter('open')
+                setSourceFilter('')
+                setAiPendingOnly(false)
+              },
+            },
+            {
+              key: 'figma',
+              label: `Resolved by Figma (${summary.by_source?.Figma ?? 0})`,
+              active: sourceFilter === 'Figma',
+              onClick: () => {
+                setStatusFilter('')
+                setSourceFilter(sourceFilter === 'Figma' ? '' : 'Figma')
+                setAiPendingOnly(false)
+              },
+            },
+            {
+              key: 'dfd',
+              label: `Resolved by DFD (${summary.by_source?.['Approved DFD'] ?? 0})`,
+              active: sourceFilter === 'Approved DFD',
+              onClick: () => {
+                setStatusFilter('')
+                setSourceFilter(sourceFilter === 'Approved DFD' ? '' : 'Approved DFD')
+                setAiPendingOnly(false)
+              },
+            },
+            {
+              key: 'knowledge',
+              label: `Resolved by existing knowledge (${summary.knowledge_resolved ?? 0})`,
+              active: sourceFilter === '__knowledge__',
+              onClick: () => {
+                setStatusFilter('')
+                setSourceFilter(sourceFilter === '__knowledge__' ? '' : '__knowledge__')
+                setAiPendingOnly(false)
+              },
+            },
+            {
+              key: 'ai',
+              label: `AI-suggested answers (${suggestions.filter((s) => s.status === 'pending').length})`,
+              active: aiPendingOnly,
+              onClick: () => {
+                setStatusFilter('')
+                setSourceFilter('')
+                setAiPendingOnly(!aiPendingOnly)
+              },
+            },
+          ].map((pill) => (
+            <button
+              key={pill.key}
+              type="button"
+              onClick={pill.onClick}
+              className={cn(
+                'rounded-full border px-2.5 py-1 text-[11px] font-medium transition',
+                pill.active
+                  ? 'border-accent bg-accent text-white'
+                  : 'border-border bg-surface text-muted hover:border-accent/60 hover:text-navy-950 dark:hover:text-white',
+              )}
+            >
+              {pill.label}
+            </button>
+          ))}
         </div>
         {aiStatus && (
           <div className="mt-2 text-[11px] text-muted">
@@ -567,23 +841,36 @@ export function ClarificationsPage() {
 
       {/* Split Master-Detail Workspace */}
       <div className="grid xl:grid-cols-12 gap-4">
-        <SectionCard className="xl:col-span-5" title={`Clarification Queue (${items.length})`} bodyClassName="p-0">
-          {items.length === 0 ? (
+        <SectionCard className="xl:col-span-5" title={`Clarification Queue (${visibleItems.length})`} bodyClassName="p-0">
+          {visibleItems.length === 0 ? (
             <div className="p-6">
-              <EmptyState
-                icon={<HelpCircle className="h-8 w-8" />}
-                title="No QA clarifications in queue"
-                description="Click 'Discover & Sync Questions' to scan unresolved Figma navigation, missing locators, and ambiguous screen transitions."
-                action={
-                  <Button variant="accent" onClick={onSync} disabled={busy}>
-                    Discover &amp; Sync Questions
-                  </Button>
-                }
-              />
+              {(summary.total ?? 0) > 0 && hasActiveFilters ? (
+                <EmptyState
+                  icon={<HelpCircle className="h-8 w-8" />}
+                  title="No clarifications match these filters"
+                  description={`This project has ${summary.total} clarification(s), but none match the currently active filters. Clear filters to view them.`}
+                  action={
+                    <Button variant="secondary" onClick={clearAllFilters}>
+                      Clear All Filters
+                    </Button>
+                  }
+                />
+              ) : (
+                <EmptyState
+                  icon={<HelpCircle className="h-8 w-8" />}
+                  title="No QA clarifications in queue"
+                  description="Click 'Discover & Sync Questions' to scan unresolved Figma navigation, missing locators, and ambiguous screen transitions."
+                  action={
+                    <Button variant="accent" onClick={onSync} disabled={busy}>
+                      Discover &amp; Sync Questions
+                    </Button>
+                  }
+                />
+              )}
             </div>
           ) : (
             <div className="max-h-[68vh] overflow-y-auto divide-y divide-border/70">
-              {items.map((item) => (
+              {visibleItems.map((item) => (
                 <div
                   key={item.id}
                   onClick={() => {
@@ -594,6 +881,7 @@ export function ClarificationsPage() {
                     setAssignEmail(item.assigned_to || '')
                     setSelectedDestScreenId(item.answer_meta?.to_screen_id ? String(item.answer_meta.to_screen_id) : '')
                     setSelectedSourceScreenId(item.answer_meta?.from_screen_id ? String(item.answer_meta.from_screen_id) : '')
+                    setOptionAction(null)
                   }}
                   className={cn(
                     'px-4 py-3 cursor-pointer transition hover:bg-slate-50/70 dark:hover:bg-slate-900/40 flex items-start gap-2.5',
@@ -622,11 +910,22 @@ export function ClarificationsPage() {
                     </div>
                     <div className="text-[11px] text-muted truncate">
                       {item.screen_name || item.module || 'Project-wide'} · Priority: {item.priority}
-                      {item.answer_meta?.resolution_source ? ` · ${item.answer_meta.resolution_source}` : ''}
+                      {(item.affected_paths_count ?? 0) > 0 ? ` · ${item.affected_paths_count} impacted` : ''}
+                      {item.resolution_source || item.answer_meta?.resolution_source
+                        ? ` · ${item.resolution_source || item.answer_meta?.resolution_source}`
+                        : ''}
+                      {item.confidence ? ` (${item.confidence})` : ''}
                     </div>
                     {(item.revalidation_required ||
+                      item.ai_draft ||
                       suggestions.some((s) => s.clarification_id === item.id && s.status === 'pending')) && (
                       <div className="flex gap-1">
+                        {item.ai_draft && (
+                          <Badge className={cn('text-[10px]', draftTone(item.ai_draft.confidence))}>
+                            AI draft · {item.ai_draft.confidence}
+                            {item.ai_draft.status !== 'pending_qa' ? ` · ${item.ai_draft.status}` : ''}
+                          </Badge>
+                        )}
                         {item.revalidation_required && (
                           <Badge className="text-[10px] bg-amber-50 text-amber-800 border-amber-200">Needs revalidation</Badge>
                         )}
@@ -678,7 +977,32 @@ export function ClarificationsPage() {
                   <span>Impacted Nav Flows: {(active.impacted?.nav_flow_ids || []).length}</span>
                   <span>Impacted Test Cases: {(active.impacted?.case_ids || []).length}</span>
                   <span>Impacted Scripts: {(active.impacted?.script_ids || []).length}</span>
+                  <span>Total Affected Paths/Artifacts: {active.affected_paths_count ?? ((active.impacted?.nav_flow_ids || []).length + (active.impacted?.case_ids || []).length)}</span>
                 </div>
+                {(active.resolution_source || active.answer_meta?.resolution_evidence) && (
+                  <div className="rounded-lg border border-border/70 bg-white/70 dark:bg-slate-950/40 p-2.5 text-[11px] space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-navy-950 dark:text-white">
+                        Resolution Source: {active.resolution_source || active.answer_meta?.resolution_source || 'Manual QA'}
+                      </span>
+                      {active.classification && (
+                        <Badge className="text-[10px] bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                          {active.classification}
+                        </Badge>
+                      )}
+                      {active.confidence && (
+                        <Badge className="text-[10px] bg-emerald-50 text-emerald-700 border-emerald-200">
+                          Confidence: {active.confidence}
+                        </Badge>
+                      )}
+                    </div>
+                    {active.answer_meta?.resolution_evidence && (
+                      <div className="text-muted break-words">
+                        Evidence: <code className="text-[10px]">{JSON.stringify(active.answer_meta.resolution_evidence)}</code>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {active.revalidation_required && (
@@ -687,6 +1011,45 @@ export function ClarificationsPage() {
                   title="Needs revalidation"
                   message="The Figma screen or approved DFD this answer depended on has changed. Re-confirm the answer to clear this flag."
                 />
+              )}
+
+              {activeDraft && (
+                <div className="rounded-xl border border-border bg-surface p-4 space-y-2" data-testid="ai-draft-panel">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="h-4 w-4 text-accent" />
+                      <span className="text-xs font-semibold">{activeDraft.drafted_by || 'AI draft'}</span>
+                      <Badge className={draftTone(activeDraft.confidence)}>{activeDraft.confidence} confidence</Badge>
+                      <Badge className="bg-slate-50 text-slate-700 border-slate-200">{activeDraft.status}</Badge>
+                    </div>
+                    <span className="text-[11px] text-muted">Never auto-approved · portal AI tokens: {activeDraft.ai_tokens_used ?? 0}</span>
+                  </div>
+                  <div className="text-sm font-medium text-navy-950 dark:text-white">
+                    Draft answer: {activeDraft.answer || activeDraft.suggested_answer || '—'}
+                  </div>
+                  {activeDraft.flag && <div className="text-xs font-semibold text-amber-700">{activeDraft.flag}</div>}
+                  {activeDraft.reasoning && <div className="text-xs text-muted">Reasoning: {activeDraft.reasoning}</div>}
+                  {(activeDraft.evidence || []).length > 0 && (
+                    <ul className="list-disc pl-5 text-[11px] text-muted">
+                      {activeDraft.evidence.map((ev: string, i: number) => (
+                        <li key={i}>{ev}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {active.status === 'open' && activeDraft.suggested_answer && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setAnswerText(activeDraft.suggested_answer)
+                        const sid = activeDraft.suggested_meta?.to_screen_id
+                        setSelectedDestScreenId(sid != null ? String(sid) : '')
+                      }}
+                    >
+                      Copy draft to answer box
+                    </Button>
+                  )}
+                </div>
               )}
 
               {activeSuggestion ? (
@@ -741,7 +1104,11 @@ export function ClarificationsPage() {
                   </details>
                   {activeSuggestion.status === 'pending' && (
                     <div className="flex flex-wrap gap-2">
-                      <Button size="sm" variant="accent" disabled={busy} onClick={() => onDecideAi('accept')}>
+                      <Button size="sm" variant="accent"
+                        disabled={busy || activeSuggestion.suggested_answer === 'INSUFFICIENT_EVIDENCE'}
+                        title={activeSuggestion.suggested_answer === 'INSUFFICIENT_EVIDENCE'
+                          ? 'The AI found no evidence — answer manually or reject the suggestion' : undefined}
+                        onClick={() => onDecideAi('accept')}>
                         Accept AI Suggestion
                       </Button>
                       <Button size="sm" variant="secondary" disabled={busy || !answerText.trim()} onClick={() => onDecideAi('edit')}
@@ -753,6 +1120,12 @@ export function ClarificationsPage() {
                       </Button>
                       <Button size="sm" variant="ghost" onClick={() => setAnswerText(activeSuggestion.suggested_answer || '')}>
                         Copy to answer box
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => {
+                        setAnswerText('')
+                        document.getElementById('qa-manual-answer')?.focus()
+                      }}>
+                        Manual Answer
                       </Button>
                     </div>
                   )}
@@ -796,6 +1169,16 @@ export function ClarificationsPage() {
                         onClick={() => {
                           setAnswerText(opt.label || String(opt.value))
                           if (opt.screen_id) setSelectedDestScreenId(String(opt.screen_id))
+                          if (opt.from_screen_id != null && (opt.trigger_locator || opt.swipe_direction)) {
+                            setOptionAction({
+                              label: opt.label,
+                              meta: {
+                                from_screen_id: opt.from_screen_id,
+                                ...(opt.trigger_locator ? { trigger_locator: opt.trigger_locator } : {}),
+                                ...(opt.swipe_direction ? { swipe_direction: opt.swipe_direction } : {}),
+                              },
+                            })
+                          }
                         }}
                         className="rounded-lg border border-border bg-surface px-2.5 py-1 text-xs hover:border-accent transition"
                       >
@@ -828,18 +1211,88 @@ export function ClarificationsPage() {
                 </div>
               )}
 
+              {optionAction && (
+                <div className="flex items-center gap-2 text-[11px] text-muted" data-testid="selected-nav-action">
+                  <span>
+                    Selected navigation action: <strong>{optionAction.label}</strong> — edit the answer to add required
+                    test data (e.g. "with invalid credentials").
+                  </span>
+                  <button type="button" className="underline" onClick={() => setOptionAction(null)}>
+                    Clear
+                  </button>
+                </div>
+              )}
+
               <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-muted">Confirmed QA Answer</label>
+                <label className="text-xs font-semibold text-muted">Confirmed QA Answer (natural language, multiline, or multi-step supported)</label>
                 <textarea
+                  id="qa-manual-answer"
                   className="w-full min-h-24 rounded-xl border border-border bg-surface p-3 text-xs"
                   value={answerText}
                   onChange={(e) => {
                     setAnswerText(e.target.value)
                     setSelectedDestScreenId('')
+                    setParsedPreview(null)
                   }}
-                  placeholder="Enter confirmed destination, swipe direction, expected behavior, or locator mapping…"
+                  placeholder="Write naturally, e.g. 'From ON_03C Log In with Email, enter valid credentials and tap Log In to open CR_01A Home Logged in' or multiple numbered/chained transitions…"
                 />
               </div>
+
+              {parsedPreview && (
+                <div
+                  className={`rounded-xl border p-3 text-xs space-y-2 ${
+                    parsedPreview.ok
+                      ? 'border-pass/40 bg-pass/5'
+                      : 'border-amber-400/60 bg-amber-50'
+                  }`}
+                  data-testid="qa-parsed-preview"
+                >
+                  <div className="flex items-center justify-between gap-2 font-semibold">
+                    <span>
+                      {parsedPreview.ok
+                        ? `Parsed ${parsedPreview.transitions?.length ?? 0} navigation transition(s) ready to confirm`
+                        : 'Needs clarification before approval'}
+                    </span>
+                    {parsedPreview.manual_only_count > 0 && (
+                      <span className="rounded bg-white px-1.5 py-0.5 text-[11px] font-normal text-muted border border-border">
+                        {parsedPreview.manual_only_count} manual-only (no Automation ID — automation stays blocked)
+                      </span>
+                    )}
+                  </div>
+                  {(parsedPreview.transitions || []).length > 0 && (
+                    <ul className="space-y-1">
+                      {parsedPreview.transitions.map((tr: any) => (
+                        <li key={tr.index} className="rounded border border-border/60 bg-white px-2.5 py-1.5">
+                          <span className="font-semibold">{tr.source_screen_name}</span>
+                          {' → '}
+                          <span className="font-semibold">{tr.destination_screen_name}</span>
+                          {' · '}
+                          <span className="font-mono">
+                            {tr.action_kind === 'swipe'
+                              ? `swipe ${tr.gesture_direction}`
+                              : tr.action_kind === 'auto'
+                                ? 'auto timeout'
+                                : `tap '${tr.locator_key || tr.target_element}'`}
+                          </span>
+                          {tr.condition ? <span className="text-muted"> ({tr.condition})</span> : null}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  {(parsedPreview.errors || []).length > 0 && (
+                    <ul className="list-disc pl-4 text-fail space-y-0.5">
+                      {parsedPreview.errors.map((err: string, idx: number) => (
+                        <li key={idx}>{err}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {(parsedPreview.follow_up_questions || []).length > 0 && (
+                    <div className="text-[11px] text-amber-900">
+                      Follow-up: {parsedPreview.follow_up_questions.join(' · ')}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -855,6 +1308,9 @@ export function ClarificationsPage() {
                   </Button>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  <Button size="sm" variant="secondary" disabled={busy || !answerText.trim()} onClick={onPreviewParse}>
+                    Preview Parsed Transitions
+                  </Button>
                   <Button size="sm" variant="secondary" disabled={busy || !answerText.trim()} onClick={() => onAnswer(false)}>
                     Save Answer
                   </Button>

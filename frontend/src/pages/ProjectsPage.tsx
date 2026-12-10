@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
+  AlertTriangle,
   Archive,
   ArchiveRestore,
   CheckCircle2,
@@ -11,6 +12,7 @@ import {
   Plus,
   Search,
   Sparkles,
+  Trash2,
   X,
   ArrowRight,
   Layers,
@@ -75,6 +77,15 @@ export function ProjectsPage() {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<Project | null>(null)
+  const [deletePreview, setDeletePreview] = useState<{
+    row_counts: Record<string, number>
+    total_rows: number
+    disk_dirs: string[]
+    active_job: { table: string; job_id: string } | null
+  } | null>(null)
+  const [deleteConfirmText, setDeleteConfirmText] = useState('')
+  const [deleteLoadingPreview, setDeleteLoadingPreview] = useState(false)
 
   const summary = useMemo(() => {
     let archived = 0
@@ -85,7 +96,7 @@ export function ProjectsPage() {
       if ((p.counts?.archived ?? 0) > 0) archived += 1
       screens += p.counts?.screens ?? 0
       cases += p.counts?.test_cases ?? 0
-      scripts += p.counts?.scripts ?? 0
+      scripts += p.counts?.cases_with_scripts ?? p.counts?.scripts ?? 0
     }
     return {
       total: projects.length,
@@ -201,6 +212,43 @@ export function ProjectsPage() {
     try {
       await switchProject(p.id)
       setMessage(`Switched active workspace to "${p.name}". All pages now enforce project_id=${p.id} isolation.`)
+    } catch (err: unknown) {
+      setError(String((err as Error).message || err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const openHardDelete = async (p: Project) => {
+    setDeleteTarget(p)
+    setDeletePreview(null)
+    setDeleteConfirmText('')
+    setError(null)
+    setMessage(null)
+    setDeleteLoadingPreview(true)
+    try {
+      const preview = await api.previewHardDeleteProject(p.id)
+      setDeletePreview(preview)
+    } catch (err: unknown) {
+      setError(String((err as Error).message || err))
+      setDeleteTarget(null)
+    } finally {
+      setDeleteLoadingPreview(false)
+    }
+  }
+
+  const onConfirmHardDelete = async () => {
+    if (!deleteTarget || deleteConfirmText.trim() !== 'DELETE') return
+    setBusy(true)
+    setError(null)
+    setMessage(null)
+    try {
+      const res = await api.hardDeleteProject(deleteTarget.id, 'DELETE', true)
+      setDeleteTarget(null)
+      setDeletePreview(null)
+      setDeleteConfirmText('')
+      await refresh()
+      setMessage(res.message)
     } catch (err: unknown) {
       setError(String((err as Error).message || err))
     } finally {
@@ -458,6 +506,16 @@ export function ProjectsPage() {
                       >
                         {isArchived ? <ArchiveRestore className="h-3.5 w-3.5" /> : <Archive className="h-3.5 w-3.5" />}
                       </Button>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="text-red-600 hover:text-red-700 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                        title="Hard delete project and all associated data"
+                        disabled={busy}
+                        onClick={() => openHardDelete(p)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
                     </div>
                   </div>
 
@@ -471,9 +529,19 @@ export function ProjectsPage() {
                       <div className="text-[10px] uppercase text-muted">Cases</div>
                       <div className="font-display text-base font-bold tabular-nums">{c.test_cases ?? 0}</div>
                     </div>
-                    <div className="rounded-lg border border-border/80 bg-slate-50/70 dark:bg-slate-900/40 px-2 py-2">
+                    <div
+                      className="rounded-lg border border-border/80 bg-slate-50/70 dark:bg-slate-900/40 px-2 py-2"
+                      title={`${c.android_scripts ?? 0} Android · ${c.ios_scripts ?? 0} iOS · ${c.total_script_files ?? c.scripts ?? 0} total files`}
+                    >
                       <div className="text-[10px] uppercase text-muted">Scripts</div>
-                      <div className="font-display text-base font-bold tabular-nums">{c.scripts ?? 0}</div>
+                      <div className="font-display text-base font-bold tabular-nums">
+                        {c.cases_with_scripts ?? c.scripts ?? 0}
+                      </div>
+                      {(c.total_script_files ?? 0) > (c.cases_with_scripts ?? c.scripts ?? 0) && (
+                        <div className="text-[9px] text-muted tabular-nums">
+                          {c.android_scripts ?? 0}A · {c.ios_scripts ?? 0}i
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -565,7 +633,17 @@ export function ProjectsPage() {
                       <td className="py-3 px-3 text-right tabular-nums">
                         {c.locators ?? 0} <span className="text-xs text-muted">({c.verified_locators ?? 0})</span>
                       </td>
-                      <td className="py-3 px-3 text-right tabular-nums">{c.scripts ?? 0}</td>
+                      <td
+                        className="py-3 px-3 text-right tabular-nums"
+                        title={`${c.android_scripts ?? 0} Android · ${c.ios_scripts ?? 0} iOS · ${c.total_script_files ?? c.scripts ?? 0} total files`}
+                      >
+                        {c.cases_with_scripts ?? c.scripts ?? 0}
+                        {(c.total_script_files ?? 0) > (c.cases_with_scripts ?? c.scripts ?? 0) && (
+                          <span className="ml-1 text-[11px] text-muted">
+                            ({c.android_scripts ?? 0}A/{c.ios_scripts ?? 0}i)
+                          </span>
+                        )}
+                      </td>
                       <td className="py-3 px-3 text-right tabular-nums">{c.executions ?? 0}</td>
                       <td className="py-3 px-3 w-36">
                         <ProgressBar pct={readiness} tone={readiness >= 70 ? 'pass' : 'accent'} />
@@ -583,6 +661,16 @@ export function ProjectsPage() {
                           <Button size="sm" variant="ghost" disabled={busy} onClick={() => onToggleArchive(p)}>
                             {isArchived ? 'Restore' : 'Archive'}
                           </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="text-red-600 hover:text-red-700 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/40"
+                            disabled={busy}
+                            onClick={() => openHardDelete(p)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Hard Delete
+                          </Button>
                         </div>
                       </td>
                     </tr>
@@ -592,6 +680,125 @@ export function ProjectsPage() {
             </table>
           </div>
         </SectionCard>
+      )}
+
+      {/* Hard Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-lg rounded-2xl border border-red-200 dark:border-red-900 bg-surface p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-red-600 dark:text-red-400">
+                <AlertTriangle className="h-5 w-5 shrink-0" />
+                <h3 className="font-display text-lg font-bold">
+                  Permanently Delete &ldquo;{deleteTarget.name}&rdquo;?
+                </h3>
+              </div>
+              <Button
+                size="icon"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => {
+                  setDeleteTarget(null)
+                  setDeletePreview(null)
+                }}
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+
+            <p className="text-sm text-muted">
+              This will permanently remove the project and <strong>all associated data</strong> (Figma snapshots,
+              screens, elements, locators, navigation flows, DFD records, QA clarifications, test cases, scripts,
+              executions, project-scoped knowledge, and project artifact folders). An automatic SQLite backup is
+              saved to <code className="text-xs">data/backups/</code> before deletion. Other projects and global
+              knowledge rules are not affected.
+            </p>
+
+            {deleteLoadingPreview ? (
+              <div className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 text-xs text-muted">
+                Calculating project records and artifact folders…
+              </div>
+            ) : deletePreview ? (
+              <div className="space-y-2.5 text-xs">
+                {deletePreview.active_job && (
+                  <AlertBanner
+                    tone="error"
+                    message={`Blocked: a job is currently running (${deletePreview.active_job.table} ${deletePreview.active_job.job_id}). Cancel or wait for it before deleting.`}
+                  />
+                )}
+                <div className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 space-y-1.5 max-h-44 overflow-y-auto">
+                  <div className="font-semibold text-navy-950 dark:text-white">
+                    Total database rows to delete: {deletePreview.total_rows}
+                  </div>
+                  {Object.keys(deletePreview.row_counts).length > 0 ? (
+                    <div className="grid grid-cols-2 gap-x-4 gap-y-0.5 text-muted">
+                      {Object.entries(deletePreview.row_counts).map(([tbl, cnt]) => (
+                        <div key={tbl} className="flex justify-between">
+                          <span className="font-mono">{tbl}</span>
+                          <span className="tabular-nums font-medium">{cnt}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-muted">No child rows (project row only).</div>
+                  )}
+                  {deletePreview.disk_dirs.length > 0 && (
+                    <div className="pt-1.5 border-t border-border/70">
+                      <div className="font-semibold text-navy-950 dark:text-white">
+                        Artifact folders to remove ({deletePreview.disk_dirs.length}):
+                      </div>
+                      <ul className="list-disc pl-4 text-muted font-mono text-[11px] space-y-0.5 mt-0.5">
+                        {deletePreview.disk_dirs.map((dir) => (
+                          <li key={dir} className="truncate" title={dir}>
+                            {dir}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-navy-950 dark:text-white">
+                Type <code className="font-mono font-bold text-red-600 dark:text-red-400">DELETE</code> to confirm
+              </label>
+              <Input
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                placeholder="DELETE"
+                disabled={busy || Boolean(deletePreview?.active_job)}
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <Button
+                variant="secondary"
+                disabled={busy}
+                onClick={() => {
+                  setDeleteTarget(null)
+                  setDeletePreview(null)
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                className="bg-red-600 hover:bg-red-700 text-white"
+                disabled={
+                  busy ||
+                  deleteLoadingPreview ||
+                  Boolean(deletePreview?.active_job) ||
+                  deleteConfirmText.trim() !== 'DELETE'
+                }
+                onClick={onConfirmHardDelete}
+              >
+                <Trash2 className="h-4 w-4" />
+                {busy ? 'Deleting…' : 'Hard Delete Project'}
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   )

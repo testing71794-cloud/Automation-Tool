@@ -1,11 +1,14 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
 import {
   CheckCircle2,
   Cpu,
+  Download,
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldCheck,
   Smartphone,
   Square,
@@ -15,7 +18,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { api } from '@/lib/api'
+import { api, withProject } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -28,8 +31,11 @@ import {
   SectionCard,
 } from '@/components/ui/card'
 import { cn, statusBadge } from '@/lib/utils'
-import { selectedCasesKey, useProject } from '@/lib/project'
-import { loadWorkflowContext, saveWorkflowContext } from '@/lib/workflowContext'
+import { useProject } from '@/lib/project'
+import {
+  type ExecutionHandoffState,
+  saveWorkflowContext,
+} from '@/lib/workflowContext'
 
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'pending', 'running', 'cancelling'])
 
@@ -55,26 +61,46 @@ function applyExecutionDetail(
   if (formatted) setLogs(formatted)
 }
 
+const SOURCE_LABELS: Record<string, string> = {
+  project_config: 'Project config',
+  uploaded_build: 'Uploaded APK/IPA',
+  installed_device: 'Detected on device',
+  known_package: 'Known launcher',
+  project_evidence_default: 'Auto-detected from project',
+}
+
 export function ExecutionPage() {
-  const { project } = useProject()
+  const { project, refresh: refreshProjects } = useProject()
+  const location = useLocation()
+  const navigate = useNavigate()
+
   const [devices, setDevices] = useState<any[]>([])
   const [apps, setApps] = useState<any[]>([])
   const [platform, setPlatform] = useState<'android' | 'ios'>('android')
-  const [deviceUdid, setDeviceUdid] = useState('')
+  const [selectedDeviceUdids, setSelectedDeviceUdids] = useState<string[]>([])
   const [appiumUrl, setAppiumUrl] = useState('http://127.0.0.1:4723')
-  const [appPackage, setAppPackage] = useState(project?.app_package || '')
+  const [appPackage, setAppPackage] = useState('')
   const [appActivity, setAppActivity] = useState('')
-  const [bundleId, setBundleId] = useState(project?.bundle_id || '')
+  const [bundleId, setBundleId] = useState('')
   const [appPath, setAppPath] = useState('')
-  const [caseIds, setCaseIds] = useState('')
-  const [module, setModule] = useState('')
+  const [appConfigSources, setAppConfigSources] = useState<Record<string, string | null>>({})
+
+  // Explicit selection state — always empty on direct page open!
+  const [availableScripts, setAvailableScripts] = useState<any[]>([])
+  const [availableCases, setAvailableCases] = useState<any[]>([])
+  const [selectedCaseIds, setSelectedCaseIds] = useState<string[]>([])
+  const [selectedModule, setSelectedModule] = useState('')
+  const [caseSearch, setCaseSearch] = useState('')
+  const [handoffSource, setHandoffSource] = useState<string | null>(null)
+
   const [resetStrategy, setResetStrategy] = useState<'clean_run_start' | 'clean_per_journey' | 'preserve_state'>(
     'clean_run_start',
   )
   const [preserveAuthorized, setPreserveAuthorized] = useState(false)
   const [execPlan, setExecPlan] = useState<any | null>(null)
   const [planBusy, setPlanBusy] = useState(false)
-  const [preflight, setPreflight] = useState<any>(null)
+  const [preflightByDevice, setPreflightByDevice] = useState<Record<string, any> | null>(null)
+  const [batchRuns, setBatchRuns] = useState<Array<{ run_id: string; device_udid?: string | null; status?: string }>>([])
   const [run, setRun] = useState<any>(null)
   const [detail, setDetail] = useState<any>(null)
   const [logs, setLogs] = useState<string[]>([])
@@ -85,10 +111,16 @@ export function ExecutionPage() {
   const [starting, setStarting] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [connectivity, setConnectivity] = useState<Record<string, unknown> | null>(null)
+  const [connectivityState, setConnectivityState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [connectivityError, setConnectivityError] = useState<string | null>(null)
+  const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null)
+
+  const pendingHandoffRef = useRef<ExecutionHandoffState | null>(null)
+  const lastConsumedNonceRef = useRef<number>(0)
 
   const openFailLogs = async (caseId: string) => {
-    if (!run?.run_id && !detail?.execution?.run_id) return
     const rid = run?.run_id || detail?.execution?.run_id
+    if (!rid) return
     setArtifactLoading(true)
     try {
       const data = await api.caseArtifacts(rid, caseId)
@@ -100,83 +132,226 @@ export function ExecutionPage() {
     }
   }
 
-  const selectedIds = useMemo(() => caseIds.split(',').map((s) => s.trim()).filter(Boolean), [caseIds])
-
   const runStatus = String(detail?.execution?.status || run?.status || '').toLowerCase()
   const runId = detail?.execution?.run_id || run?.run_id || ''
   const isRunActive = Boolean(runId) && isActiveRunStatus(runStatus)
 
-  const pickBestDeviceUdid = (rows: any[], current?: string) => {
-    const connected = rows.filter((d) => d.status === 'connected')
-    const physicalWithApp = connected.find(
-      (d) => !String(d.udid).startsWith('emulator-') && d.app_installed === true,
-    )
-    const anyWithApp = connected.find((d) => d.app_installed === true)
-    const physical = connected.find((d) => !String(d.udid).startsWith('emulator-'))
-    const anyConnected = connected[0]
-    const best = (physicalWithApp || anyWithApp || physical || anyConnected || rows[0])?.udid || ''
-
-    if (!current) return best
-    const currentRow = rows.find((d) => d.udid === current)
-    if (!currentRow || currentRow.status !== 'connected') return best
-    if (currentRow.app_installed === true) return current
-
-    const currentIsEmu = String(current).startsWith('emulator-')
-    if (currentIsEmu && physicalWithApp) return physicalWithApp.udid
-    if (currentRow.app_installed === false && anyWithApp && anyWithApp.udid !== current) {
-      return anyWithApp.udid
+  // Merge scripts + cases into one sequence-ordered selectable catalog
+  const selectableItems = useMemo(() => {
+    const scriptByCase = new Map<string, any>()
+    for (const s of availableScripts) {
+      scriptByCase.set(s.case_id, s)
     }
-    return current
+    const items: Array<{
+      case_id: string
+      module: string
+      title: string
+      sequence_index: number | null
+      readiness_status: string
+      has_script: boolean
+      syntax_valid: boolean
+      manual_only: boolean
+      approval_status: string
+      eligible: boolean
+      blocker_reason: string | null
+    }> = []
+
+    const extractBlocker = (sc: any): string | null => {
+      if (!sc) return null
+      if (sc.readiness_status !== 'Blocked' && sc.readiness_status !== 'Pending Developer ID Implementation') return null
+      try {
+        const sem = typeof sc.semantic_json === 'string' ? JSON.parse(sc.semantic_json) : sc.semantic_json
+        const reasons = sem?.blocked_reasons || sem?.nav_path_reasons || sem?.issues || []
+        if (Array.isArray(reasons) && reasons.length > 0) return String(reasons[0])
+      } catch {
+        /* ignore */
+      }
+      if (!sc.syntax_valid) return sc.syntax_message || 'Script syntax error'
+      if (sc.readiness_status === 'Pending Developer ID Implementation') {
+        return 'Pending Developer ID Implementation — missing Automation ID in Figma'
+      }
+      return 'Blocked — missing Figma locator or unresolved navigation path'
+    }
+
+    const seen = new Set<string>()
+    for (const tc of availableCases) {
+      seen.add(tc.case_id)
+      const sc = scriptByCase.get(tc.case_id)
+      const manualOnly = Boolean(sc?.manual_only) || /\bmanual\b/i.test(String(tc.automation_tag || ''))
+      const readiness =
+        sc?.readiness_status ||
+        tc.automation_readiness ||
+        (tc.has_script ? 'Pending Script Sync' : 'Not Generated')
+      const isPendingDevId = readiness === 'Pending Developer ID Implementation'
+      const eligible =
+        !manualOnly &&
+        (tc.approval_status || '').toLowerCase() === 'approved' &&
+        readiness !== 'Blocked' &&
+        !isPendingDevId
+      items.push({
+        case_id: tc.case_id,
+        module: tc.module || sc?.module || 'General',
+        title: tc.title || sc?.case_title || '',
+        sequence_index: tc.sequence_index ?? sc?.sequence_index ?? null,
+        readiness_status: readiness,
+        has_script: Boolean(sc) || Boolean(tc.has_script),
+        syntax_valid: sc ? Boolean(sc.syntax_valid) : true,
+        manual_only: manualOnly,
+        approval_status: tc.approval_status || 'draft',
+        eligible,
+        blocker_reason: manualOnly ? 'Manual-only case' : extractBlocker(sc),
+      })
+    }
+    for (const sc of availableScripts) {
+      if (seen.has(sc.case_id)) continue
+      const manualOnly = Boolean(sc.manual_only)
+      const isPendingDevId = sc.readiness_status === 'Pending Developer ID Implementation'
+      items.push({
+        case_id: sc.case_id,
+        module: sc.module || 'General',
+        title: sc.case_title || '',
+        sequence_index: sc.sequence_index ?? null,
+        readiness_status: sc.readiness_status || 'Pending Script Sync',
+        has_script: true,
+        syntax_valid: Boolean(sc.syntax_valid),
+        manual_only: manualOnly,
+        approval_status: 'approved',
+        eligible:
+          !manualOnly &&
+          Boolean(sc.syntax_valid) &&
+          sc.readiness_status !== 'Blocked' &&
+          !isPendingDevId,
+        blocker_reason: manualOnly ? 'Manual-only case' : extractBlocker(sc),
+      })
+    }
+    return items.sort((a, b) => {
+      const aHas = a.sequence_index != null ? 0 : 1
+      const bHas = b.sequence_index != null ? 0 : 1
+      if (aHas !== bHas) return aHas - bHas
+      if ((a.sequence_index ?? 1e9) !== (b.sequence_index ?? 1e9)) {
+        return (a.sequence_index ?? 1e9) - (b.sequence_index ?? 1e9)
+      }
+      return a.case_id.localeCompare(b.case_id)
+    })
+  }, [availableCases, availableScripts])
+
+  const modules = useMemo(() => {
+    const s = new Set<string>()
+    for (const item of selectableItems) {
+      if (item.module) s.add(item.module)
+    }
+    return [...s].sort()
+  }, [selectableItems])
+
+  const filteredCatalog = useMemo(() => {
+    const q = caseSearch.trim().toLowerCase()
+    return selectableItems.filter((item) => {
+      if (selectedModule && item.module !== selectedModule) return false
+      if (!q) return true
+      return (
+        item.case_id.toLowerCase().includes(q) ||
+        item.title.toLowerCase().includes(q) ||
+        item.module.toLowerCase().includes(q)
+      )
+    })
+  }, [selectableItems, selectedModule, caseSearch])
+
+  const selectedSet = useMemo(() => new Set(selectedCaseIds), [selectedCaseIds])
+
+  const toggleCaseId = (cid: string) => {
+    setSelectedCaseIds((prev) => (prev.includes(cid) ? prev.filter((x) => x !== cid) : [...prev, cid]))
   }
 
-  const refreshConnectivity = async () => {
+  const selectAllVisibleEligible = () => {
+    const eligibleIds = filteredCatalog.filter((i) => i.eligible).map((i) => i.case_id)
+    setSelectedCaseIds((prev) => [...new Set([...prev, ...eligibleIds])])
+  }
+
+  const clearSelection = () => {
+    setSelectedCaseIds([])
+    setSelectedModule('')
+    setCaseSearch('')
+    setHandoffSource(null)
+    setExecPlan(null)
+    setPreflightByDevice(null)
+  }
+
+  const toggleDeviceUdid = (udid: string) => {
+    setSelectedDeviceUdids((prev) => (prev.includes(udid) ? prev.filter((x) => x !== udid) : [...prev, udid]))
+  }
+
+  const selectAllConnectedDevices = () => {
+    const connected = devices.filter((d) => d.status === 'connected').map((d) => d.udid)
+    setSelectedDeviceUdids(connected)
+  }
+
+  const loadAppConfig = async (
+    plat: 'android' | 'ios',
+    opts?: { deviceUdid?: string; buildPath?: string },
+  ) => {
+    try {
+      const cfg = await api.executionAppConfig({
+        platform: plat,
+        device_udid: opts?.deviceUdid,
+        app_build_path: opts?.buildPath,
+      })
+      setAppPackage(cfg.app_package || '')
+      setAppActivity(cfg.app_activity || '')
+      setBundleId(cfg.bundle_id || '')
+      setAppConfigSources(cfg.sources || {})
+      if (cfg.appium_url) setAppiumUrl(cfg.appium_url)
+      if (cfg.app_build_path && !opts?.buildPath) setAppPath(cfg.app_build_path)
+      return cfg
+    } catch {
+      return null
+    }
+  }
+
+  const refreshConnectivity = async (
+    plat = platform,
+    pkgOverride?: string,
+    opts?: { silent?: boolean },
+  ) => {
+    if (!opts?.silent && !connectivity) setConnectivityState('loading')
     try {
       const snap = await api.deviceConnectivity({
+        platform: plat,
         appium_url: appiumUrl,
-        app_package: platform === 'android' ? appPackage || undefined : undefined,
+        app_package: plat === 'android' ? (pkgOverride ?? appPackage) || undefined : undefined,
       })
       setConnectivity(snap)
-      const unifiedDevices = (snap as any)?.devices
-      if (Array.isArray(unifiedDevices) && unifiedDevices.length > 0) {
-        setDevices(unifiedDevices)
-        setDeviceUdid((prev) => pickBestDeviceUdid(unifiedDevices, prev))
-      }
-    } catch {
-      setConnectivity(null)
-    }
-  }
-
-  const previewExecutionPlan = async () => {
-    setPlanBusy(true)
-    setError(null)
-    setMessage(null)
-    try {
-      const plan = await api.buildExecutionPlan({
-        platform,
-        case_ids: selectedIds.length ? selectedIds : undefined,
-        module: module || undefined,
-        reset_strategy: resetStrategy,
-        preserve_state_authorized: preserveAuthorized,
-        persist: true,
+      setConnectivityState('ready')
+      setConnectivityError(null)
+      setLastCheckedAt(String((snap as any)?.checked_at || new Date().toISOString()))
+      const unifiedDevices = Array.isArray((snap as any)?.devices) ? (snap as any).devices : []
+      setDevices(unifiedDevices)
+      setSelectedDeviceUdids((prev) => {
+        const valid = prev.filter((u) => unifiedDevices.some((d: any) => d.udid === u))
+        if (valid.length) return valid
+        const connected = unifiedDevices.filter((d: any) => d.status === 'connected')
+        const preferred =
+          connected.find((d: any) => !String(d.udid).startsWith('emulator-') && d.app_installed === true) ||
+          connected.find((d: any) => d.app_installed === true) ||
+          connected[0]
+        return preferred ? [preferred.udid] : []
       })
-      setExecPlan(plan)
-      setMessage(
-        `Execution plan ${plan.plan_id}: ${plan.summary?.journey_count ?? 0} journey(s), ` +
-          `${plan.summary?.executable_ready_cases ?? 0} ready / ${plan.summary?.blocked_cases ?? 0} blocked case(s).`,
-      )
+      // Auto-populate Android package/activity from connected device if still blank
+      const connected = unifiedDevices.filter((d: any) => d.status === 'connected')
+      if (plat === 'android' && connected.length > 0 && !(pkgOverride ?? appPackage)) {
+        await loadAppConfig('android', { deviceUdid: connected[0].udid })
+      }
+      return snap
     } catch (e: unknown) {
-      setError(String((e as Error).message || e))
-    } finally {
-      setPlanBusy(false)
+      const msg = String((e as Error)?.message || e || 'Connectivity probe failed')
+      setConnectivityState('error')
+      setConnectivityError(msg)
+      return null
     }
   }
 
-  const refreshDevices = async () => {
+  const refreshDevices = async (plat = platform, pkgOverride?: string) => {
     setError(null)
-    const rows = await api.devices(platform, platform === 'android' ? appPackage : undefined)
-    setDevices(rows)
-    setDeviceUdid((prev) => pickBestDeviceUdid(rows, prev))
-    await refreshConnectivity()
+    await refreshConnectivity(plat, pkgOverride)
   }
 
   const hydrateActiveRun = async () => {
@@ -192,50 +367,145 @@ export function ExecutionPage() {
     }
   }
 
+  // Capture explicit one-time execution handoff passed via router state from Test Cases or Scripts
   useEffect(() => {
-    const stored = localStorage.getItem(selectedCasesKey(project?.id))
-    if (stored) {
-      try {
-        const ids = JSON.parse(stored)
-        if (Array.isArray(ids) && ids.length) setCaseIds(ids.join(','))
-      } catch {
-        /* ignore */
-      }
+    const rawState = (location.state as { executionHandoff?: ExecutionHandoffState } | null)?.executionHandoff
+    if (!rawState || !project) return
+    if (rawState.projectId !== project.id) {
+      // Drop stale cross-project handoff silently
+      navigate('/execution', { replace: true, state: null })
+      return
     }
-    if (project?.app_package) setAppPackage(project.app_package)
-    if (project?.bundle_id) setBundleId(project.bundle_id)
-    refreshDevices().catch((e) => setError(String(e.message || e)))
-    api.apps().then((r) => setApps(r.items)).catch(() => undefined)
-    api
-      .executionApps()
-      .then((r) => {
-        if (r.items?.length) {
-          setApps((prev) => {
-            const seen = new Set(prev.map((p: any) => p.path))
-            const merged = [...prev]
-            for (const item of r.items) {
-              if (!seen.has(item.path)) merged.push({ name: item.filename, path: item.path })
-            }
-            return merged
-          })
+    if (rawState.nonce === lastConsumedNonceRef.current) return
+    lastConsumedNonceRef.current = rawState.nonce
+    pendingHandoffRef.current = rawState
+    if (rawState.platform && rawState.platform !== platform) {
+      setPlatform(rawState.platform)
+    } else {
+      setSelectedCaseIds(rawState.caseIds || [])
+      setSelectedModule(rawState.module || '')
+      setHandoffSource(rawState.source === 'scripts' ? 'Scripts' : 'Test Cases')
+      if (rawState.summaryMessage) setMessage(rawState.summaryMessage)
+      pendingHandoffRef.current = null
+    }
+    // Clear navigation state so refreshing /execution opens clean without stale filters
+    navigate('/execution', { replace: true, state: null })
+  }, [location.state, project?.id])
+
+  // Strict state reset & reload whenever project or platform changes — ZERO stale leakage!
+  useEffect(() => {
+    if (!project?.id) return
+    const pending =
+      pendingHandoffRef.current &&
+      pendingHandoffRef.current.projectId === project.id &&
+      pendingHandoffRef.current.platform === platform
+        ? pendingHandoffRef.current
+        : null
+
+    if (pending) {
+      setSelectedCaseIds(pending.caseIds || [])
+      setSelectedModule(pending.module || '')
+      setHandoffSource(pending.source === 'scripts' ? 'Scripts' : 'Test Cases')
+      setMessage(pending.summaryMessage || null)
+      pendingHandoffRef.current = null
+    } else {
+      // Direct open or project/platform switch: start clean with ZERO stale case/module filters
+      setSelectedCaseIds([])
+      setSelectedModule('')
+      setHandoffSource(null)
+      setMessage(null)
+    }
+
+    setCaseSearch('')
+    setExecPlan(null)
+    setPreflightByDevice(null)
+    setSelectedDeviceUdids([])
+    setBatchRuns([])
+    setRun(null)
+    setDetail(null)
+    setLogs([])
+    setError(null)
+    setAppPath('')
+    setAppPackage('')
+    setAppActivity('')
+    setBundleId('')
+    setAppConfigSources({})
+
+    let cancelled = false
+    const bootstrap = async () => {
+      // Fire connectivity probe immediately so ADB/Appium/Devices never wait on script/case loading
+      const cfgPromise = loadAppConfig(platform)
+      cfgPromise.then((cfg) => {
+        if (!cancelled) {
+          refreshDevices(platform, cfg?.app_package || undefined).catch((e) =>
+            setError(String(e.message || e)),
+          )
         }
       })
-      .catch(() => undefined)
-    const wf = loadWorkflowContext(project?.id)
-    if (wf.appBuildPath && !appPath) setAppPath(wf.appBuildPath)
-    if (wf.deviceUdid && !deviceUdid) setDeviceUdid(wf.deviceUdid)
-    hydrateActiveRun()
-  }, [platform, project?.id])
 
+      api
+        .testCases({ page: 1, page_size: 500 })
+        .then((tcResp) => {
+          if (!cancelled) setAvailableCases(tcResp?.items || [])
+        })
+        .catch((e) => {
+          if (!cancelled) {
+            setAvailableCases([])
+            setError(`Failed to load test cases: ${String((e as Error)?.message || e)}`)
+          }
+        })
+
+      api
+        .scripts({ platform })
+        .then((scriptRows) => {
+          if (!cancelled) setAvailableScripts(scriptRows || [])
+        })
+        .catch((e) => {
+          if (!cancelled) {
+            setAvailableScripts([])
+            setError(`Failed to load scripts: ${String((e as Error)?.message || e)}`)
+          }
+        })
+
+      Promise.all([
+        api.apps().catch(() => ({ items: [] })),
+        api.executionApps().catch(() => ({ items: [] })),
+      ]).then(([appList, execApps]) => {
+        if (cancelled) return
+        const mergedApps: any[] = [...(appList.items || [])]
+        const seen = new Set(mergedApps.map((p: any) => p.path))
+        for (const item of execApps.items || []) {
+          if (!seen.has(item.path)) {
+            mergedApps.push({ name: item.filename, path: item.path })
+            seen.add(item.path)
+          }
+        }
+        setApps(mergedApps)
+      })
+
+      await hydrateActiveRun()
+    }
+    bootstrap()
+    return () => {
+      cancelled = true
+    }
+  }, [project?.id, platform])
+
+  // Lightweight background connectivity polling (12s) — auto-detects USB attach/detach & Appium restarts
   useEffect(() => {
-    if (platform !== 'android') return
-    refreshDevices().catch(() => undefined)
-  }, [appPackage])
+    if (!project?.id || isRunActive) return
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return
+      refreshConnectivity(platform, appPackage || undefined, { silent: true })
+    }, 12000)
+    return () => window.clearInterval(timer)
+  }, [project?.id, platform, appPackage, appiumUrl, isRunActive])
 
+  // Stream live execution logs via WebSocket + 2s polling
   useEffect(() => {
     if (!run?.run_id) return
-    const wsProto = location.protocol === 'https:' ? 'wss' : 'ws'
-    const ws = new WebSocket(`${wsProto}://${location.host}/api/ws/execution/${run.run_id}`)
+    const wsProto = window.location.protocol === 'https:' ? 'wss' : 'ws'
+    const ws = new WebSocket(`${wsProto}://${window.location.host}/api/ws/execution/${run.run_id}`)
     ws.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data)
@@ -267,40 +537,131 @@ export function ExecutionPage() {
     }
   }, [run?.run_id])
 
-  const body = () => ({
-    platform,
-    case_ids: selectedIds,
-    module: module || undefined,
-    device_udid: deviceUdid || undefined,
-    appium_url: appiumUrl,
-    app_package: platform === 'android' ? appPackage : undefined,
-    app_activity: platform === 'android' ? appActivity : undefined,
-    bundle_id: platform === 'ios' ? bundleId : undefined,
-    app_path: appPath || undefined,
-  })
-
-  const runPreflight = async () => {
-    setMessage(null)
+  const previewExecutionPlan = async () => {
+    setPlanBusy(true)
     setError(null)
+    setMessage(null)
     try {
-      const result = await api.preflight(body())
-      setPreflight(result)
+      const plan = await api.buildExecutionPlan({
+        platform,
+        case_ids: selectedCaseIds.length ? selectedCaseIds : undefined,
+        module: !selectedCaseIds.length && selectedModule ? selectedModule : undefined,
+        reset_strategy: resetStrategy,
+        preserve_state_authorized: preserveAuthorized,
+        persist: true,
+      })
+      setExecPlan(plan)
+      setMessage(
+        `Execution plan ${plan.plan_id}: ${plan.summary?.journey_count ?? 0} journey(s), ` +
+          `${plan.summary?.executable_ready_cases ?? 0} ready / ${plan.summary?.blocked_cases ?? 0} blocked case(s).`,
+      )
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setPlanBusy(false)
+    }
+  }
+
+  const switchToBatchRun = async (targetRunId: string) => {
+    try {
+      const d = await api.execution(targetRunId)
+      setRun(d.execution)
+      applyExecutionDetail(d, setDetail, setRun, setLogs)
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     }
   }
 
-  const start = async () => {
+  // Unified single execution flow: auto-generates missing/stale scripts + automatic preflight + multi-device dispatch
+  const startUnified = async () => {
     if (isRunActive || starting) return
+    setStarting(true)
     setMessage(null)
     setError(null)
-    setLogs([])
-    setStarting(true)
     try {
-      const execution = (await api.startExecution(body())) as any
-      setRun(execution)
-      setDetail({ execution, results: [], progress: {} })
-      setMessage(`Started execution run ${execution.run_id}.`)
+      const reqBase = {
+        platform,
+        case_ids: selectedCaseIds.length ? selectedCaseIds : undefined,
+        module: !selectedCaseIds.length && selectedModule ? selectedModule : undefined,
+        run_all: selectedCaseIds.length === 0 && !selectedModule,
+        device_udid: selectedDeviceUdids.length === 1 ? selectedDeviceUdids[0] : undefined,
+        device_udids: selectedDeviceUdids.length > 0 ? selectedDeviceUdids : undefined,
+        appium_url: appiumUrl || undefined,
+        app_package: platform === 'android' ? appPackage || undefined : undefined,
+        app_activity: platform === 'android' ? appActivity || undefined : undefined,
+        app_build_path: appPath || undefined,
+        bundle_id: platform === 'ios' ? bundleId || undefined : undefined,
+        reset_strategy: resetStrategy,
+        preserve_state_authorized: preserveAuthorized,
+        auto_generate_scripts: true,
+      }
+
+      // Step 1: Automatic preflight & script preparation preview (never launches device)
+      const preview = await api.startUnifiedExecution({ ...reqBase, authorize_device: false })
+      setPreflightByDevice(preview.preflight_by_device || null)
+      if (preview.app_config) {
+        if (!appPackage && preview.app_config.app_package) setAppPackage(preview.app_config.app_package)
+        if (!appActivity && preview.app_config.app_activity) setAppActivity(preview.app_config.app_activity)
+        if (!bundleId && preview.app_config.bundle_id) setBundleId(preview.app_config.bundle_id)
+      }
+
+      const plan = preview.plan || {}
+      if (!plan.executable_count) {
+        setMessage(
+          `Execution plan ready: 0 executable scripts (${plan.blocked_count || 0} blocked, ` +
+            `${preview.handoff?.excluded_manual_count || 0} manual-only excluded).`,
+        )
+        return
+      }
+      if (!preview.preflight_ok) {
+        setError(
+          `Automatic preflight found environment issues (${preview.message}). Review Preflight Results below before starting.`,
+        )
+        return
+      }
+
+      const targets = (preview.target_devices || []).length
+        ? preview.target_devices.join(', ')
+        : 'auto-detected device'
+      const autoGenNote = preview.handoff?.auto_generated_case_ids?.length
+        ? `\n• Auto-generated/refreshed scripts: ${preview.handoff.auto_generated_case_ids.length}`
+        : ''
+      const manualNote = preview.handoff?.excluded_manual_count
+        ? `\n• Manual-only excluded: ${preview.handoff.excluded_manual_count}`
+        : ''
+      const ok = window.confirm(
+        `Start unified ${platform.toUpperCase()} Appium Python execution?\n` +
+          `• Target device(s): ${targets}\n` +
+          `• App: ${preview.app_config?.app_package || preview.app_config?.bundle_id || '(default)'}\n` +
+          `• Executable scripts: ${plan.executable_count} (${plan.blocked_count || 0} blocked skipped)` +
+          autoGenNote +
+          manualNote +
+          `\n• Locators validated automatically during execution.`,
+      )
+      if (!ok) {
+        setMessage('Execution cancelled before device launch.')
+        return
+      }
+
+      // Step 2: Authorized unified launch (supports simultaneous multi-device runs)
+      setLogs([])
+      const started = await api.startUnifiedExecution({ ...reqBase, authorize_device: true })
+      if (started.run_id) {
+        const runsList = Array.isArray(started.runs) ? started.runs : [{ run_id: started.run_id, status: started.status }]
+        setBatchRuns(runsList)
+        saveWorkflowContext(project?.id, {
+          runId: started.run_id,
+          deviceUdid: selectedDeviceUdids[0] || '',
+        })
+        setRun({ run_id: started.run_id, status: started.status })
+        const d = await api.execution(started.run_id)
+        applyExecutionDetail(d, setDetail, setRun, setLogs)
+        setMessage(
+          runsList.length > 1
+            ? `Started simultaneous execution across ${runsList.length} devices (Batch ${started.batch_id}).`
+            : `Execution run started: ${started.run_id}`,
+        )
+      }
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -334,64 +695,41 @@ export function ExecutionPage() {
       setAppPath(saved.path)
       setApps((prev) => [{ name: saved.filename, path: saved.path }, ...prev.filter((a) => a.path !== saved.path)])
       saveWorkflowContext(project?.id, { appBuildPath: saved.path })
-      setMessage(`Uploaded build ${saved.filename} (${Math.round((saved.size_bytes || 0) / 1024)} KB)`)
+      const inventory = saved.apk_inventory
+      if (inventory?.package) {
+        setAppPackage(inventory.package)
+        setAppConfigSources((prev) => ({ ...prev, app_package: 'uploaded_build' }))
+      }
+      if (inventory?.launch_activity) {
+        setAppActivity(inventory.launch_activity)
+        setAppConfigSources((prev) => ({ ...prev, app_activity: 'uploaded_build' }))
+      }
+      await refreshProjects().catch(() => undefined)
+      const summary = inventory
+        ? ` · APK static inventory: ${inventory.package || 'package unknown'}${inventory.version_name ? ` v${inventory.version_name}` : ''}${inventory.launch_activity ? ` · Activity: ${inventory.launch_activity}` : ''}, ${inventory.dex_count} DEX, ${inventory.flutter_detected ? 'Flutter detected' : 'Flutter not detected'}`
+        : ''
+      setMessage(`Uploaded build ${saved.filename} (${Math.round((saved.size_bytes || 0) / 1024)} KB)${summary}`)
     } catch (e: unknown) {
       setError(`APK/IPA upload failed: ${String((e as Error).message || e)}`)
     }
   }
 
-  const startAdapterRun = async () => {
-    setStarting(true)
-    setMessage(null)
+  const saveAppConfigToProject = async () => {
+    if (!project) return
     setError(null)
     try {
-      const preview = await api.startScriptAdapterExecution({
-        platform,
-        case_ids: selectedIds.length ? selectedIds : undefined,
-        device_udid: deviceUdid || undefined,
-        appium_url: appiumUrl || undefined,
-        app_package: platform === 'android' ? appPackage : undefined,
-        app_activity: platform === 'android' ? appActivity : undefined,
-        app_build_path: appPath || undefined,
-        bundle_id: platform === 'ios' ? bundleId : undefined,
-        authorize_device: false,
+      await api.updateProject(project.id, {
+        app_package: platform === 'android' ? appPackage.trim() : undefined,
+        bundle_id: platform === 'ios' ? bundleId.trim() : undefined,
       })
-      const plan = preview.plan || {}
-      if (!plan.executable_count) {
-        setMessage(
-          `Adapter plan: 0 executable scripts (${plan.blocked_count || 0} blocked/draft). Verify locators before device execution.`,
-        )
-        return
-      }
-      const ok = window.confirm(
-        `Execute ${plan.executable_count} validated Appium Python script(s) on ${deviceUdid || 'auto-detected device'}? (${plan.blocked_count || 0} blocked scripts will be skipped)`,
-      )
-      if (!ok) {
-        setMessage('Device execution cancelled before launch.')
-        return
-      }
-      const started = await api.startScriptAdapterExecution({
-        platform,
-        case_ids: selectedIds.length ? selectedIds : undefined,
-        device_udid: deviceUdid || undefined,
-        appium_url: appiumUrl || undefined,
-        app_package: platform === 'android' ? appPackage : undefined,
-        app_activity: platform === 'android' ? appActivity : undefined,
-        app_build_path: appPath || undefined,
-        bundle_id: platform === 'ios' ? bundleId : undefined,
-        authorize_device: true,
-      })
-      if (started.run_id) {
-        saveWorkflowContext(project?.id, { runId: started.run_id, deviceUdid: deviceUdid || '' })
-        setRun({ run_id: started.run_id, status: started.status })
-        const d = await api.execution(started.run_id)
-        applyExecutionDetail(d, setDetail, setRun, setLogs)
-        setMessage(`Generated Script Adapter run started: ${started.run_id}`)
-      }
+      await refreshProjects()
+      setAppConfigSources((prev) => ({
+        ...prev,
+        ...(platform === 'android' ? { app_package: 'project_config' } : { bundle_id: 'project_config' }),
+      }))
+      setMessage(`Saved ${platform.toUpperCase()} app identifier to project "${project.name}".`)
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
-    } finally {
-      setStarting(false)
     }
   }
 
@@ -422,13 +760,33 @@ export function ExecutionPage() {
 
   const adbOk = Boolean((connectivity?.adb as { available?: boolean } | undefined)?.available)
   const appiumOk = Boolean(
-    (connectivity?.appium as { android?: { reachable?: boolean } } | undefined)?.android?.reachable,
+    platform === 'android'
+      ? (connectivity?.appium as { android?: { reachable?: boolean } } | undefined)?.android?.reachable
+      : (connectivity?.appium as { ios?: { reachable?: boolean } } | undefined)?.ios?.reachable,
   )
   const driverSummary = String(
     (connectivity as any)?.driver_info?.summary ||
-      (connectivity?.appium as { android?: { readable_status?: string } } | undefined)?.android?.readable_status ||
+      (platform === 'android'
+        ? (connectivity?.appium as { android?: { readable_status?: string } } | undefined)?.android?.readable_status
+        : (connectivity?.appium as { ios?: { readable_status?: string } } | undefined)?.ios?.readable_status) ||
       appiumUrl,
   )
+  const connectivityDiagnostics: string[] = Array.isArray((connectivity as any)?.diagnostics)
+    ? (connectivity as any).diagnostics
+    : []
+
+  const approvedCount = selectableItems.filter((i) => i.approval_status.toLowerCase() === 'approved').length
+  const eligibleCount = selectableItems.filter((i) => i.eligible).length
+  const scriptedCount = selectableItems.filter((i) => i.has_script).length
+  const readyCount = selectableItems.filter(
+    (i) =>
+      i.readiness_status === 'Design Ready / Pending Runtime Validation' ||
+      i.readiness_status === 'Ready for Execution' ||
+      i.readiness_status === 'Runtime Verified',
+  ).length
+  const blockedCount = selectableItems.filter((i) => i.readiness_status === 'Blocked' && !i.manual_only).length
+  const manualOnlyCount = selectableItems.filter((i) => i.manual_only).length
+
   const workersOnline = Number((connectivity?.workers as { online?: number } | undefined)?.online ?? 0)
   const workersTotal = Number((connectivity?.workers as { total?: number } | undefined)?.total ?? 0)
   const workersLabel = String(
@@ -441,10 +799,26 @@ export function ExecutionPage() {
       : devices.filter((d) => d.status === 'connected').length
   const totalDeviceCount = unifiedCounts?.total != null ? Number(unifiedCounts.total) : devices.length
   const execModeSummary = String(
-    (connectivity as any)?.execution_mode?.summary || 'Local USB execution supported',
+    (connectivity as any)?.execution_mode?.summary || 'Local USB & multi-device execution supported',
   )
 
-  const progressCurrent = detail?.progress?.current || 0
+  const startDisabledReason = isRunActive
+    ? 'An execution run is currently active.'
+    : starting
+      ? 'Preparing execution and running preflight checks…'
+      : connectivityState === 'error'
+        ? `Connectivity check failed: ${connectivityError || 'backend unreachable'}`
+        : platform === 'android' && connectivityState === 'ready' && !adbOk
+          ? 'ADB executable not found on PATH.'
+          : connectivityState === 'ready' && !appiumOk
+            ? `Appium server is offline at ${appiumUrl}. Start Appium first.`
+            : connectivityState === 'ready' && connectedCount === 0
+              ? 'No connected devices detected. Connect a USB device with USB debugging enabled.'
+              : eligibleCount === 0
+                ? '0 execution-eligible cases. Resolve blocked scripts or generate missing scripts first.'
+                : null
+
+  const progressCurrent = detail?.progress?.completed ?? detail?.progress?.current ?? 0
   const progressTotal = detail?.execution?.total || 0
   const progressPct = progressTotal > 0 ? Math.round((progressCurrent / progressTotal) * 100) : 0
 
@@ -454,9 +828,9 @@ export function ExecutionPage() {
         title="Automation Execution"
         subtitle={
           <>
-            Physical device Appium Python execution for{' '}
-            <span className="font-semibold text-navy-950 dark:text-white">{project?.name}</span> · preflight checks,
-            live logs, cancellation, retries, and failure artifacts.
+            Unified Appium Python execution for{' '}
+            <span className="font-semibold text-navy-950 dark:text-white">{project?.name}</span> · automatic
+            preflight, simultaneous multi-device runs, in-execution locator validation, live logs, and 10-sheet reports.
           </>
         }
         badge={runId ? <Badge className={statusBadge(runStatus || 'queued')}>Run: {runStatus || 'queued'}</Badge> : null}
@@ -464,79 +838,161 @@ export function ExecutionPage() {
           <>
             <ClearModuleDataButton module="automation_execution" />
             <div className="inline-flex rounded-lg border border-border bg-surface p-0.5 text-xs">
-            <button
-              type="button"
-              disabled={isRunActive}
-              onClick={() => setPlatform('android')}
-              className={cn(
-                'rounded-md px-3 py-1.5 font-semibold transition',
-                platform === 'android' ? 'bg-navy-900 text-white dark:bg-accent' : 'text-muted hover:text-navy-950',
-              )}
-            >
-              Android
-            </button>
-            <button
-              type="button"
-              disabled={isRunActive}
-              onClick={() => setPlatform('ios')}
-              className={cn(
-                'rounded-md px-3 py-1.5 font-semibold transition',
-                platform === 'ios' ? 'bg-navy-900 text-white dark:bg-accent' : 'text-muted hover:text-navy-950',
-              )}
-            >
-              iOS
-            </button>
-          </div>
+              <button
+                type="button"
+                disabled={isRunActive}
+                onClick={() => setPlatform('android')}
+                className={cn(
+                  'rounded-md px-3 py-1.5 font-semibold transition',
+                  platform === 'android' ? 'bg-navy-900 text-white dark:bg-accent' : 'text-muted hover:text-navy-950',
+                )}
+              >
+                Android
+              </button>
+              <button
+                type="button"
+                disabled={isRunActive}
+                onClick={() => setPlatform('ios')}
+                className={cn(
+                  'rounded-md px-3 py-1.5 font-semibold transition',
+                  platform === 'ios' ? 'bg-navy-900 text-white dark:bg-accent' : 'text-muted hover:text-navy-950',
+                )}
+              >
+                iOS
+              </button>
+            </div>
           </>
         }
       />
 
       {error && <AlertBanner tone="error" message={error} />}
+      {connectivityState === 'error' && connectivityError && (
+        <AlertBanner
+          tone="error"
+          title="Device / Appium connectivity check failed"
+          message={connectivityError}
+          action={
+            <Button size="sm" variant="secondary" onClick={() => refreshDevices()}>
+              Retry Probe
+            </Button>
+          }
+        />
+      )}
+      {connectivityState === 'ready' && connectivityDiagnostics.length > 0 && (
+        <AlertBanner
+          tone="warning"
+          title="Connectivity diagnostics"
+          message={connectivityDiagnostics.join(' · ')}
+        />
+      )}
       {message && <AlertBanner tone="info" message={message} />}
 
       {/* Connectivity KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard
           label="ADB Bridge"
-          value={connectivity ? (adbOk ? 'Available' : 'Missing') : '…'}
-          hint={String((connectivity?.adb as { detail?: string } | undefined)?.detail || 'Read-only ADB probe')}
-          tone={adbOk ? 'pass' : 'fail'}
+          value={
+            connectivityState === 'error'
+              ? 'Error'
+              : connectivity
+                ? adbOk
+                  ? 'Available'
+                  : 'Missing'
+                : 'Checking…'
+          }
+          hint={
+            connectivityState === 'error'
+              ? connectivityError || 'Probe failed'
+              : String((connectivity?.adb as { detail?: string } | undefined)?.detail || 'Read-only ADB probe')
+          }
+          tone={connectivityState === 'error' ? 'fail' : connectivity ? (adbOk ? 'pass' : 'fail') : 'default'}
           icon={<Terminal className="h-4 w-4" />}
         />
         <KpiCard
           label="Appium Server"
-          value={connectivity ? (appiumOk ? 'Reachable' : 'Offline') : '…'}
-          hint={driverSummary}
-          tone={appiumOk ? 'pass' : 'blocked'}
+          value={
+            connectivityState === 'error'
+              ? 'Error'
+              : connectivity
+                ? appiumOk
+                  ? 'Reachable'
+                  : 'Offline'
+                : 'Checking…'
+          }
+          hint={connectivityState === 'error' ? connectivityError || 'Probe failed' : driverSummary}
+          tone={connectivityState === 'error' ? 'fail' : connectivity ? (appiumOk ? 'pass' : 'blocked') : 'default'}
           icon={<Wifi className="h-4 w-4" />}
         />
         <KpiCard
-          label="Physical Devices"
+          label="Connected Devices"
           value={`${connectedCount}/${totalDeviceCount}`}
-          hint={execModeSummary}
+          hint={lastCheckedAt ? `${execModeSummary}` : execModeSummary}
           tone={connectedCount > 0 ? 'pass' : 'default'}
           icon={<Smartphone className="h-4 w-4" />}
         />
         <KpiCard
-          label="Execution Mode / Workers"
-          value={workersTotal > 0 ? `${workersOnline}/${workersTotal}` : 'Local USB'}
-          hint={workersLabel}
-          tone={connectedCount > 0 || workersOnline > 0 ? 'pass' : 'default'}
+          label="Selected Scope"
+          value={
+            selectedCaseIds.length > 0
+              ? `${selectedCaseIds.length} Case(s)`
+              : selectedModule
+                ? selectedModule
+                : 'Full Eligible Suite'
+          }
+          hint={
+            handoffSource
+              ? `Passed directly from ${handoffSource}`
+              : `${eligibleCount} eligible · ${workersLabel}`
+          }
+          tone={selectedCaseIds.length > 0 ? 'accent' : 'default'}
           icon={<Cpu className="h-4 w-4" />}
         />
       </div>
 
-      {/* Physical Device Cards + Run Config */}
+      {/* Synchronized Automation Readiness Counts */}
+      <div className="grid grid-cols-3 md:grid-cols-6 gap-2.5 text-xs">
+        <div className="rounded-xl border border-border bg-surface px-3 py-2">
+          <div className="text-[11px] text-muted">Approved</div>
+          <div className="text-lg font-semibold tabular-nums">{approvedCount}</div>
+        </div>
+        <div className="rounded-xl border border-border bg-surface px-3 py-2">
+          <div className="text-[11px] text-muted">Automation Eligible</div>
+          <div className="text-lg font-semibold tabular-nums text-accent">{eligibleCount}</div>
+        </div>
+        <div className="rounded-xl border border-border bg-surface px-3 py-2">
+          <div className="text-[11px] text-muted">Scripted ({platform.toUpperCase()})</div>
+          <div className="text-lg font-semibold tabular-nums">{scriptedCount}</div>
+        </div>
+        <div className="rounded-xl border border-border bg-surface px-3 py-2">
+          <div className="text-[11px] text-muted">Design Ready / Ready</div>
+          <div className="text-lg font-semibold tabular-nums text-pass">{readyCount}</div>
+        </div>
+        <div className="rounded-xl border border-border bg-surface px-3 py-2">
+          <div className="text-[11px] text-muted">Blocked</div>
+          <div className="text-lg font-semibold tabular-nums text-fail">{blockedCount}</div>
+        </div>
+        <div className="rounded-xl border border-border bg-surface px-3 py-2">
+          <div className="text-[11px] text-muted">Manual-Only</div>
+          <div className="text-lg font-semibold tabular-nums text-muted">{manualOnlyCount}</div>
+        </div>
+      </div>
+
+      {/* Execution Config + Multi-Device Cards */}
       <div className="grid xl:grid-cols-12 gap-4">
         <SectionCard
           className="xl:col-span-8"
-          title="Execution Configuration & Controls"
-          subtitle="Select target build, device, and test cases. Run Preflight before starting a physical device run."
+          title="Unified Execution Configuration"
+          subtitle="Package, launch activity, and connected devices auto-populate per project. Preflight runs automatically when you click Start Execution."
           actions={
-            <Button size="sm" variant="secondary" onClick={refreshDevices} disabled={isRunActive}>
-              <RefreshCw className="h-3.5 w-3.5" />
-              Refresh Devices
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button size="sm" variant="secondary" onClick={saveAppConfigToProject} disabled={isRunActive}>
+                Save App Config
+              </Button>
+              <Button size="sm" variant="secondary" onClick={() => refreshDevices()} disabled={isRunActive}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                Refresh Devices
+              </Button>
+            </div>
           }
         >
           <div className="space-y-4">
@@ -546,56 +1002,95 @@ export function ExecutionPage() {
                 <Input value={appiumUrl} onChange={(e) => setAppiumUrl(e.target.value)} disabled={isRunActive} />
               </div>
               <div className="space-y-1">
-                <label className="text-xs font-semibold text-muted">Target Device</label>
+                <label className="text-xs font-semibold text-muted">Clean-State Reset Strategy</label>
                 <select
+                  aria-label="Clean-state reset strategy"
                   className="h-9 w-full rounded-lg border border-border bg-surface px-3 text-sm disabled:opacity-50"
-                  value={deviceUdid}
-                  onChange={(e) => setDeviceUdid(e.target.value)}
+                  value={resetStrategy}
+                  onChange={(e) => setResetStrategy(e.target.value as any)}
                   disabled={isRunActive}
                 >
-                  <option value="">Auto-detect (prefer physical with app)</option>
-                  {devices.map((d) => {
-                    const appLabel = d.app_installed === true ? 'app ✓' : d.app_installed === false ? 'app ✗' : 'app ?'
-                    const kind = String(d.udid).startsWith('emulator-') ? 'emulator' : 'device'
-                    return (
-                      <option key={d.udid} value={d.udid}>
-                        {d.name || d.udid} · {kind} · {d.status} · {appLabel}
-                      </option>
-                    )
-                  })}
+                  <option value="clean_run_start">Clean State at Run Start — Default</option>
+                  <option value="clean_per_journey">Clean State per Independent Journey</option>
+                  <option value="preserve_state">Preserve App State — Explicit QA Authorization</option>
                 </select>
-                {deviceUdid && devices.some((d) => d.udid === deviceUdid && d.app_installed === false) && (
-                  <p className="text-[11px] text-blocked">
-                    Selected device does not have {appPackage} installed yet. Upload an APK below or pick a device marked app ✓.
-                  </p>
+                {resetStrategy === 'preserve_state' && (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-blocked pt-1">
+                    <input
+                      type="checkbox"
+                      checked={preserveAuthorized}
+                      onChange={(e) => setPreserveAuthorized(e.target.checked)}
+                    />
+                    I explicitly authorize preserving existing app state for this run
+                  </label>
                 )}
               </div>
 
               {platform === 'android' ? (
                 <>
                   <div className="space-y-1">
-                    <label className="text-xs font-semibold text-muted">Android App Package</label>
-                    <Input value={appPackage} onChange={(e) => setAppPackage(e.target.value)} disabled={isRunActive} />
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-semibold text-muted">Android App Package</label>
+                      {appConfigSources.app_package && (
+                        <span className="text-[10px] font-medium text-accent">
+                          {SOURCE_LABELS[appConfigSources.app_package] || appConfigSources.app_package}
+                        </span>
+                      )}
+                    </div>
+                    <Input
+                      value={appPackage}
+                      onChange={(e) => setAppPackage(e.target.value)}
+                      placeholder="Auto-populated from project, APK, or device"
+                      disabled={isRunActive}
+                    />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-xs font-semibold text-muted">Launch Activity</label>
-                    <Input value={appActivity} onChange={(e) => setAppActivity(e.target.value)} disabled={isRunActive} />
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-xs font-semibold text-muted">Launch Activity</label>
+                      {appConfigSources.app_activity && (
+                        <span className="text-[10px] font-medium text-accent">
+                          {SOURCE_LABELS[appConfigSources.app_activity] || appConfigSources.app_activity}
+                        </span>
+                      )}
+                    </div>
+                    <Input
+                      value={appActivity}
+                      onChange={(e) => setAppActivity(e.target.value)}
+                      placeholder="Auto-resolved from APK, device, or package"
+                      disabled={isRunActive}
+                    />
                   </div>
                 </>
               ) : (
                 <div className="md:col-span-2 space-y-1">
-                  <label className="text-xs font-semibold text-muted">iOS Bundle ID</label>
-                  <Input value={bundleId} onChange={(e) => setBundleId(e.target.value)} disabled={isRunActive} />
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-semibold text-muted">iOS Bundle ID</label>
+                    {appConfigSources.bundle_id && (
+                      <span className="text-[10px] font-medium text-accent">
+                        {SOURCE_LABELS[appConfigSources.bundle_id] || appConfigSources.bundle_id}
+                      </span>
+                    )}
+                  </div>
+                  <Input
+                    value={bundleId}
+                    onChange={(e) => setBundleId(e.target.value)}
+                    placeholder="Auto-populated from project config or IPA"
+                    disabled={isRunActive}
+                  />
                 </div>
               )}
 
-              <div className="space-y-1">
+              <div className="md:col-span-2 space-y-1">
                 <label className="text-xs font-semibold text-muted">APK / IPA Build (optional)</label>
                 <div className="flex gap-2">
                   <select
                     className="h-9 flex-1 rounded-lg border border-border bg-surface px-3 text-sm disabled:opacity-50"
                     value={appPath}
-                    onChange={(e) => setAppPath(e.target.value)}
+                    onChange={async (e) => {
+                      const nextPath = e.target.value
+                      setAppPath(nextPath)
+                      if (nextPath) await loadAppConfig(platform, { buildPath: nextPath })
+                    }}
                     disabled={isRunActive}
                   >
                     <option value="">Use already installed app</option>
@@ -619,69 +1114,187 @@ export function ExecutionPage() {
                   </label>
                 </div>
               </div>
+            </div>
 
-              <div className="space-y-1">
-                <label className="text-xs font-semibold text-muted">Module Filter (optional)</label>
-                <Input
-                  value={module}
-                  onChange={(e) => setModule(e.target.value)}
-                  placeholder="02 Onboarding"
-                  disabled={isRunActive}
-                />
+            {/* Searchable Case & Module Multi-Select */}
+            <div className="rounded-xl border border-border bg-slate-50/50 dark:bg-slate-900/30 p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold text-navy-950 dark:text-white">
+                    Test Cases &amp; Module Selection
+                    {handoffSource && (
+                      <Badge className="ml-2 bg-blue-50 text-blue-700 border border-blue-200 dark:bg-blue-950/60 dark:text-blue-200">
+                        From {handoffSource}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-muted">
+                    Ordered by approved Figma/DFD sequence · manual-only cases excluded automatically · leave empty to
+                    run full eligible suite
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={isRunActive || filteredCatalog.length === 0}
+                    onClick={selectAllVisibleEligible}
+                  >
+                    Select Eligible ({filteredCatalog.filter((i) => i.eligible).length})
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={isRunActive || (selectedCaseIds.length === 0 && !selectedModule && !caseSearch)}
+                    onClick={clearSelection}
+                  >
+                    Clear Selection
+                  </Button>
+                </div>
               </div>
 
-              <div className="md:col-span-2 grid md:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-muted">Clean-State Reset Strategy</label>
-                  <select
-                    aria-label="Clean-state reset strategy"
-                    className="h-9 w-full rounded-lg border border-border bg-surface px-3 text-sm disabled:opacity-50"
-                    value={resetStrategy}
-                    onChange={(e) => setResetStrategy(e.target.value as any)}
-                    disabled={isRunActive}
-                  >
-                    <option value="clean_run_start">Clean State at Run Start — Default</option>
-                    <option value="clean_per_journey">Clean State per Independent Journey</option>
-                    <option value="preserve_state">Preserve App State — Explicit QA Authorization</option>
-                  </select>
-                  {resetStrategy === 'preserve_state' && (
-                    <label className="inline-flex items-center gap-1.5 text-[11px] text-blocked pt-1">
-                      <input
-                        type="checkbox"
-                        checked={preserveAuthorized}
-                        onChange={(e) => setPreserveAuthorized(e.target.checked)}
-                      />
-                      I explicitly authorize preserving existing app state for this run
-                    </label>
-                  )}
-                </div>
-                <div className="space-y-1">
-                  <label className="text-xs font-semibold text-muted">Case IDs (optional comma-separated)</label>
+              <div className="grid sm:grid-cols-2 gap-2">
+                <div className="relative">
+                  <Search className="h-3.5 w-3.5 text-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <Input
-                    value={caseIds}
-                    onChange={(e) => setCaseIds(e.target.value)}
-                    placeholder="Leave blank to plan all project cases"
+                    className="h-8 pl-8 text-xs"
+                    placeholder="Search Case ID, title, or module…"
+                    value={caseSearch}
+                    onChange={(e) => setCaseSearch(e.target.value)}
                     disabled={isRunActive}
                   />
                 </div>
+                <select
+                  aria-label="Filter cases by module"
+                  className="h-8 rounded-lg border border-border bg-surface px-2.5 text-xs disabled:opacity-50"
+                  value={selectedModule}
+                  onChange={(e) => setSelectedModule(e.target.value)}
+                  disabled={isRunActive}
+                >
+                  <option value="">All modules ({modules.length})</option>
+                  {modules.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {selectedCaseIds.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 max-h-20 overflow-y-auto pt-0.5">
+                  {selectedCaseIds.map((cid) => (
+                    <span
+                      key={cid}
+                      className="inline-flex items-center gap-1 rounded-full bg-blue-100/80 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 px-2 py-0.5 text-[11px] font-mono text-blue-950 dark:text-blue-100"
+                    >
+                      {cid}
+                      <button
+                        type="button"
+                        disabled={isRunActive}
+                        onClick={() => toggleCaseId(cid)}
+                        aria-label={`Remove ${cid}`}
+                        className="hover:text-fail"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="max-h-48 overflow-y-auto rounded-lg border border-border bg-surface divide-y divide-border/60">
+                {filteredCatalog.length === 0 ? (
+                  <div className="p-3 text-center text-xs text-muted">No matching test cases in {project?.name}.</div>
+                ) : (
+                  filteredCatalog.map((item) => {
+                    const checked = selectedSet.has(item.case_id)
+                    return (
+                      <label
+                        key={item.case_id}
+                        className={cn(
+                          'flex items-center justify-between gap-2 px-3 py-1.5 text-xs cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-900/40',
+                          checked && 'bg-blue-50/50 dark:bg-blue-950/20',
+                          !item.eligible && 'opacity-60',
+                        )}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            disabled={isRunActive || !item.eligible}
+                            onChange={() => toggleCaseId(item.case_id)}
+                          />
+                          {item.sequence_index != null && (
+                            <span className="font-mono text-[10px] text-muted w-6 shrink-0">#{item.sequence_index}</span>
+                          )}
+                          <span className="font-mono font-semibold shrink-0">{item.case_id}</span>
+                          <span className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px] text-muted shrink-0">
+                            {item.module}
+                          </span>
+                          <span className="truncate text-muted" title={item.blocker_reason || item.title}>
+                            {item.title}
+                            {item.blocker_reason && !item.manual_only && (
+                              <span className="ml-1.5 text-[10px] text-fail">· {item.blocker_reason}</span>
+                            )}
+                          </span>
+                        </div>
+                        <Badge
+                          className={
+                            item.manual_only
+                              ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200'
+                              : item.readiness_status === 'Design Ready / Pending Runtime Validation'
+                                ? 'bg-sky-100 text-sky-900 dark:bg-sky-950 dark:text-sky-200'
+                                : item.readiness_status === 'Pending Developer ID Implementation'
+                                  ? 'bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-200'
+                                  : statusBadge(
+                                      item.readiness_status === 'Blocked'
+                                        ? 'failed'
+                                        : item.readiness_status === 'Ready for Execution' ||
+                                            item.readiness_status === 'Runtime Verified'
+                                          ? 'passed'
+                                          : 'pending',
+                                    )
+                          }
+                        >
+                          {item.manual_only
+                            ? 'Manual-only'
+                            : item.readiness_status === 'Design Ready / Pending Runtime Validation'
+                              ? 'Design Ready'
+                              : item.readiness_status === 'Pending Developer ID Implementation'
+                                ? 'Pending Dev ID'
+                                : item.readiness_status}
+                        </Badge>
+                      </label>
+                    )
+                  })
+                )}
               </div>
             </div>
 
+            {/* Unified Execution Actions */}
             <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-border/70">
               <Button variant="secondary" onClick={previewExecutionPlan} disabled={isRunActive || planBusy}>
+                <ShieldCheck className="h-4 w-4" />
                 {planBusy ? 'Building Plan…' : 'Preview Execution Plan'}
               </Button>
-              <Button variant="secondary" onClick={runPreflight} disabled={isRunActive}>
-                <ShieldCheck className="h-4 w-4" />
-                Run Preflight Checks
-              </Button>
-              <Button variant="accent" onClick={start} disabled={isRunActive || starting}>
+              <Button
+                variant="accent"
+                onClick={startUnified}
+                disabled={Boolean(startDisabledReason)}
+                title={startDisabledReason || 'Run automatic preflight and start execution'}
+              >
                 <Play className="h-4 w-4" />
-                {isRunActive ? 'Execution Running…' : starting ? 'Starting…' : 'Start Execution'}
+                {isRunActive
+                  ? 'Execution Running…'
+                  : starting
+                    ? 'Preparing & Running Preflight…'
+                    : selectedDeviceUdids.length > 1
+                      ? `Start Execution (${selectedDeviceUdids.length} Devices)`
+                      : 'Start Execution'}
               </Button>
-              <Button variant="secondary" onClick={startAdapterRun} disabled={isRunActive || starting}>
-                Run Generated Scripts (Adapter)
-              </Button>
+              {startDisabledReason && !isRunActive && !starting && (
+                <span className="text-[11px] text-blocked">{startDisabledReason}</span>
+              )}
               {runId && !isRunActive && (
                 <Button variant="secondary" onClick={retryFailed} disabled={starting}>
                   <RotateCcw className="h-4 w-4" />
@@ -694,31 +1307,76 @@ export function ExecutionPage() {
                   {cancelling ? 'Stopping…' : 'Stop Run'}
                 </Button>
               )}
+              {detail?.execution?.report_excel && (
+                <a
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-semibold text-accent hover:border-accent/60"
+                  href={withProject(`/api/execution/${runId}/report/excel`)}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Excel Report
+                </a>
+              )}
+              {detail?.execution?.report_html && (
+                <a
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-semibold text-accent hover:border-accent/60"
+                  href={withProject(`/api/execution/${runId}/report/html`)}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  HTML Report
+                </a>
+              )}
             </div>
           </div>
         </SectionCard>
 
+        {/* Multi-Device Selector */}
         <SectionCard
           className="xl:col-span-4"
           title={`Detected Devices (${devices.length})`}
-          subtitle="Click a device card to select it as target"
+          subtitle="Select one or multiple connected devices for simultaneous execution"
+          actions={
+            devices.length > 0 && (
+              <div className="flex items-center gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  disabled={isRunActive}
+                  onClick={selectAllConnectedDevices}
+                  className="font-semibold text-accent hover:underline"
+                >
+                  Select All
+                </button>
+                {selectedDeviceUdids.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isRunActive}
+                    onClick={() => setSelectedDeviceUdids([])}
+                    className="text-muted hover:text-navy-950"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            )
+          }
         >
           {devices.length === 0 ? (
             <EmptyState
               icon={<Smartphone className="h-7 w-7" />}
               title="No devices connected"
-              description="Connect a physical Android device via USB debugging or configure an iOS Appium host, then click Refresh Devices."
+              description="Connect one or more physical Android devices via USB debugging or configure an iOS Appium host, then click Refresh Devices."
             />
           ) : (
             <div className="space-y-2.5">
               {devices.map((d) => {
-                const isSelected = d.udid === deviceUdid
+                const isSelected = selectedDeviceUdids.includes(d.udid)
                 return (
                   <button
                     key={d.udid}
                     type="button"
                     disabled={isRunActive}
-                    onClick={() => setDeviceUdid(d.udid)}
+                    onClick={() => toggleDeviceUdid(d.udid)}
                     className={cn(
                       'w-full rounded-xl border p-3.5 text-left transition space-y-1.5',
                       isSelected
@@ -727,7 +1385,15 @@ export function ExecutionPage() {
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-sm truncate">{d.name || d.udid}</span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          readOnly
+                          checked={isSelected}
+                          aria-label={`Select device ${d.udid}`}
+                        />
+                        <span className="font-semibold text-sm truncate">{d.name || d.udid}</span>
+                      </div>
                       <Badge className={statusBadge(d.status)}>{d.status}</Badge>
                     </div>
                     <div className="text-xs font-mono text-muted">{d.udid}</div>
@@ -737,6 +1403,9 @@ export function ExecutionPage() {
                         App installed: {d.app_installed === true ? 'Yes' : d.app_installed === false ? 'No' : 'Unknown'}
                       </span>
                     </div>
+                    {d.action_hint && (
+                      <div className="text-[11px] text-blocked pt-0.5">{d.action_hint}</div>
+                    )}
                   </button>
                 )
               })}
@@ -744,6 +1413,28 @@ export function ExecutionPage() {
           )}
         </SectionCard>
       </div>
+
+      {/* Simultaneous Multi-Device Run Switcher */}
+      {batchRuns.length > 1 && (
+        <SectionCard
+          title={`Simultaneous Multi-Device Batch (${batchRuns.length} Devices)`}
+          subtitle="Select a device tab to inspect its live logs, case outcomes, and downloadable reports"
+        >
+          <div className="flex flex-wrap gap-2">
+            {batchRuns.map((br) => (
+              <Button
+                key={br.run_id}
+                size="sm"
+                variant={br.run_id === runId ? 'accent' : 'secondary'}
+                onClick={() => switchToBatchRun(br.run_id)}
+              >
+                <Smartphone className="h-3.5 w-3.5" />
+                {br.device_udid || 'auto'} · {br.run_id}
+              </Button>
+            ))}
+          </div>
+        </SectionCard>
+      )}
 
       {/* Navigation-Driven Execution Plan Preview */}
       {execPlan && (
@@ -766,7 +1457,10 @@ export function ExecutionPage() {
             </div>
             <div className="grid md:grid-cols-2 gap-3">
               {(execPlan.journeys || []).map((j: any) => (
-                <div key={j.journey_id} className="rounded-xl border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 space-y-2">
+                <div
+                  key={j.journey_id}
+                  className="rounded-xl border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 space-y-2"
+                >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-semibold text-navy-950 dark:text-white">
                       {j.journey_id} · {j.name}
@@ -777,7 +1471,10 @@ export function ExecutionPage() {
                   </div>
                   <div className="space-y-1">
                     {(j.steps || []).map((step: any, idx: number) => (
-                      <div key={`${j.journey_id}-${step.screen_id}-${idx}`} className="flex items-center justify-between gap-2 rounded bg-surface border border-border/70 px-2.5 py-1.5">
+                      <div
+                        key={`${j.journey_id}-${step.screen_id}-${idx}`}
+                        className="flex items-center justify-between gap-2 rounded bg-surface border border-border/70 px-2.5 py-1.5"
+                      >
                         <span className="font-medium truncate">
                           {idx + 1}. {step.screen_name}
                           {step.is_transient_splash ? ' (Splash)' : ''}
@@ -795,40 +1492,53 @@ export function ExecutionPage() {
         </SectionCard>
       )}
 
-      {/* Preflight Panel */}
-      {preflight && (
+      {/* Automatic Preflight Results Panel */}
+      {preflightByDevice && (
         <SectionCard
-          title={
-            <span className="inline-flex items-center gap-2">
-              Preflight Results
-              <Badge className={statusBadge(preflight.ok ? 'passed' : 'failed')}>
-                {preflight.ok ? 'All Checks Passed' : 'Attention Required'}
-              </Badge>
-            </span>
+          title="Automatic Preflight Results"
+          subtitle="Performed automatically on Start Execution · locator availability is verified during Appium execution"
+          actions={
+            <Button size="sm" variant="ghost" onClick={() => setPreflightByDevice(null)}>
+              <X className="h-4 w-4" />
+            </Button>
           }
-          subtitle="Non-destructive environment & device readiness verification"
         >
-          <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-            {preflight.checks.map((c: any) => (
-              <div
-                key={c.name}
-                className={cn(
-                  'rounded-lg border p-3 text-xs space-y-1',
-                  c.ok
-                    ? 'border-emerald-200 bg-emerald-50/40 dark:border-emerald-900/50 dark:bg-emerald-950/20'
-                    : 'border-red-200 bg-red-50/40 dark:border-red-900/50 dark:bg-red-950/20',
-                )}
-              >
-                <div className="font-semibold flex items-center gap-1.5">
-                  {c.ok ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 text-pass shrink-0" />
-                  ) : (
-                    <XCircle className="h-3.5 w-3.5 text-fail shrink-0" />
-                  )}
-                  <span>{c.name}</span>
+          <div className="space-y-4">
+            {Object.entries(preflightByDevice).map(([devKey, pf]) => (
+              <div key={devKey} className="space-y-2">
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <Smartphone className="h-3.5 w-3.5 text-muted" />
+                  <span>Target: {devKey}</span>
+                  <Badge className={statusBadge(pf.ok ? 'passed' : 'failed')}>
+                    {pf.ok ? 'All Checks Passed' : 'Attention Required'}
+                  </Badge>
                 </div>
-                <div className="text-muted">{c.detail}</div>
-                {!c.ok && c.remediation && <div className="text-blocked font-medium pt-0.5">{c.remediation}</div>}
+                <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {(pf.checks || []).map((c: any) => (
+                    <div
+                      key={`${devKey}-${c.name}`}
+                      className={cn(
+                        'rounded-lg border p-3 text-xs space-y-1',
+                        c.ok || c.status === 'pass'
+                          ? 'border-emerald-200 bg-emerald-50/40 dark:border-emerald-900/50 dark:bg-emerald-950/20'
+                          : 'border-red-200 bg-red-50/40 dark:border-red-900/50 dark:bg-red-950/20',
+                      )}
+                    >
+                      <div className="font-semibold flex items-center gap-1.5">
+                        {c.ok || c.status === 'pass' ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-pass shrink-0" />
+                        ) : (
+                          <XCircle className="h-3.5 w-3.5 text-fail shrink-0" />
+                        )}
+                        <span>{c.name}</span>
+                      </div>
+                      <div className="text-muted">{c.detail}</div>
+                      {!(c.ok || c.status === 'pass') && c.remediation && (
+                        <div className="text-blocked font-medium pt-0.5">{c.remediation}</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
               </div>
             ))}
           </div>
@@ -842,7 +1552,7 @@ export function ExecutionPage() {
           subtitle={
             detail?.execution
               ? `Run ${detail.execution.run_id} · Passed ${detail.execution.passed} · Failed ${detail.execution.failed} · Blocked ${detail.execution.blocked}`
-              : 'Logs stream in real time over WebSocket once execution starts'
+              : 'Logs stream in real time once execution starts'
           }
         >
           <div className="space-y-3">
@@ -861,7 +1571,7 @@ export function ExecutionPage() {
 
         <SectionCard
           title={`Live Case Results (${(detail?.results || []).length})`}
-          subtitle="Click Fail logs on any failed or blocked case to view screenshots and stack traces"
+          subtitle="Ordered by approved Figma/DFD sequence · click Fail logs for screenshots and stack traces"
           bodyClassName="p-0"
         >
           <div className="overflow-x-auto max-h-88">
@@ -948,7 +1658,12 @@ export function ExecutionPage() {
                   const isPng = String(f.name).toLowerCase().endsWith('.png')
                   return (
                     <div key={f.name} className="rounded-xl border border-border p-3">
-                      <a className="text-xs font-semibold text-accent underline" href={href} target="_blank" rel="noreferrer">
+                      <a
+                        className="text-xs font-semibold text-accent underline"
+                        href={href}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
                         {f.name}
                       </a>
                       <span className="ml-2 text-[11px] text-muted">{f.size} bytes</span>

@@ -58,6 +58,7 @@ def init_db() -> None:
         ensure_ai_schema,
         ensure_auth_schema,
         ensure_deployment_gates_schema,
+        ensure_device_capture_schema,
         ensure_dfd_schema,
         ensure_figma_pipeline_schema,
         ensure_knowledge_schema,
@@ -74,6 +75,7 @@ def init_db() -> None:
     ensure_workflow_schema(engine)
     ensure_dfd_schema(engine)
     ensure_ai_schema(engine)
+    ensure_device_capture_schema(engine)
     Base.metadata.create_all(bind=engine)
     # Additive columns/tables before any ORM query that selects Project.* (incl. figma_*).
     ensure_figma_pipeline_schema(engine)

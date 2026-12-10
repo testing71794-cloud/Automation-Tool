@@ -74,36 +74,54 @@ def test_semantic_script_generation_and_blocked_detection() -> None:
         db.flush()
         _confirm_launch_screen(db, pid, screen.id)
 
-        # Verified locators for functional login case
+        # Verified locators with runtime verification evidence for functional login case
+        from app.models import LocatorEvidence
+
+        loc_email = Locator(
+            project_id=pid,
+            case_id="AUTO-UI-0001",
+            screen_id=screen.id,
+            element_key="tid:email_input",
+            platform="android",
+            strategy="ACCESSIBILITY_ID",
+            value="tid:email_input",
+            verification_status="verified",
+            source="figma_extract",
+            figma_screen_node_id="1:1",
+            figma_element_node_id="1:10",
+            provenance_status="figma_authoritative",
+        )
+        loc_btn = Locator(
+            project_id=pid,
+            case_id="AUTO-UI-0001",
+            screen_id=screen.id,
+            element_key="tid:login_btn",
+            platform="android",
+            strategy="ACCESSIBILITY_ID",
+            value="tid:login_btn",
+            verification_status="verified",
+            source="figma_extract",
+            figma_screen_node_id="1:1",
+            figma_element_node_id="1:11",
+            provenance_status="figma_authoritative",
+        )
+        db.add_all([loc_email, loc_btn])
+        db.flush()
         db.add_all(
             [
-                Locator(
+                LocatorEvidence(
                     project_id=pid,
-                    case_id="AUTO-UI-0001",
-                    screen_id=screen.id,
-                    element_key="tid:email_input",
-                    platform="android",
-                    strategy="ACCESSIBILITY_ID",
-                    value="tid:email_input",
-                    verification_status="verified",
-                    source="figma_extract",
-                    figma_screen_node_id="1:1",
-                    figma_element_node_id="1:10",
-                    provenance_status="figma_authoritative",
+                    locator_id=loc_email.id,
+                    kind="runtime_verify",
+                    result="verified",
+                    device_udid="MOCK-UDID-01",
                 ),
-                Locator(
+                LocatorEvidence(
                     project_id=pid,
-                    case_id="AUTO-UI-0001",
-                    screen_id=screen.id,
-                    element_key="tid:login_btn",
-                    platform="android",
-                    strategy="ACCESSIBILITY_ID",
-                    value="tid:login_btn",
-                    verification_status="verified",
-                    source="figma_extract",
-                    figma_screen_node_id="1:1",
-                    figma_element_node_id="1:11",
-                    provenance_status="figma_authoritative",
+                    locator_id=loc_btn.id,
+                    kind="runtime_verify",
+                    result="verified",
+                    device_udid="MOCK-UDID-01",
                 ),
             ]
         )
@@ -171,20 +189,31 @@ def test_execution_adapter_auth_gate_apk_upload_run_reports_and_retry() -> None:
         db.add(screen)
         db.flush()
         _confirm_launch_screen(db, pid, screen.id)
+        from app.models import LocatorEvidence
+
+        loc_home = Locator(
+            project_id=pid,
+            case_id="AUTO-UI-0101",
+            screen_id=screen.id,
+            element_key="tid:home_btn",
+            platform="android",
+            strategy="ACCESSIBILITY_ID",
+            value="tid:home_btn",
+            verification_status="verified",
+            source="figma_extract",
+            figma_screen_node_id="2:1",
+            figma_element_node_id="2:10",
+            provenance_status="figma_authoritative",
+        )
+        db.add(loc_home)
+        db.flush()
         db.add(
-            Locator(
+            LocatorEvidence(
                 project_id=pid,
-                case_id="AUTO-UI-0101",
-                screen_id=screen.id,
-                element_key="tid:home_btn",
-                platform="android",
-                strategy="ACCESSIBILITY_ID",
-                value="tid:home_btn",
-                verification_status="verified",
-                source="figma_extract",
-                figma_screen_node_id="2:1",
-                figma_element_node_id="2:10",
-                provenance_status="figma_authoritative",
+                locator_id=loc_home.id,
+                kind="runtime_verify",
+                result="verified",
+                device_udid="MOCK-UDID-01",
             )
         )
         tc1 = TestCaseRow(
@@ -208,11 +237,18 @@ def test_execution_adapter_auth_gate_apk_upload_run_reports_and_retry() -> None:
         db.commit()
         generate_script_for_case(db, tc1, platform="android")
 
-    # 1. APK upload via API
+    # 1. APK upload via API (valid ZIP archive containing AndroidManifest.xml per apk_inventory)
+    import io
+    import zipfile
+
+    apk_buf = io.BytesIO()
+    with zipfile.ZipFile(apk_buf, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b"manifest-binary-placeholder")
+        zf.writestr("classes.dex", b"dex-placeholder")
     r_up = client.post(
         "/api/execution/apps/upload",
         params={"project_id": pid},
-        files={"file": ("demo-build-v1.apk", b"PK\x03\x04fakeapkcontent", "application/vnd.android.package-archive")},
+        files={"file": ("demo-build-v1.apk", apk_buf.getvalue(), "application/vnd.android.package-archive")},
     )
     assert r_up.status_code == 200, r_up.text
     apk_path = r_up.json()["path"]

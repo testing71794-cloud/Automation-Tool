@@ -33,6 +33,10 @@ class Settings(BaseSettings):
     # DFD uploads: data/dfd/<project_slug>/<version>/ (env: DFD_DIR, DFD_MAX_UPLOAD_MB)
     dfd_dir: Path = DATA_DIR / "dfd"
     dfd_max_upload_mb: int = 20
+    # Figma export references (PDF/PNG/JPG/ZIP): data/reference_docs/<project_slug>/figma_exports/
+    # (env: REFERENCE_DOCS_DIR, REFERENCE_DOCS_MAX_UPLOAD_MB — Figma canvas PDFs can exceed 200 MB)
+    reference_docs_dir: Path = DATA_DIR / "reference_docs"
+    reference_docs_max_upload_mb: int = 400
     # Runtime AI: Cursor SDK is the primary provider; Gemini is an optional fallback. Keys are never
     # logged or returned. Env: CURSOR_API_KEY, CURSOR_MODEL ("auto" = best available), CURSOR_TIMEOUT_S,
     # AI_SECRET_KEY (Fernet key for keys saved from the UI; else data/config/ai_secret.key).
@@ -60,6 +64,8 @@ class Settings(BaseSettings):
     figma_access_token: str | None = None
     # Session signing — required outside local; env: AUTH_SECRET_KEY
     auth_secret_key: str = ""
+    # Exact HTTPS origins for trusted browser requests; comma separated.
+    trusted_web_origins: str = ""
     # Optional LOCAL-ONLY bootstrap (never enable in production). Env: LOCAL_AUTH_BOOTSTRAP=1
     local_auth_bootstrap: bool = False
     bootstrap_admin_email: str | None = None
@@ -106,5 +112,6 @@ def ensure_directories() -> None:
         settings.config_dir,
         settings.backups_dir,
         settings.dfd_dir,
+        settings.reference_docs_dir,
     ):
         path.mkdir(parents=True, exist_ok=True)

@@ -69,6 +69,22 @@ def _edge(pid: int, key: str, src: int, dst: int, *, locator: str | None, eviden
     )
 
 
+def approve_branch_order(db, pid: int, parent: int, order: list[int]) -> QAClarification:
+    """QA-approved TC-SEQ-001 branch order (Figma defines the connections, not the sibling order)."""
+    q = QAClarification(
+        project_id=pid,
+        question_key=f"tc-seq:order:{parent}",
+        screen_id=parent,
+        category="navigation",
+        question="Branch order?",
+        status="approved",
+        answer=",".join(str(i) for i in order),
+        answer_meta_json=json.dumps({"order": order}),
+    )
+    db.add(q)
+    return q
+
+
 def _seed(db, name: str, *, confirm_launch: bool = True) -> dict:
     pid = create_project(db, name=name, activate=False).id
     names = {
@@ -120,6 +136,8 @@ def _seed(db, name: str, *, confirm_launch: bool = True) -> dict:
         status="open",
     )
     db.add(swipe_q)
+    approve_branch_order(db, pid, ids["onb"], [ids["login"], ids["onb2"]])
+    approve_branch_order(db, pid, ids["login"], [ids["signup"], ids["err"]])
     if confirm_launch:
         db.add(
             QAClarification(
@@ -297,7 +315,7 @@ def test_approval_script_and_execution_gates() -> None:
     rejected = {x["case_id"]: x for x in body["nav_path_rejected"]}
     assert set(rejected) == {"NP-GEN", "NP-SWIPE"} and body["nav_path_warnings"] == []
     assert rejected["NP-SWIPE"]["nav_path_status"] == STATUS_BLOCKED
-    assert "pending QA clarification" in rejected["NP-SWIPE"]["reasons"][0]
+    assert "no Figma action — answer and approve QA-" in rejected["NP-SWIPE"]["reasons"][0]
 
     r2 = client.post(
         "/api/test-cases/approve",
@@ -321,7 +339,7 @@ def test_approval_script_and_execution_gates() -> None:
         ast.parse(code)
         assert "run_navigation_path(driver, NAV_PATH)" in code and "tid:signup_later_btn" in code
         assert json.loads(s_ok.semantic_json)["nav_path"]["status"] == STATUS_COMPLETE
-        assert compute_script_readiness(db, s_ok) == ScriptReadinessStatus.DRAFT  # Figma-extracted, never Runtime Verified
+        assert compute_script_readiness(db, s_ok) == ScriptReadinessStatus.DESIGN_READY  # Design-ready, never Runtime Verified without device
 
         s_blk = generate_script_for_case(db, cases["NP-SWIPE"])
         sem = json.loads(s_blk.semantic_json)
@@ -337,7 +355,7 @@ def test_approval_script_and_execution_gates() -> None:
         by_case = {c["case_id"]: c for lst in [plan["blocked_cases"]] for c in lst}
         assert any("NAV-PATH-001" in b for b in by_case["NP-SWIPE"]["blockers"])
         assert any("NAV-PATH-001" in b for b in by_case["NP-GEN"]["blockers"])
-        assert not any("NAV-PATH-001" in b for b in by_case["NP-HOME"]["blockers"])
+        assert "NP-HOME" not in by_case  # Design Ready: runtime locator verification is diagnostic only, never a plan blocker
         assert plan["summary"]["nav_path_status_counts"] == {STATUS_COMPLETE: 1, STATUS_INCOMPLETE: 1, STATUS_BLOCKED: 1}
 
 

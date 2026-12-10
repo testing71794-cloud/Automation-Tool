@@ -63,7 +63,100 @@ def table_counts(conn: sqlite3.Connection) -> dict[str, int]:
     return out
 
 
+def _all_table_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+    return {n: conn.execute(f'SELECT COUNT(*) FROM "{n}"').fetchone()[0] for n in names}
+
+
+def full_reset_keep_project_and_kb(slug: str, new_name: str) -> int:
+    """Full reset of project ``slug`` (rows + Figma data) keeping the project row, all
+    knowledge_records, auth tables, app_configs and ai_settings. Archived throwaway projects
+    without knowledge records are cleared and deleted. The Figma raw cache is kept."""
+    import shutil
+
+    from sqlalchemy import create_engine, event
+    from sqlalchemy.orm import Session
+
+    sys.path.insert(0, str(ROOT / "backend"))
+    from app.services.project_data_clear import full_project_reset
+
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
+    backup_path = BACKUPS_DIR / f"portal.pre-full-clear-{stamp}.db"
+    src = sqlite3.connect(DB_PATH)
+    src.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    dest = sqlite3.connect(backup_path)
+    src.backup(dest)
+    integrity = dest.execute("PRAGMA integrity_check").fetchone()[0]
+    dest.close()
+    pre = _all_table_counts(src)
+    src.close()
+    if integrity != "ok":
+        print(f"Backup integrity_check failed: {integrity}", file=sys.stderr)
+        return 1
+
+    engine = create_engine(f"sqlite:///{DB_PATH.as_posix()}", future=True)
+
+    @event.listens_for(engine, "connect")
+    def _fk_on(dbapi_conn, _rec) -> None:  # noqa: ANN001
+        dbapi_conn.execute("PRAGMA foreign_keys=ON")
+
+    from sqlalchemy import text
+
+    result: dict = {"backup": str(backup_path.relative_to(ROOT)), "backup_integrity": integrity, "pre_counts": pre}
+    with Session(engine) as db:
+        projects = db.execute(text("SELECT id, slug, is_active FROM projects")).all()
+        main_id = next(p.id for p in projects if p.slug == slug)
+        result["main_project"] = full_project_reset(db, main_id, commit=False).as_dict()
+        others: list[dict] = []
+        for p in projects:
+            if p.id == main_id:
+                continue
+            archived = db.execute(
+                text("SELECT 1 FROM app_configs WHERE project_id=:pid AND key='project_archived' AND value='true'"),
+                {"pid": p.id},
+            ).first() is not None or not p.is_active
+            kb = db.execute(text("SELECT COUNT(*) FROM knowledge_records WHERE project_id=:pid"), {"pid": p.id}).scalar()
+            entry = {"id": p.id, "slug": p.slug, "archived": archived, "knowledge_records": kb}
+            entry["cleared"] = full_project_reset(db, p.id, commit=False).deleted
+            if archived and not kb:
+                for t in ("app_configs", "project_memberships"):
+                    db.execute(text(f'DELETE FROM "{t}" WHERE project_id=:pid'), {"pid": p.id})
+                db.execute(text("DELETE FROM projects WHERE id=:pid"), {"pid": p.id})
+                entry["project_row"] = "deleted"
+            else:
+                entry["project_row"] = "kept"
+            others.append(entry)
+        db.execute(text("UPDATE projects SET name=:n WHERE id=:pid"), {"n": new_name, "pid": main_id})
+        db.commit()
+    engine.dispose()
+    result["other_projects"] = others
+
+    moved_root = BACKUPS_DIR / f"files-pre-full-clear-{stamp}"
+    moved: list[str] = []
+    for sub in (ROOT / "data" / "scripts" / "projects" / slug, ROOT / "data" / "dfd" / slug):
+        if sub.is_dir() and any(sub.iterdir()):
+            target = moved_root / sub.relative_to(ROOT / "data")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(sub), str(target))
+            moved.append(f"{sub.relative_to(ROOT).as_posix()} -> {target.relative_to(ROOT).as_posix()}")
+    result["files_moved"] = moved
+    result["figma_cache_kept"] = (FIGMA_DIR / slug).relative_to(ROOT).as_posix()
+
+    conn = sqlite3.connect(DB_PATH)
+    result["post_counts"] = _all_table_counts(conn)
+    result["integrity_check"] = conn.execute("PRAGMA integrity_check").fetchone()[0]
+    result["foreign_key_check"] = conn.execute("PRAGMA foreign_key_check").fetchall()
+    conn.close()
+    print(json.dumps(result, indent=2, default=str))
+    return 0
+
+
 def main() -> int:
+    if "--full-reset-keep-project-and-kb" in sys.argv:
+        args = [a for a in sys.argv[1:] if not a.startswith("--")]
+        return full_reset_keep_project_and_kb(args[0] if args else "hp-sprocket-sense",
+                                              args[1] if len(args) > 1 else "HP Sprocket Sense")
     if not DB_PATH.is_file():
         print(f"Missing database: {DB_PATH}", file=sys.stderr)
         return 1

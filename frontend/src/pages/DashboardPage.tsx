@@ -66,9 +66,9 @@ const READINESS_GATE_LABELS: Record<string, string> = {
   figma_snapshot: 'Figma Snapshot',
   nav_graph: 'Navigation Graph',
   test_cases: 'Test Cases',
-  locators_verified: 'Locators Verified',
+  locators_verified: 'Design-Time Locators',
   scripts_ready: 'Scripts Ready',
-  execution_allowed: 'Execution Allowed',
+  execution_allowed: 'Execution Preflight',
 }
 
 const GATE_ROUTES: Record<string, string> = {
@@ -233,9 +233,10 @@ export function DashboardPage() {
   const verifiedLocators = wf.locator_tiers?.runtime_verified ?? data.locators_verified_cases ?? 0
   const mappedLocators = wf.locator_tiers?.mapped ?? 0
   const figmaLocators = wf.locator_tiers?.figma_extracted ?? 0
-  const pendingLocators = mappedLocators + figmaLocators
 
-  const readyScripts = wf.script_readiness?.['Ready for Execution'] ?? 0
+  const designReadyScripts = wf.script_readiness?.['Design Ready / Pending Runtime Validation'] ?? 0
+  const readyScripts =
+    (wf.script_readiness?.['Ready for Execution'] ?? 0) + (wf.script_readiness?.['Runtime Verified'] ?? 0)
   const blockedScripts = wf.script_readiness?.Blocked ?? 0
   const scriptsGenerated = data.scripts_generated ?? data.automated ?? 0
 
@@ -273,14 +274,6 @@ export function DashboardPage() {
       tone: 'info',
     })
   }
-  if (pendingLocators > 0 && verifiedLocators === 0) {
-    pendingActions.push({
-      title: `${pendingLocators} locator(s) not yet runtime-verified`,
-      detail: 'Verify Figma/mapped locators against a connected device to promote readiness.',
-      to: '/locators',
-      tone: 'warning',
-    })
-  }
   if (blockedScripts > 0) {
     pendingActions.push({
       title: `${blockedScripts} generated script(s) blocked`,
@@ -307,9 +300,18 @@ export function DashboardPage() {
         }
         badge={
           readiness && (
-            <Badge className={cn('capitalize', readinessBadgeClass(readiness.overall_status))}>
-              Readiness: {readiness.overall_status}
-            </Badge>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {readiness.design_readiness_status && (
+                <Badge className={cn('capitalize', readinessBadgeClass(readiness.design_readiness_status))}>
+                  Design: {readiness.design_readiness_status.replace(/_/g, ' ')}
+                </Badge>
+              )}
+              {readiness.runtime_readiness_status && (
+                <Badge className={cn('capitalize', readinessBadgeClass(readiness.runtime_readiness_status))}>
+                  Runtime: {readiness.runtime_readiness_status.replace(/_/g, ' ')}
+                </Badge>
+              )}
+            </div>
           )
         }
         actions={
@@ -354,18 +356,18 @@ export function DashboardPage() {
         />
         <KpiCard
           label="Locators"
-          value={verifiedLocators}
-          hint={`Runtime verified · ${pendingLocators} pending`}
+          value={figmaLocators + mappedLocators + verifiedLocators}
+          hint={`${data.cases_with_locators ?? 0}/${total} cases mapped · validated on run`}
           icon={<Crosshair className="h-4 w-4" />}
-          tone={verifiedLocators > 0 ? 'pass' : 'blocked'}
+          tone={figmaLocators + mappedLocators + verifiedLocators > 0 ? 'pass' : 'default'}
           onClick={() => navigate('/locators')}
         />
         <KpiCard
           label="Appium Scripts"
           value={scriptsGenerated}
-          hint={`${readyScripts} ready · ${blockedScripts} blocked`}
+          hint={`${designReadyScripts + readyScripts} design-ready · ${readyScripts} exec-ready · ${blockedScripts} blocked`}
           icon={<FileCode2 className="h-4 w-4" />}
-          tone={readyScripts > 0 ? 'accent' : 'default'}
+          tone={designReadyScripts + readyScripts > 0 ? 'accent' : 'default'}
           onClick={() => navigate('/scripts')}
         />
         <KpiCard
@@ -500,6 +502,62 @@ export function DashboardPage() {
       </div>
 
       <DfdNavigationMetricsCard projectId={project?.id} />
+
+      {/* Decoupled Design-Time vs Runtime Readiness Matrix */}
+      {readiness?.dimensions && (
+        <SectionCard
+          title="Design-Time vs Runtime Readiness"
+          subtitle="Design preparation (Figma → Mapping → Cases → Scripts) is evaluated independently from device runtime verification and execution."
+          bodyClassName="p-4"
+        >
+          <div className="grid md:grid-cols-2 gap-4">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wide text-sky-700 dark:text-sky-300">
+                  Design-Time Pipeline (No Device Required)
+                </span>
+                <Badge className={cn('capitalize', readinessBadgeClass(readiness.design_readiness_status || 'pending'))}>
+                  {(readiness.design_readiness_status || 'pending').replace(/_/g, ' ')}
+                </Badge>
+              </div>
+              {Object.entries(readiness.dimensions)
+                .filter(([, d]) => d.phase === 'design_time')
+                .map(([key, dim]) => (
+                  <div key={key} className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-2.5 space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-navy-950 dark:text-white">{dim.label}</span>
+                      <span className="font-mono font-bold tabular-nums">{dim.pct}%</span>
+                    </div>
+                    <ProgressBar pct={dim.pct} tone={dim.status === 'ready' ? 'pass' : 'accent'} />
+                    <div className="text-[11px] text-muted">{dim.detail}</div>
+                  </div>
+                ))}
+            </div>
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold uppercase tracking-wide text-amber-700 dark:text-amber-300">
+                  Runtime Pipeline (Authorized Device Only)
+                </span>
+                <Badge className={cn('capitalize', readinessBadgeClass(readiness.runtime_readiness_status || 'pending'))}>
+                  {(readiness.runtime_readiness_status || 'pending_runtime_validation').replace(/_/g, ' ')}
+                </Badge>
+              </div>
+              {Object.entries(readiness.dimensions)
+                .filter(([, d]) => d.phase === 'runtime')
+                .map(([key, dim]) => (
+                  <div key={key} className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-2.5 space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-navy-950 dark:text-white">{dim.label}</span>
+                      <span className="font-mono font-bold tabular-nums">{dim.pct}%</span>
+                    </div>
+                    <ProgressBar pct={dim.pct} tone={dim.status === 'ready' ? 'pass' : 'blocked'} />
+                    <div className="text-[11px] text-muted">{dim.detail}</div>
+                  </div>
+                ))}
+            </div>
+          </div>
+        </SectionCard>
+      )}
 
       {/* Pending Actions + System Connectivity + Platform Readiness */}
       <div className="grid lg:grid-cols-12 gap-4">

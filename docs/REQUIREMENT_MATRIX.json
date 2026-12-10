@@ -288,6 +288,14 @@
       "test": "matrix + acceptance gates",
       "evidence": "docs/FINAL_IMPLEMENTATION_REPORT.md",
       "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"
+    },
+    {
+      "spec_section": "P7-2026-12-10",
+      "requirement": "Coverage honesty, Pending Developer ID Implementation readiness state, approval gate preservation, pending-ID script execution gate",
+      "implementation": "backend/app/services/test_coverage_inventory.py, script_readiness.py, script_generator.py, automation_eligibility.py, script_execution_adapter.py, readiness.py, portal_reports.py, test_generator.py",
+      "test": "backend/tests/test_nav_path_001.py, test_design_time_pipeline.py, test_phases_2_to_6_parallel_workers.py (pass); test_tc_seq_001.py, test_batch2_coverage_approvals.py, test_dfd_kb_ai_qa.py, test_signup_later_qa.py, test_standalone_figma_scope_regression.py, test_answer_approve_feedback.py (open)",
+      "evidence": "docs/VALIDATION_RESULTS.md (2026-12-10 P7 section); Project 7 coverage/readiness real-DB run",
+      "status": "DEV-VERIFIED (OFFLINE) — LIVE VALIDATION PENDING; 10 backend tests open"
     }
   ],
   "non_device_workflow_evidence": {
@@ -295,6 +303,10 @@
     "tier": "API/UI + pytest + frontend build (no device, no live Figma call)",
     "items": {
       "figma_flow_selection_convert": "implemented: select all/clear/search/module filter, selected screen/element/locator counts, per-screen convert with progress/cancel/resume, JSON + Excel generation report",
+      "figma_inventory_clear": "implemented 2026-12-08: clear-module-data module figma_inventory deletes screens/elements/locators/nav_flows/figma_versions (+ device capture + jobs); Figma & Flow Clear defaults to inventory (figma_flow jobs-only alternative); P2 wiped 357 screens/18 nav/1 snapshot → 0; test_clear_module_data.py 7/7",
+      "figma_token_account_and_rate_limit": "implemented 2026-12-08: GET /v1/me account (email/handle) on Test connection / token save; stale AppConfig rate-limit cleared on token rotate and /me OK; Clear rate-limit lock button; P2 account kodaksmilechina@gmail.com; test_figma_rate_limit.py 7/7",
+      "figma_fetch_rate_limit_cap": "implemented 2026-12-08: portal 429 lock capped at 15m (Figma suggested until kept for display); Fetch force_live_fetch default true; pipeline kwargs fixed; live P2 Hrbjf7 fetch still 429 on Starter nikmehra38@gmail.com; test_figma_rate_limit.py 8/8",
+      "figma_official_tier1_strategy": "implemented 2026-12-08: aligned to developers.figma.com rate-limits — Starter/unknown single GET /files + disk cache; Tier-3 /meta version check; no /nodes spam; sticky lock removed; test_figma_rate_limit.py 10/10",
       "coverage_dimensions": "implemented: navigation/functional/ui/element/requirement, floored pct; Moments nav 0/14, functional 25/25, ui 112/112, element 137/137, requirement 0/0; 14 unresolved",
       "scripts": "implemented: validate (static), view, issues, .py + ZIP; Moments 42 Draft, 0 Runtime Verified",
       "locators": "implemented: JSON import, edit, status labels, screen mapping; Moments 112 figma_extracted, 0 verified",
@@ -361,6 +373,715 @@
     },
     "pytest": "16/16 focused passed (test_kb_error_nav_rule.py 3/3)",
     "backup": "data/backups/portal.pre-workflow-20261206-152653.db (pre-rule); data/backups/portal.pre-kb-error-nav-20261206-155033.db (pre-fix)",
+    "protected_engine_diff_lines": 0
+  },
+  "developer_locator_document_evidence": {
+    "recorded_at": "2026-12-07",
+    "scope": "Developer-provided Flutter identifiers (QA_AUTOMATION_IDENTIFIERS 1.md) mapped to Figma screens/elements per platform; developer_provided provenance accepted by readiness/NAV-PATH/TC-SEQ/script gates; direction QA answered in order Approved DFD > Figma > Device Navigation Observation",
+    "tier": "Development verified (pytest + live SQLite import; 0 AI tokens; no live Figma). One user-authorized targeted device navigation observation (ZA222RFQ75, 2026-12-07 17:08); developer IDs NOT device-confirmed (build 1.0.4 exposes no resource-ids)",
+    "priority_rule": "LOC-PRIORITY-001 kb:permanent-rule:locator-source-priority — Figma test IDs > developer_provided > device_captured",
+    "implementation": "backend/app/services/developer_locators.py (new), backend/app/services/direction_answers.py (new), scripts/import_developer_locators.py (new), scripts/developer_locator_specs/hp-sprocket-sense.json (new); script_readiness.py, figma_locator_sync.py, navigation_completeness.py, test_case_sequence.py, script_generator.py, device_capture.py, qa_clarifications.py, locator_management.py",
+    "tests": "test_developer_locators.py 8/8 (provenance, platform storage, readiness, device superseded, Figma supersedes developer, ambiguity -> QA, project isolation, direction source order); full backend 208 passed / 0 failed; backend restarted, health 200",
+    "project_1_result": {
+      "doc_record_id": 50,
+      "doc_sha256": "d14b4ca535beda1c184da86b6dceeddc71ef4d853f64ac212f8d4ea42044a698",
+      "identifiers": {
+        "total": 206,
+        "android": 204,
+        "ios": 206,
+        "screen_ids": 57,
+        "unconfirmed_shorthand": 19,
+        "templates": 12
+      },
+      "identifier_status": {
+        "mapped": 117,
+        "missing_in_figma": 74,
+        "ambiguous": 5,
+        "shared": 7,
+        "conditional_not_observed": 2,
+        "unassigned": 1
+      },
+      "doc_screens": {
+        "mapped": 32,
+        "ambiguous": 2,
+        "missing_in_figma": 23
+      },
+      "locators_created": {
+        "android": 1714,
+        "ios": 1700
+      },
+      "figma_elements_with_developer_id": 522,
+      "figma_elements_without_developer_id": 3129,
+      "qa_created": "QA-0300..QA-0316 (17)",
+      "locator_questions": {
+        "closed": 22,
+        "partial": 134,
+        "untouched": 12
+      },
+      "direction_answers": {
+        "approved_dfd": 8,
+        "figma": 1,
+        "device": 0,
+        "status": "answered (pending QA approval)"
+      },
+      "qa_open": {
+        "before": 221,
+        "after": 209
+      },
+      "test_cases": {
+        "enriched": 486,
+        "approved_changed": 0,
+        "nav_path_blocked": 522,
+        "tc_seq_blocked": 522
+      }
+    },
+    "report": "logs/developer_locators_import_20261207.json",
+    "device_evidence": "data/device_evidence/hp-sprocket-sense/20261207-170811/",
+    "backup": "data/backups/portal.pre-developer-locators-20261207-175856.db",
+    "protected_engine_diff_lines": 0
+  },
+  "ai_tools_removal_evidence": {
+    "recorded_at": "2026-12-07",
+    "scope": "Project 1 QA lead decision: only Remove Background, Remove Object, Restore Photo, Enhance Photo, Fix Lighting, Upscale Photo, Image to Image stay; every other AI tool is deleted from the app",
+    "tier": "Development verified (pytest + live SQLite; no device, no Appium, no Figma REST, 0 AI tokens)",
+    "statement": "ai has only 6 ai enable now: remove background, remove object, restore photo, enhance photo, fix lighting, upscale photo, image to image. Rest ai is deleted. (2026-12-07 20:26; 7 tools named, all 7 kept)",
+    "implementation": "backend/app/services/developer_locators.py (spec not_in_app -> status/provenance not_in_app, rows kept, survives re-import), backend/app/services/script_generator.py (scope out_of_scope/needs_revalidation blocks script generation), backend/app/services/test_case_export.py (automation feasible 'No — out of scope' / 'No — needs revalidation'), scripts/apply_ai_tools_removal.py (new), scripts/ai_tools_removal_specs/hp-sprocket-sense-20261207.json (new), scripts/developer_locator_specs/hp-sprocket-sense.json (not_in_app section), backend/tests/test_developer_locators.py (+2)",
+    "screens": {
+      "active_before": 465,
+      "active_after": 465,
+      "soft_removed": 0,
+      "reason": "no portal screen exists only for a removed AI tool; 294/295/297 kept (Home, Print Preview, AI Tools hub)"
+    },
+    "developer_identifiers": {
+      "unmatched_before": 94,
+      "unmatched_after": 85,
+      "not_in_app_unmatched": 9,
+      "not_in_app_locator_rows": 8,
+      "not_in_app_total_identifiers": 13
+    },
+    "test_cases": {
+      "total": 1267,
+      "out_of_scope": 0,
+      "needs_revalidation": [
+        "AUTO-UI-0606",
+        "AUTO-UI-0607",
+        "AUTO-UI-0608",
+        "AUTO-UI-0610",
+        "AUTO-UI-0611",
+        "AUTO-UI-0612"
+      ],
+      "approval_changed": 0,
+      "nav_path_blocked": {
+        "before": 1265,
+        "after": 1265
+      },
+      "tc_seq_blocked": {
+        "before": 1127,
+        "after": 1127
+      }
+    },
+    "qa": {
+      "open_before": 548,
+      "open_after": 548,
+      "status_changed": 0,
+      "listed_unchanged": [
+        "QA-0306",
+        "QA-0310",
+        "QA-0311",
+        "QA-0313",
+        "QA-0643",
+        "QA-0645"
+      ]
+    },
+    "kb_record_id": 152,
+    "tests": {
+      "targeted": "40 passed (screen removal, developer locators, NAV-PATH-001, TC-SEQ-001, ATP)",
+      "full_backend": "222 passed / 0 failed"
+    },
+    "backup": "data/backups/portal.pre-ai-tools-removal-20261207-203722.db",
+    "report": "logs/ai_tools_removal_20261207.json",
+    "backend_restarted": true,
+    "protected_engine_diff_lines": 0
+  },
+  "atp_workbook_reference_evidence": {
+    "recorded_at": "2026-12-07",
+    "scope": "Project 1 ATP workbook 'Sprocket Sense 250 ATP (1).xlsx' as Approved Project Requirement: versioned storage + KB, ATP-evidenced QA answers pending approval, ATP conflicts as QA, missing ATP cases as draft test cases",
+    "tier": "Development verified (pytest + live SQLite; no device, no Appium, no Figma REST, 0 AI tokens)",
+    "implementation": "backend/app/services/atp_reference.py (new), backend/app/api/reference_doc_routes.py (/api/atp-sheets*), backend/app/auth/permissions.py, scripts/import_atp_sheet.py (new), scripts/atp_specs/hp-sprocket-sense-20261207.json (new)",
+    "workbook": {
+      "sha256": "e774aa631c98232b7775905eabd5fb562bfe067df7682a64c5d0a4f0d1e98111",
+      "version": "1",
+      "kb_record_id": 151,
+      "storage": "data/reference_docs/hp-sprocket-sense/atp_sheets/v1/",
+      "sheets": 5,
+      "case_rows": 696,
+      "unique_cases": 622,
+      "cross_sheet_duplicates": 74
+    },
+    "historical_pass_fail_imported": false,
+    "answers_pending_approval": [
+      "QA-0330",
+      "QA-0331",
+      "QA-0332",
+      "QA-0333",
+      "QA-0334",
+      "QA-0337"
+    ],
+    "conflicts_raised": [
+      "QA-0639",
+      "QA-0640",
+      "QA-0641",
+      "QA-0642",
+      "QA-0643",
+      "QA-0644"
+    ],
+    "target_screen_questions": "QA-0645..QA-0664 (20)",
+    "cases": {
+      "existing_equivalent": 32,
+      "new_drafts": 590,
+      "range": "AUTO-ATP-0001..AUTO-ATP-0590",
+      "target_mapped": 184,
+      "target_ambiguous": 140,
+      "target_unmapped": 266,
+      "nav_path_complete": 2,
+      "nav_path_blocked_by_qa": 588,
+      "approved": 0,
+      "locators_created": 0
+    },
+    "before": {
+      "test_cases": 677,
+      "qa_open": 528,
+      "qa_answered": 1,
+      "qa_approved": 109,
+      "cases_blocked": 677
+    },
+    "after": {
+      "test_cases": 1267,
+      "qa_open": 548,
+      "qa_answered": 7,
+      "qa_approved": 109,
+      "cases_blocked": 1267
+    },
+    "tests": {
+      "test_atp_reference.py": "7/7",
+      "full_backend": "220 passed / 0 failed"
+    },
+    "backups": [
+      "data/backups/portal.pre-atp-sheets-20261207-193850.db",
+      "data/backups/portal.pre-atp-import-20261207-200159.db"
+    ],
+    "report": "logs/import_atp_sheet_20261207.json",
+    "backend_restarted": true,
+    "protected_engine_diff_lines": 0
+  },
+  "figma_mcp_missing_frames_evidence": {
+    "recorded_at": "2026-12-07",
+    "scope": "Read-only Figma MCP fetch of the Sprocket frames missing from project 1 (exports list), supplement import, figref:missing QA linking, reference apply (NAV-PATH-001 + TC-SEQ-001 unchanged)",
+    "tier": "Development verified (pytest + live SQLite write from saved Figma MCP responses; no device, no Figma REST, 0 AI tokens)",
+    "figma_access": {
+      "Hrbjf7Nv9NdIg7jFIe8WDQ": "accessible",
+      "HeaWV0034supsHU5jV92Ma": "blocked (not accessible to the MCP account)",
+      "WY9d71ql3NuBFCcrBKkWv1": "not Sprocket, not used"
+    },
+    "mcp_calls": {
+      "create_session": 1,
+      "get_metadata": 9,
+      "get_design_context": 8,
+      "rate_limited": 1,
+      "stop_reason": "Figma MCP Starter-plan tool call limit"
+    },
+    "implementation": "backend/app/services/figma_mcp_import.py (new), backend/app/services/figma_ingest.py (supplement mode, primary_version_clause), nav_flows.py / figma_locator_sync.py / figma_previews.py / figma_changes.py (skip supplement versions), figma_reference_docs.py (link_imported_frames, link evidence kept on refresh), scripts/import_figma_mcp_frames.py (new), scripts/figma_mcp_specs/hp-sprocket-sense-20261207.json (new), backend/tests/test_figma_mcp_import.py (new)",
+    "files": "data/reference_docs/hp-sprocket-sense/figma_exports/figma_mcp/20261207/ (7 export JSON v1 + manifest.json with SHA-256 + raw/ 17 MCP responses)",
+    "tests": "test_figma_mcp_import.py 4/4; full backend 213 passed / 0 failed; backend restarted, health 200",
+    "project_1_result": {
+      "frames_found": {
+        "Android Errors": "32/32",
+        "iOS Errors": "33/33",
+        "Bluetooth Firmware Update Flows": "15/16 (DE_02K near match)",
+        "[DE] Devices": "78/82 (2 near, DE_08A + DE_08D not found)",
+        "[HM] Hamburger Menu": "23/24 (HM_02E not found)",
+        "ON_02 Log In": "7/7 + ON_04D 1/1 same-name candidates in Hrbjf7, not imported (QA-0321/0322)"
+      },
+      "screens": {
+        "before": 300,
+        "after": 477,
+        "with_elements": 84,
+        "frame_only": 93
+      },
+      "elements_added": 2143,
+      "locators": {
+        "before": 3414,
+        "after": 3414
+      },
+      "reference_mapping": {
+        "before": {
+          "mapped": 96,
+          "ambiguous": 12,
+          "missing": 167
+        },
+        "after": {
+          "mapped": 251,
+          "ambiguous": 19,
+          "missing": 5
+        }
+      },
+      "qa": {
+        "approved": {
+          "before": 32,
+          "after": 34,
+          "ids": [
+            "QA-0293",
+            "QA-0299"
+          ]
+        },
+        "open": {
+          "before": 210,
+          "after": 219
+        },
+        "partial_linked": [
+          "QA-0297",
+          "QA-0298"
+        ],
+        "new": "QA-0319..0329"
+      },
+      "test_cases": {
+        "before": 522,
+        "after": 677,
+        "new": "AUTO-REF-0009..0163 (draft)",
+        "approved_changed": 0,
+        "nav_path_blocked": 677,
+        "tc_seq_blocked": 677
+      }
+    },
+    "report": "logs/figma_mcp_import_20261207.json",
+    "backup": "data/backups/portal.pre-figma-mcp-import-20261207-185705.db",
+    "protected_engine_diff_lines": 0
+  },
+  "qa_approve_high_medium_evidence": {
+    "recorded_at": "2026-12-07",
+    "scope": "QA lead explicit approval: High/Medium analyst drafts + 9 direction answers for project 1 via qa_clarifications.answer_clarification(approve=True), resolution source Manual QA Approval with the QA lead statement as evidence; DFD re-apply + NAV-PATH-001 + TC-SEQ-001 recompute",
+    "tier": "Data change, development verified (pytest + live SQLite; no device, no Figma, 0 AI tokens)",
+    "implementation": "scripts/approve_high_medium_qa.py (new); no backend code changed",
+    "qa_statement": "approve the scope 'High and medium drafts, the 9 direction answers, and the Sign Up Later answer' for project 1 (HP Sprocket Sense)",
+    "approved": {
+      "total": 75,
+      "ai_draft_high": 27,
+      "ai_draft_medium": 41,
+      "direction_answer": 9,
+      "overlap_draft_and_direction": [
+        "QA-0194",
+        "QA-0277"
+      ],
+      "validation_failures": 0
+    },
+    "skipped": {
+      "QA-0288": "excluded range QA-0285..0292 (left answered)",
+      "QA-0317": "already approved (Manual QA Approval), verified unchanged"
+    },
+    "project_1_result": {
+      "qa": {
+        "before": {
+          "open": 219,
+          "answered": 76,
+          "approved": 34
+        },
+        "after": {
+          "open": 528,
+          "answered": 1,
+          "approved": 109
+        },
+        "new_questions": {
+          "nav-path:unreachable": 303,
+          "nav-path:edge-action": 1,
+          "dfd:conflict": 5
+        }
+      },
+      "dfd_mappings_confirmed": {
+        "before": 182,
+        "after": 232
+      },
+      "nav_flows": {
+        "before": 116,
+        "after": 153
+      },
+      "nav_path": {
+        "entry_screen_id": 22,
+        "blocked_before": 677,
+        "blocked_after": 677,
+        "blocked_by_gap": {
+          "unreachable_target": 605,
+          "edge_action": 72
+        }
+      },
+      "tc_seq": {
+        "complete_before": 0,
+        "complete_after": 68,
+        "blocked_after": 609,
+        "resequenced": 630
+      },
+      "cases_ready_both_rules": {
+        "before": 0,
+        "after": 0
+      },
+      "test_case_content_or_approval_changed": 0
+    },
+    "top_blockers_after": [
+      "QA-0337 (72 cases)",
+      "QA-0318 (5)",
+      "QA-0330 (4)",
+      "nav-path:unreachable:* (<=4 each)"
+    ],
+    "undo": "Reopen on Clarifications page (reopen action); KB qa:answers version history; full rollback from backup",
+    "tests": "targeted 59 passed (test_answer_approve_feedback, test_dfd_kb_ai_qa, test_dfd_qa_from_dfd, test_nav_path_001, test_qa_analyst_drafts, test_signup_later_qa, test_tc_seq_001); full backend 213 passed / 0 failed; backend not restarted (no code change)",
+    "report": "logs/approve_high_medium_20261207.json",
+    "backup": "data/backups/portal.pre-approve-high-medium-20261207-192903.db",
+    "protected_engine_diff_lines": 0
+  },
+  "remove_duplicate_screens_evidence": {
+    "recorded_at": "2026-12-07",
+    "scope": "User-requested soft removal of repeated same-name screens in project 1 (ON_04A-C, ON_05A-I) via screen_removal.remove_screens; NAV-PATH-001 + TC-SEQ-001 re-applied",
+    "tier": "Data change, development verified (pytest + live SQLite; no device, no Figma, 0 AI tokens)",
+    "implementation": "scripts/remove_duplicate_screens.py (new), scripts/duplicate_screen_specs/hp-sprocket-sense-20261207.json (new); no backend code changed",
+    "kept_removed": {
+      "ON_04A": [
+        39,
+        50
+      ],
+      "ON_04B": [
+        34,
+        51
+      ],
+      "ON_04C": [
+        27,
+        52
+      ],
+      "ON_05A": [
+        28,
+        54
+      ],
+      "ON_05B": [
+        29,
+        55
+      ],
+      "ON_05C": [
+        30,
+        56
+      ],
+      "ON_05D": [
+        31,
+        57
+      ],
+      "ON_05E": [
+        32,
+        58
+      ],
+      "ON_05F": [
+        18,
+        59
+      ],
+      "ON_05G": [
+        19,
+        60
+      ],
+      "ON_05H": [
+        13,
+        61
+      ],
+      "ON_05I": [
+        21,
+        62
+      ]
+    },
+    "blocked": [],
+    "draft_cases_needing_relink": 0,
+    "other_duplicate_groups_reported_only": 18,
+    "project_1_result": {
+      "screens_active": {
+        "before": 477,
+        "after": 465
+      },
+      "locators_flagged_screen_removed": 100,
+      "test_cases": 677,
+      "nav_path_blocked": {
+        "before": 677,
+        "after": 677
+      },
+      "tc_seq_blocked": {
+        "before": 677,
+        "after": 677
+      },
+      "qa": {
+        "open": 219,
+        "answered": 76,
+        "approved": 34,
+        "changed": 0
+      }
+    },
+    "restore": "POST /api/projects/1/screens/restore {screen_ids:[50,51,52,54,55,56,57,58,59,60,61,62]} or Figma & Flow -> Screens -> Restore",
+    "tests": "test_screen_removal.py 7/7; full backend 213 passed / 0 failed; backend not restarted (no code change)",
+    "report": "logs/remove_duplicate_screens_20261207.json",
+    "backup": "data/backups/portal.pre-remove-duplicate-screens-20261207-191100.db",
+    "protected_engine_diff_lines": 0
+  },
+  "qa_signup_later_answer_evidence": {
+    "recorded_at": "2026-12-07",
+    "scope": "QA lead answer (Manual QA Approval): ON_02A/ON_02B tap Sign Up Later -> MS_07A Home (DFD), tap Sign up with Email -> ON_02C (Figma); Figma-vs-DFD conflict never re-raised; NAV-PATH-001 + TC-SEQ-001 recompute",
+    "tier": "Development verified (pytest + live SQLite write; no device, no live Figma, 0 AI tokens)",
+    "implementation": "backend/app/services/navigation_completeness.py (_edge_action accepts dev: developer-provided trigger keys), scripts/apply_qa_signup_later.py (new), backend/tests/test_signup_later_qa.py (new)",
+    "tests": "test_signup_later_qa.py 1/1; targeted NAV-PATH/TC-SEQ/developer/DFD suites 52 passed; full backend 209 passed / 0 failed; backend restarted, health 200",
+    "project_1_result": {
+      "clarification_approved": "QA-0317 dfd:conflict:16:1:294 (answer 294, Manual QA Approval, KB record 74)",
+      "qa_edges": {
+        "115": "ON_02A -> MS_07A (iOS, dev:auth_signup_btn_continue_without_login)",
+        "116": "ON_02B -> MS_07A (Android, dev:auth_signup_btn_continue_without_login)"
+      },
+      "figma_flows_kept_with_qa_overrides": [
+        22,
+        24
+      ],
+      "qa": {
+        "approved": {
+          "before": 31,
+          "after": 32
+        },
+        "open": {
+          "before": 209,
+          "after": 210
+        },
+        "new": "QA-0318 tc-seq:order:16 (8 cases)"
+      },
+      "nav_path": {
+        "blocked_before": 522,
+        "blocked_after": 522,
+        "blocker": "QA-0194 launch screen answered, not approved"
+      },
+      "tc_seq": {
+        "blocked_before": 522,
+        "blocked_after": 522,
+        "figma_dfd_conflict": {
+          "before": 5,
+          "after": 8,
+          "question": "QA-0277 (I Already Have an Account, pending draft)"
+        },
+        "branch_order_after": 8,
+        "resequenced": 502
+      },
+      "simulation_drafts_approved": {
+        "tc_seq_figma_dfd_conflict": {
+          "before": 71,
+          "after": 4
+        },
+        "branch_order_ambiguities_after": 0,
+        "nav_path_blocked": 522
+      }
+    },
+    "report": "logs/qa_signup_later_20261207.json",
+    "backup": "data/backups/portal.pre-signup-later-qa-20261207-182713.db",
+    "protected_engine_diff_lines": 0
+  },
+  "analyst_qa_drafts_evidence": {
+    "recorded_at": "2026-12-07",
+    "scope": "Evidence-based draft answers (pending approval, never auto-approved) for non-locator/non-direction open QA in project 1; mapping-approval propagation; Clarifications bulk review",
+    "tier": "Development verified (pytest + live SQLite write of drafts; no device, no live Figma, 0 portal AI tokens)",
+    "implementation": "backend/app/services/qa_clarifications.py (record_analyst_draft, _plan_mapping_answer, confirm_mapping on mapping approval, ai_draft serialization), frontend/src/pages/ClarificationsPage.tsx, scripts/draft_qa_answers_from_evidence.py (new), backend/tests/test_qa_analyst_drafts.py (new)",
+    "tests": "test_qa_analyst_drafts.py 3/3; full backend 199 passed / 1 failed (pre-existing tests/test_device_capture.py fixture FK); npx tsc --noEmit OK; backend restarted, health 200",
+    "project_1_result": {
+      "drafts": 108,
+      "by_confidence": {
+        "high": 27,
+        "medium": 42,
+        "low": 39
+      },
+      "status_after": {
+        "open": 221,
+        "answered": 69,
+        "approved": 9,
+        "total": 299
+      },
+      "approved_changed": 0,
+      "test_cases_changed": 0,
+      "qa_0194_draft": {
+        "screen_id": 22,
+        "screen": "ON_06A_Splash Screen (Sense)",
+        "confidence": "medium"
+      },
+      "simulation_throwaway_copy": {
+        "approve_high_only": {
+          "approved": 27,
+          "cases_unblocked": 0,
+          "blocker": "QA-0194 launch screen (522)"
+        },
+        "approve_high_and_medium": {
+          "approved": 69,
+          "launch_entry": "screen 22 via approved DFD start",
+          "dfd_mappings": {
+            "confirmed": "182->232",
+            "ambiguous": "44->10",
+            "unmapped": "47->26"
+          },
+          "nav_path_complete": 0,
+          "tc_seq_resolved": 1,
+          "next_blockers": {
+            "figma_dfd_conflict_sign_up_later": 71,
+            "unreachable_target": 450,
+            "new_reachability_questions": 152
+          }
+        }
+      },
+      "backup": "data/backups/portal.pre-analyst-qa-drafts-20261207-173614.db",
+      "run_logs": [
+        "logs/qa_analyst_drafts_20261207.json",
+        "logs/qa_analyst_drafts_applied_20261207.json"
+      ]
+    },
+    "protected_engine_diff_lines": 0
+  },
+  "figma_export_reference_evidence": {
+    "recorded_at": "2026-12-07",
+    "scope": "Figma export PDFs/PNG zip as project reference source of truth for screen content, flows and error copy (project 1)",
+    "tier": "Development verified (pytest + live SQLite apply; no device, no live Figma, 0 AI tokens)",
+    "implementation": "backend/app/services/figma_reference_docs.py (new), backend/app/api/reference_doc_routes.py (new), main.py, auth/permissions.py, config.py, requirements.txt (pypdf==7.3.0), tests/conftest.py, frontend FigmaReferenceDocsSection.tsx (new), api.ts, KnowledgeBasePage.tsx, scripts/ingest_figma_reference_docs.py (new)",
+    "endpoints": [
+      "GET /api/reference-docs",
+      "POST /api/reference-docs/upload",
+      "GET /api/reference-docs/report",
+      "POST /api/reference-docs/apply",
+      "GET /api/reference-docs/{id}",
+      "GET /api/reference-docs/{id}/file"
+    ],
+    "tests": "backend/tests/test_figma_reference_docs.py 5/5; full backend 196 passed / 1 failed (tests/test_device_capture.py fixture FK, other batch); frontend npx tsc --noEmit OK; backend restarted, health 200",
+    "project_1_result": {
+      "files_stored": 9,
+      "aliases": 1,
+      "storage": "data/reference_docs/hp-sprocket-sense/figma_exports/",
+      "frame_codes": 275,
+      "mapped": 96,
+      "ambiguous": 12,
+      "missing": 167,
+      "mapped_without_element_data": 8,
+      "test_cases": {
+        "before": 514,
+        "after": 522,
+        "new_draft_case_ids": "AUTO-REF-0001..0008",
+        "enriched": 264,
+        "approved_changed": 0,
+        "blocked_by_qa_after": 522
+      },
+      "qa": {
+        "open_before": 271,
+        "open_after": 290,
+        "created": "QA-0281..QA-0299"
+      },
+      "locators_created": 0,
+      "backups": [
+        "data/backups/portal.pre-figma-reference-docs-20261207-170041.db",
+        "data/backups/portal.pre-figma-reference-docs-20261207-170648.db"
+      ],
+      "run_logs": [
+        "logs/figma_reference_ingest.json",
+        "logs/figma_reference_reparse.json"
+      ]
+    },
+    "protected_engine_diff_lines": 0
+  },
+  "dfd_qa_resolution_evidence": {
+    "recorded_at": "2026-12-07",
+    "scope": "Resolve open QA questions from the approved DFD only where it genuinely supports the answer (project 1, DFD v38)",
+    "tier": "Development verified (pytest + live SQLite apply; no device, no live Figma, 0 AI tokens)",
+    "implementation": "dfd_extraction.py (edge node ids + evidence source), dfd_navigation.py (node-id endpoint resolver, cited Figma prototype correction, name-collision guard, reapply_approved_version, own-DFD-flow self-match fix), navigation_resolver.py (onboarding from Figma/DFD, splash only with explicit duration, stale conflict closure), qa_clarifications.py (locator blocked_category + filter), dfd_qa_diagnosis.py (new), dfd_routes.py (GET /dfd/qa-diagnosis, POST /dfd/qa-diagnosis/attach), dfd_pipeline.py, ClarificationsPage.tsx, scripts/resolve_open_qa_from_dfd.py",
+    "tests": "backend/tests/test_dfd_qa_from_dfd.py (4 new); full backend 187 passed; tsc + npm run build OK",
+    "project_1_result": {
+      "qa_open_before": {
+        "locator": 168,
+        "screen_mapping": 81,
+        "navigation": 19,
+        "business_logic": 6,
+        "total": 274
+      },
+      "qa_open_after": {
+        "locator": 168,
+        "screen_mapping": 81,
+        "navigation": 16,
+        "business_logic": 6,
+        "total": 271
+      },
+      "resolved": {
+        "QA-0181": "button_tap (Figma)",
+        "QA-0182": "button_tap (Figma)",
+        "QA-0276": "conflict closed (Figma; DFD cited prototype 5458:34165->5458:34166)"
+      },
+      "dfd_edges_v38": {
+        "before": {
+          "approved": 118,
+          "pending_mapping": 120,
+          "conflict": 2
+        },
+        "after": {
+          "approved": 122,
+          "pending_mapping": 117,
+          "conflict": 1
+        }
+      },
+      "locator_questions_tagged_figma_no_test_ids": 168,
+      "qa_0194": "open — 4 'Splash (Sense)' candidate frames; recommendation only (not approved): screen 22 ON_06A_Splash Screen (Sense), node 5458:34165",
+      "test_cases": {
+        "total": 514,
+        "blocked_by_qa_before": 514,
+        "blocked_by_qa_after": 514,
+        "ids_and_approvals_preserved": true
+      },
+      "what_if_qa_0194_answered_on_db_copy": "0 cases unblocked — none of the 164 target screens is reachable from screen 22 (21 reachable onboarding screens)",
+      "backup": "data/backups/portal.pre-resolve-qa-from-dfd-20261207-160842.db",
+      "run_log": "logs/resolve_qa_from_dfd_20261207.json"
+    },
+    "protected_engine_diff_lines": 0
+  },
+  "tc_seq_001_evidence": {
+    "recorded_at": "2026-12-07",
+    "rule": "TC-SEQ-001 test case sequence (Figma -> approved DFD -> QA) + full target-screen element verification",
+    "tier": "Development verified (pytest + live SQLite apply; no device, no live Figma, 0 AI tokens)",
+    "kb_key": "kb:permanent-rule:test-case-sequence-figma-dfd-qa",
+    "implementation": "backend/app/services/test_case_sequence.py + hooks in knowledge.py, navigation_completeness.py, test_generator.py, script_generator.py, script_readiness.py, execution_plan_builder.py, qa_clarifications.py, nav_error_kb_rule.py, api/routes.py, auth/permissions.py, schemas.py, models/entities.py, migrations.py, TestCasesPage.tsx, api.ts",
+    "endpoints": [
+      "GET /api/test-cases/sequence/audit",
+      "POST /api/test-cases/sequence/apply",
+      "GET /api/test-cases/{case_id}/sequence"
+    ],
+    "project_1_apply": {
+      "total_cases": 514,
+      "resequenced": 514,
+      "corrected": 514,
+      "element_verifications_added": 11223,
+      "elements_blocked_for_automation": 11223,
+      "requires_reapproval": 0,
+      "after": {
+        "complete": 0,
+        "incomplete": 0,
+        "blocked_by_qa": 514
+      },
+      "blocking": "QA-0194 nav-path:launch-screen (sequence provisional, root ON_06A Splash, 21 screens)",
+      "created_clarifications": 0
+    },
+    "tests": "backend/tests/test_tc_seq_001.py (10) + adapted nav-path/approve tests; full backend 183 passed; tsc + build OK"
+  },
+  "test_case_delete_pagination_evidence": {
+    "recorded_at": "2026-12-08",
+    "scope": "Test Cases page delete button + clearer pagination (page size, range, page X of Y)",
+    "tier": "Development verified (pytest + tsc; no device, no live Figma, 0 AI tokens)",
+    "implementation": "backend/app/schemas.py TestCaseDeleteRequest; api/routes.py POST /test-cases/delete + DELETE /test-cases/{case_id}; auth/permissions.py; frontend api.ts deleteTestCases; TestCasesPage.tsx Delete Selected / Dlt / detail Delete + PaginationBar",
+    "endpoints": [
+      "POST /api/test-cases/delete",
+      "DELETE /api/test-cases/{case_id}"
+    ],
+    "behavior": {
+      "default": "delete draft cases only",
+      "flags": [
+        "include_approved",
+        "include_with_results"
+      ],
+      "cascade": "element_checks + generated_scripts deleted; locators unlinked (case_id null); execution_results only when include_with_results"
+    },
+    "tests": "backend/tests/test_test_case_delete.py 2/2; frontend npx tsc --noEmit OK",
     "protected_engine_diff_lines": 0
   },
   "nav_path_001_evidence": {
@@ -516,6 +1237,51 @@
       "backup": "data/backups/portal.pre-moments-dfd-20261206-165041.db (SQLite backup API; integrity ok)"
     }
   },
+  "answer_approve_fix_and_dfd_auto_resolve_evidence": {
+    "recorded_at": "2026-12-07",
+    "tier": "Development verified (pytest, mocked Cursor) + browser verified on Demo (project 1); 1 live Cursor request; no device run, no live Figma",
+    "root_cause": "Re-approving an approved clarification replaced answer_meta with {} (wiped 'Approved DFD' source on QA-0016), duplicated history with actor 'qa', and returned propagation not_applicable without a message; blocked test cases cited proximity questions that could never unblock them.",
+    "fixes": [
+      "qa_clarifications.answer_clarification: idempotent 'unchanged', meta merge, real actor, NAV-PATH answers apply Figma-located edges",
+      "navigation_completeness: dedicated nav-path:unreachable question + action options, ensure_gap_clarifications, blocked_reasons",
+      "test_generator.approve_test_cases: specific empty-selection and blocked reasons with QA ids",
+      "nav_error_kb_rule: no longer auto-answers nav-path:* questions",
+      "dfd_pipeline + dfd_routes: one-click DFD pipeline (approve-gated resolution, AI suggestions never approved, progress/cancel, 409 on concurrent manual steps)"
+    ],
+    "demo_run": {
+      "edges": 15,
+      "screens_mapped": 7,
+      "ambiguous": 0,
+      "unmapped": 0,
+      "conflicts": 0,
+      "newly_auto_resolved": 0,
+      "previously_resolved_by_approved_dfd": [
+        16,
+        17
+      ],
+      "ai_suggestions_created": 6,
+      "needs_manual_qa": 21
+    },
+    "live_ai": {
+      "ai_request_id": 17,
+      "provider": "cursor",
+      "tokens_in": 17746,
+      "tokens_out": 8044,
+      "cost": "not reported"
+    },
+    "tests": [
+      "backend/tests/test_dfd_pipeline.py (9)",
+      "backend/tests/test_answer_approve_feedback.py (+7)",
+      "full backend pytest pass",
+      "tsc -p tsconfig.app.json OK",
+      "npm run build OK"
+    ],
+    "backups": [
+      "data/backups/portal_pre_answer_dfd_20261207_121226.db",
+      "data/backups/portal_pre_qa0016_repair_20261207_124533.db",
+      "data/backups/portal_pre_reopen_qa18_23_*.db"
+    ]
+  },
   "dfd_kb_ai_qa_evidence": {
     "recorded_at": "2026-12-06",
     "spec_sections": [
@@ -603,13 +1369,54 @@
       "14": "analyse_failure synthetic fixture, 15.3s, 4915 tokens",
       "15": "locator mismatch synthetic fixture, 14.9s, 4662 tokens"
     },
-    "totals": {"live_runs_completed": 8, "live_runs_cancelled": 1, "tokens_in": 43879, "tokens_out": 10579, "tokens_total": 54458, "cost": "not reported by provider"},
-    "dfd_cross_check": {"ai_screens": 7, "ai_edges": 15, "match": 15, "label_diff": 0, "extra_in_ai": 0, "missing_in_ai": 0, "figma_conflicts_new": 0, "dfd_version_status": "approved by QA (immutable; not modified)"},
-    "qa": {"deterministic_resolved": 0, "ai_suggestions": 15, "ai_insufficient_evidence": 15, "auto_approved": 0, "clarifications": {"approved": 2, "open": 15}},
-    "skipped_deterministic": ["report summary (no executions)", "execution planning (execution_plan_builder)"],
-    "planned_not_implemented": ["navigation path analysis AI module", "KB improvement AI module"],
-    "robustness": ["provider timeout enforced (wait_run)", "cooperative cancel API + UI button", "cancel/timeout stop fallback chain", "foreign screen_id rejected"],
-    "tests": {"backend_full": "144/144", "test_ai_service": "30/30", "tsc": "ok", "build": "ok"},
+    "totals": {
+      "live_runs_completed": 8,
+      "live_runs_cancelled": 1,
+      "tokens_in": 43879,
+      "tokens_out": 10579,
+      "tokens_total": 54458,
+      "cost": "not reported by provider"
+    },
+    "dfd_cross_check": {
+      "ai_screens": 7,
+      "ai_edges": 15,
+      "match": 15,
+      "label_diff": 0,
+      "extra_in_ai": 0,
+      "missing_in_ai": 0,
+      "figma_conflicts_new": 0,
+      "dfd_version_status": "approved by QA (immutable; not modified)"
+    },
+    "qa": {
+      "deterministic_resolved": 0,
+      "ai_suggestions": 15,
+      "ai_insufficient_evidence": 15,
+      "auto_approved": 0,
+      "clarifications": {
+        "approved": 2,
+        "open": 15
+      }
+    },
+    "skipped_deterministic": [
+      "report summary (no executions)",
+      "execution planning (execution_plan_builder)"
+    ],
+    "planned_not_implemented": [
+      "navigation path analysis AI module",
+      "KB improvement AI module"
+    ],
+    "robustness": [
+      "provider timeout enforced (wait_run)",
+      "cooperative cancel API + UI button",
+      "cancel/timeout stop fallback chain",
+      "foreign screen_id rejected"
+    ],
+    "tests": {
+      "backend_full": "144/144",
+      "test_ai_service": "30/30",
+      "tsc": "ok",
+      "build": "ok"
+    },
     "backup": "data/backups/portal.pre-live-ai-20261206-203035.db (integrity ok)",
     "protected_engine_diff_lines": 0
   },
@@ -696,6 +1503,293 @@
       "navigation_analysis AI module (planned)",
       "kb_improvement AI module (planned)",
       "live Cursor validation (no key)"
+    ]
+  },
+  "remove_screen_option_evidence": {
+    "date": "2026-12-07",
+    "ide": "cursor",
+    "status": "IMPLEMENTED & DEVELOPMENT VERIFIED (live device/Figma not applicable; browser preview verified, cancelled)",
+    "endpoints": [
+      "GET /api/projects/{id}/screens/remove-preview",
+      "POST /api/projects/{id}/screens/remove",
+      "POST /api/projects/{id}/screens/restore",
+      "POST /api/projects/{id}/screens/delete-permanent",
+      "GET /api/screens?removed=true"
+    ],
+    "behavior": "Soft remove keeps rows (screen removed_at; elements/locators/nav_flows screen_removed) and hides them via global ORM filter; re-ingest skips removed node ids; restore reverses; permanent delete (admin/QA lead, typed DELETE) blocked by approved test cases, optional draft-case deletion.",
+    "rbac": {
+      "screens:remove": [
+        "administrator",
+        "qa_lead",
+        "qa_engineer"
+      ],
+      "screens:delete": [
+        "administrator",
+        "qa_lead"
+      ]
+    },
+    "tests": "backend/tests/test_screen_removal.py 7 passed; full backend 170 passed; tsc + vite build OK",
+    "backup": "data/backups/portal.pre-remove-screen-20261207-142621.db (integrity ok)"
+  },
+  "sprocket_dfd_pack_evidence": {
+    "date": "2026-12-07",
+    "ide": "cursor",
+    "status": "DATA LOADED & DEVELOPMENT VERIFIED (no device, no live Figma; test cases draft, all blocked_by_qa)",
+    "project": "1 hp-sprocket-sense",
+    "dfd": "37 pack files uploaded (17 SVG + 1 JSON deterministic, 18 PNG + source-map JSON skipped as structured-equivalent) + consolidated JSON v38 (240 edges) approved as User-approved DFD pack (2026-12-07) by admin@test.local; AI-inferred register v39 (327 edges) draft",
+    "mapping_v38": {
+      "confirmed": 108,
+      "ambiguous": 37,
+      "unmapped": 44,
+      "pseudo": 1
+    },
+    "nav_flows": {
+      "figma": 41,
+      "figma_dfd_confirmed": 37,
+      "approved_dfd": 69,
+      "unresolved": 4,
+      "dfd_conflicts": 2,
+      "dfd_pending_mapping": 120
+    },
+    "qa": {
+      "total": 280,
+      "approved_by_approved_dfd": 6,
+      "open": 274,
+      "ai_suggestions_pending": 13
+    },
+    "test_cases": {
+      "total": 514,
+      "screen_verification": 164,
+      "ui_verification": 164,
+      "additional": 164,
+      "navigation": 22,
+      "screens_covered": 164,
+      "nav_path_blocked_by_qa": 514,
+      "top_blocker": "QA-0194 launch screen",
+      "automation_readiness": "blocked: no Figma test IDs (0 locators)"
+    },
+    "ai": "2 live Cursor requests (model reported 'default'), 26,239 in / 6,391 out tokens",
+    "code": "dfd_extraction.py + dfd_navigation.py (JSON figma node-id hints, stale KB mapping guard), navigation_resolver.py (stale screen-id answer guard), qa_ai_suggestions.py (trimmed AI evidence)",
+    "tests": "full backend 173 passed",
+    "backup": "data/backups/portal.pre-sprocket-dfd-pack-20261207-144034.db (integrity ok; restored once to undo stale-KB contamination)"
+  },
+  "hard_delete_project_evidence": {
+    "date": "2026-12-09",
+    "ide": "antigravity",
+    "status": "IMPLEMENTED & DEVELOPMENT VERIFIED (0 AI tokens, no device, no live Figma)",
+    "endpoints": [
+      "GET /api/projects/{project_id}/hard-delete/preview",
+      "DELETE /api/projects/{project_id}?confirm=DELETE&delete_files=true"
+    ],
+    "scope_route_fix": "Replaced Depends(current_project) with _require_path_project on 5 /projects/{project_id}/scope* & classify routes in routes.py (resolved FastAPI Query/Path conflict across 34 test modules)",
+    "safety": "Automatic SQLite backup under data/backups/ before delete; 409 on running jobs; explicit DELETE confirmation; reverse-FK delete across all project_id tables + project row + project artifact dirs; preserves other projects & global KB",
+    "tests": "test_projects_and_db_health.py 3/3 (incl. hard-delete E2E); targeted 22/22 passed; full baseline 232/234 prior to fixing 2 stale assertions; tsc -p tsconfig.app.json + vite build OK (4.05s)",
+    "protected_engine_diff_lines": 0,
+    "backup": "data/backups/portal.pre-resume-20261209-114948.db (integrity ok)"
+  },
+  "cumulative_patch_merge_evidence": {
+    "date": "2026-12-09",
+    "ide": "antigravity",
+    "status": "IMPLEMENTED & DEVELOPMENT VERIFIED (NOT production-certified — external live Figma/device/deploy gates remain)",
+    "patch_source": "Cursor_Automation_Portal_Cumulative_Patch (56 files: 21 new, 27 clean updated, 3 lossless 3-way merges preserving Hard Delete Project, 5 docs merged)",
+    "new_modules": [
+      "backend/app/middleware/browser_origin.py",
+      "backend/app/services/apk_inventory.py",
+      "backend/app/services/approved_coverage.py",
+      "backend/app/services/generation_evidence.py",
+      "backend/app/services/runtime_evidence_gate.py",
+      "scripts/backup_sqlite.py",
+      "worker/agent.py",
+      "worker/Install_Heartbeat_Task.ps1"
+    ],
+    "tests": {
+      "backend_full": "250 passed / 0 failed / 0 skipped (all 12 patch regression failures resolved without weakening validation)",
+      "frontend_build": "tsc --noEmit -p tsconfig.app.json + vite build OK (3.50s)",
+      "py_compile": "0 errors",
+      "live_backend_health": "http://127.0.0.1:8000/api/health -> 200 OK (hard-delete + approved-coverage routes live)"
+    },
+    "protected_engine_diff_lines": 0,
+    "remaining_external_blockers": [
+      "Live Figma REST quota / live annotation extraction",
+      "Authorized physical device verification & Splash/Onboarding/Auth/Home POC",
+      "GEMINI_API_KEY configuration for live AI/vision",
+      "HTTPS + AUTH_SECRET_KEY + TRUSTED_WEB_ORIGINS + PostgreSQL production deployment rehearsal"
+    ]
+  },
+  "figma_hierarchy_2232_live_evidence": {
+    "date": "2026-12-10",
+    "ide": "antigravity",
+    "status": "IMPLEMENTED, DEVELOPMENT VERIFIED & LIVE FIGMA 2232:46605 FETCH VALIDATED (0 AI tokens, 0 device runs)",
+    "project": "6 test-demo-application (Test Demo Application)",
+    "file_key": "cgBnvJNuds4wpbCVXfkWMC",
+    "node_id": "2232:46605",
+    "backup": "data/backups/portal.pre-live-2232-46605-20261210-133318.db (PRAGMA quick_check: ok)",
+    "cleanup_before_fetch": {
+      "db_rows_deleted": 764,
+      "disk_files_removed": 8,
+      "remaining_across_27_tables": 0,
+      "credentials_preserved": true,
+      "other_projects_untouched": [
+        1,
+        2,
+        4,
+        5
+      ]
+    },
+    "live_fetch": {
+      "http_status": 200,
+      "data_source": "live",
+      "response_bytes": 73550661,
+      "ai_tokens_used": 0
+    },
+    "before_vs_after": {
+      "before": {
+        "screens": 1,
+        "elements": 588,
+        "locators": 173,
+        "note": "[ON] Onboarding flattened"
+      },
+      "after": {
+        "modules": 6,
+        "flows": 52,
+        "screens": 464,
+        "elements": 6276,
+        "automation_ids_total": 177,
+        "automation_ids_unique": 55,
+        "same_screen_duplicates": 0,
+        "runtime_verified_locators": 0,
+        "onboarding_5458_34133": {
+          "flows": 5,
+          "screens": 30,
+          "elements": 343,
+          "locators": 173,
+          "breakdown": {
+            "06 – Sense": 5,
+            "02 – Sign Up": 7,
+            "03 – Log In": 6,
+            "04 – Forgot Password": 4,
+            "05 – Errors": 8
+          }
+        },
+        "nav_flows": {
+          "total": 81,
+          "resolved": 54,
+          "unresolved": 27,
+          "prototype_reactions_raw": 35,
+          "visual_routes": 7
+        }
+      }
+    },
+    "idempotent_reprocess_live_calls_0": {
+      "screens": 464,
+      "locators": 177
+    },
+    "workbook_reconciliation_sprocket_automation_ids": {
+      "endpoint": "POST /api/locators/automation-id-review/reconcile",
+      "expected_occurrences": 178,
+      "fetched_occurrences": 177,
+      "matched_occurrences": 177,
+      "expected_unique_ids": 56,
+      "fetched_unique_ids": 55,
+      "annotated_screens_expected": 29,
+      "annotated_screens_fetched": 29,
+      "missing_in_figma": [
+        "onboarding_link_terms (ON_06E_Onboarding Step 4 (Sense), node I24728:94270;24725:46709 Disclaimer has annotations=None)"
+      ],
+      "extra_in_figma": 0,
+      "same_screen_duplicates": 0,
+      "legitimate_reused_ids": 33,
+      "special_checks": {
+        "MS_07C_Onboarding Step 2 Modified": "4/4 exact match under [MS] Miscellaneous / 07 – Screens to use for release if needed",
+        "ON_06C_Onboarding Step 2 (Sense)": "0/0 unannotated",
+        "ON_02G_Privacy Policy": "0/0 unannotated static screenshot"
+      },
+      "csv_export": "data/reports/test-demo-application/sprocket_automation_id_reconciliation.csv"
+    },
+    "tests": "pytest targeted: 16 passed, 1 skipped (missing deleted historical 5458 file); tsc -b && vite build OK (8.64s)",
+    "protected_engine_diff_lines": 0
+  },
+  "qa_clarification_auto_resolver_project_7_evidence": {
+    "date": "2026-12-10",
+    "ide": "antigravity",
+    "status": "IMPLEMENTED, DEVELOPMENT VERIFIED & LIVE PROJECT 7 RECONCILIATION VALIDATED (0 AI tokens, 0 device runs)",
+    "project": "7 test-demo-new-sprocket-live (Test demo New Sprocket Live)",
+    "backup": "data/backups/portal.pre-qa-auto-resolve-20261210_143403.db (PRAGMA quick_check: ok)",
+    "before_vs_after": {
+      "clarifications": {
+        "before": {
+          "total": 71,
+          "open": 67,
+          "approved": 4,
+          "dismissed": 0
+        },
+        "after": {
+          "total": 71,
+          "open": 1,
+          "approved": 67,
+          "dismissed": 3
+        }
+      },
+      "dfd_mappings": {
+        "before": {
+          "confirmed": 30,
+          "ambiguous": 27,
+          "unmapped": 5,
+          "pseudo": 1
+        },
+        "after": {
+          "confirmed": 30,
+          "pseudo": 6,
+          "ambiguous": 0,
+          "unmapped": 0
+        }
+      },
+      "reachable_screens": {
+        "before": "6/30 (20.0%)",
+        "after": "30/30 (100.0%)"
+      },
+      "test_cases_120": {
+        "before": {
+          "complete": 4,
+          "blocked_by_qa": 116
+        },
+        "after": {
+          "complete": 120,
+          "approved_preserved": 4
+        }
+      },
+      "remaining_open": [
+        "QA-1381 (behavior:splash:844 — splash timeout seconds undocumented in Figma/DFD; ON_06B destination confirmed; non-blocking)"
+      ]
+    },
+    "ai_tokens_used": 0,
+    "idempotent_sync_and_reevaluate": true,
+    "sibling_projects_untouched": [
+      1,
+      2,
+      4,
+      5,
+      6
+    ],
+    "tests": "pytest 23/23 passed (test_qa_clarification_auto_resolver + test_dfd_pipeline + test_dfd_qa_from_dfd + test_kb_error_nav_rule + test_qa_written_clarification_approval); tsc --noEmit & vite build OK (8.54s)",
+    "protected_engine_diff_lines": 0
+  },
+  "master_dec8_batch1_and_generation_progress_evidence": {
+    "date": "2026-12-10",
+    "ide": "cursor",
+    "status": "IMPLEMENTED & DEVELOPMENT VERIFIED (isolated fixtures; 0 AI tokens; no live Figma REST / no physical device run)",
+    "changes": [
+      "figma_api_parse.py (PARSER_VERSION=3): native Dev Mode Automation ID annotation parsing ('Automation ID: <id>'), nested component instance tracking, exact locator priority without inventing values or using node IDs",
+      "screen_naming.py: functional module classification & preferred display name (original_name preserved separately from display_name; UX rename via PATCH /api/screens/{id}/display-name without duplicating cases)",
+      "project_scope.py: configurable project-scoped include/exclude presets (all_imported, sprocket_sense_poc) with soft-exclusion & source retention (/api/projects/{id}/scope-config, /scope/preview, /scope/apply)",
+      "figma_readiness.py: post-import Figma Readiness Report (/api/figma/readiness) with UX/Development/QA/Portal ownership and honest automation_ready_claimed=false",
+      "GenerationProgressBanner.tsx: live animated progress bar with stage label, percentage, and elapsed timer on TestCasesPage.tsx and ScriptsPage.tsx during test case and script generation"
+    ],
+    "tests": "pytest 15/15 passed (test_figma_readiness_master_dec8.py + test_figma_api_parse.py + test_screen_removal.py); frontend npx tsc --noEmit & npm run build OK (2.90s)",
+    "protected_engine_diff_lines": 0,
+    "remaining_external_dependencies": [
+      "Live Figma REST fetch requires authorized run outside Starter-tier 429 window (JSON ingest works offline)",
+      "Physical Android/iOS device execution & runtime locator verification require explicit user authorization"
     ]
   }
 }

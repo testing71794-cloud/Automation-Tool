@@ -73,16 +73,29 @@ def locator_report(db: Session, project_id: int) -> dict[str, Any]:
 
 
 def script_issues(db: Session, script: GeneratedScript) -> tuple[str, list[str]]:
+    import json
+
     readiness = compute_script_readiness(db, script)
     issues: list[str] = []
     if not Path(script.file_path).is_file():
         issues.append(f"Script file missing on disk: {script.file_path}")
     if not script.syntax_valid:
         issues.append(f"Syntax invalid: {script.syntax_message or 'compile failed'}")
-    if readiness == ScriptReadinessStatus.DRAFT:
-        issues.append("Only Figma-extracted/unverified locators — runtime locator verification required (device)")
-    elif readiness == ScriptReadinessStatus.BLOCKED and script.syntax_valid:
-        issues.append("No verified/imported locator mapped for this case/platform")
+    if readiness == ScriptReadinessStatus.DESIGN_READY:
+        # Design-time complete; pending runtime device verification is NOT a design-time blocker.
+        pass
+    elif readiness == ScriptReadinessStatus.DRAFT:
+        issues.append("Draft script — regenerate or verify design-time locators")
+    elif readiness in (ScriptReadinessStatus.BLOCKED, ScriptReadinessStatus.PENDING_DEVELOPER_ID) and script.syntax_valid:
+        try:
+            sem = json.loads(script.semantic_json or "{}")
+        except Exception:
+            sem = {}
+        reasons = sem.get("blocked_reasons") if isinstance(sem, dict) else None
+        if isinstance(reasons, list) and reasons:
+            issues.extend(str(r) for r in reasons[:5])
+        else:
+            issues.append("Script blocked on design-time navigation, locator provenance, or unsupported steps")
     return readiness.value, issues
 
 
@@ -128,13 +141,80 @@ def write_csv(dest: Path, header: list[str], rows: list[list[Any]]) -> Path:
     return dest
 
 
+_ZIP_REQUIREMENTS_TXT = """Appium-Python-Client>=4.0.0
+selenium>=4.20.0
+pytest>=8.0.0
+"""
+
+_ZIP_README_MD = """# Appium Python / Pytest Automation Package
+
+Exported from the Mobile Automation Portal.
+
+## Setup
+
+```bash
+python -m venv .venv
+# Windows: .venv\\Scripts\\activate
+# macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## Run Tests
+
+Start your Appium 2 server (`appium --port 4723`) with a connected device, set the target environment variables, and run pytest from the platform folder (for example `android/` or `ios/`):
+
+```bash
+cd android
+set APPIUM_URL=http://127.0.0.1:4723
+set DEVICE_UDID=<your-device-udid>
+set APP_PACKAGE=<your-app-package>
+pytest -v
+```
+"""
+
+
 def write_scripts_zip(scripts: list[GeneratedScript], dest: Path) -> tuple[Path, int]:
+    """Package runnable Appium Python/Pytest scripts with conftest, helpers, and dependencies."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     added = 0
+    seen_arcnames: set[str] = set()
+    platforms_seen: set[str] = set()
     with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zf:
+        def _add_file(src: Path, arcname: str) -> None:
+            if arcname not in seen_arcnames and src.is_file():
+                zf.write(src, arcname=arcname)
+                seen_arcnames.add(arcname)
+
         for row in scripts:
             path = Path(row.file_path)
-            if path.is_file():
-                zf.write(path, arcname=f"{row.platform}/{path.name}")
-                added += 1
+            if not path.is_file():
+                continue
+            plat = (row.platform or "android").lower()
+            platforms_seen.add(plat)
+            # Preserve runnable tests/ layout so `from support.helpers import ...` resolves.
+            if path.parent.name == "tests":
+                plat_root = path.parent.parent
+                _add_file(path, f"{plat}/tests/{path.name}")
+            else:
+                plat_root = path.parent
+                _add_file(path, f"{plat}/tests/{path.name}")
+            added += 1
+
+            # Include conftest.py and support/ helpers from the generated platform root.
+            conftest = plat_root / "conftest.py"
+            if conftest.is_file():
+                _add_file(conftest, f"{plat}/conftest.py")
+            support_dir = plat_root / "support"
+            if support_dir.is_dir():
+                for sup in sorted(support_dir.glob("*.py")):
+                    _add_file(sup, f"{plat}/support/{sup.name}")
+
+        if added > 0:
+            zf.writestr("requirements.txt", _ZIP_REQUIREMENTS_TXT)
+            zf.writestr("README.md", _ZIP_README_MD)
+            for plat in sorted(platforms_seen):
+                zf.writestr(
+                    f"{plat}/pytest.ini",
+                    "[pytest]\ntestpaths = tests\npythonpath = .\n",
+                )
     return dest, added

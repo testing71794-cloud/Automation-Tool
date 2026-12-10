@@ -43,11 +43,38 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def extract_exact_figma_locator(element: Element) -> tuple[str, str] | None:
+def extract_exact_figma_locator(
+    element: Element,
+    *,
+    platform: str | None = None,
+) -> tuple[str, str] | None:
     """Return (strategy, exact_value) from a Figma Element without mutating case, spaces or symbols.
 
     Returns None if the element has only a raw Figma node ID (never treats Figma node ID as locator).
+    When ``platform`` is provided (e.g. ``"android"`` or ``"ios"``), selects the platform-appropriate
+    expected Appium strategy (e.g. Android bare Flutter Semantics identifiers -> ``ID`` with
+    ``disableIdLocatorAutocompletion``; iOS / ``tid:`` -> ``ACCESSIBILITY_ID``).
     """
+    def _strategy_for(raw_val: str) -> str:
+        if not platform:
+            return "ACCESSIBILITY_ID"
+        from app.services.runtime_locator_verifier import default_platform_strategy
+
+        return default_platform_strategy(raw_val, platform=platform)["strategy"]
+
+    # The ingest stores the exact annotation separately from the internal key.
+    # The key may carry a #N disambiguator; never pass that synthetic suffix to Appium.
+    try:
+        bounds = json.loads(element.bounds or "{}")
+    except (TypeError, ValueError):
+        bounds = {}
+    meta = bounds.get("_portal") if isinstance(bounds, dict) else None
+    if isinstance(meta, dict):
+        raw = meta.get("automationId") or meta.get("locatorId")
+        if isinstance(raw, str) and raw.strip():
+            raw = raw.strip()
+            if not re.fullmatch(r"I?\d+:\d+(?:;\d+:\d+)*(?:#\d+)?", raw):
+                return _strategy_for(raw), raw
     key = (element.element_key or "").strip()
     name = (element.name or "").strip()
 
@@ -56,14 +83,21 @@ def extract_exact_figma_locator(element: Element) -> tuple[str, str] | None:
     if m_tid:
         raw_val = m_tid.group(0).strip()
         if raw_val and not _NODE_ID_ONLY_RE.match(raw_val):
-            return "ACCESSIBILITY_ID", raw_val
+            return _strategy_for(raw_val), raw_val
 
     # 2. Explicit a11y/accessibility_id defined in element_key or name
     m_a11y = _A11Y_EXACT_RE.search(key) or _A11Y_EXACT_RE.search(name)
     if m_a11y:
         raw_val = m_a11y.group(1).strip()
         if raw_val and not _NODE_ID_ONLY_RE.match(raw_val):
-            return "ACCESSIBILITY_ID", raw_val
+            return _strategy_for(raw_val), raw_val
+
+    # 3. Exact developer/QA snake_case identifier used directly as Figma layer name
+    from app.services.figma_api_parse import layer_name_automation_id
+
+    layer_id = layer_name_automation_id(name) or layer_name_automation_id(key)
+    if layer_id:
+        return _strategy_for(layer_id), layer_id
 
     return None
 
@@ -130,10 +164,12 @@ def sync_locators_strict_from_figma(
     - Detects added, modified, removed, and screen-remapped locators, marks previously verified
       changed locators stale, preserves historical evidence, and reports impacted cases/scripts.
     """
+    from app.services.figma_ingest import primary_version_clause
+
     project = db.get(Project, project_id)
     latest_ver = db.scalar(
         select(FigmaVersion)
-        .where(FigmaVersion.project_id == project_id)
+        .where(FigmaVersion.project_id == project_id, primary_version_clause())
         .order_by(FigmaVersion.id.desc())
         .limit(1)
     )
@@ -163,7 +199,7 @@ def sync_locators_strict_from_figma(
     missing_figma_ids: list[dict[str, Any]] = []
 
     for el in elements:
-        extracted = extract_exact_figma_locator(el)
+        extracted = extract_exact_figma_locator(el, platform=platform)
         if not extracted:
             if (el.type or "").lower() in {
                 "button",
@@ -229,6 +265,8 @@ def sync_locators_strict_from_figma(
     seen_ids: set[int] = set()
     impacted_screen_ids: set[int] = set()
 
+    from app.services.runtime_locator_verifier import default_platform_strategy
+
     for el, strategy, exact_val in extracted_pairs:
         sc = screens.get(el.screen_id)
         if not sc:
@@ -236,21 +274,35 @@ def sync_locators_strict_from_figma(
         case_key = f"FIGMA-SCREEN-{sc.id}"
         el_key = exact_val[:256]
         is_dup = (sc.id, exact_val) in duplicate_val_set
+        plat_rec = default_platform_strategy(exact_val, platform=platform)
 
         existing = by_identity.get((case_key, el_key))
         if not existing and el.figma_component_node:
             existing = by_element_node.get(el.figma_component_node)
 
+        def _ensure_strategy_notes(raw_notes: str | None) -> str:
+            parts = [p for p in (raw_notes or "").split(";") if p.strip()]
+            kv = {p.split("=", 1)[0]: p for p in parts if "=" in p}
+            kv["figma_id"] = f"figma_id={exact_val}"
+            if plat_rec["disable_id_locator_autocompletion"]:
+                kv["disable_id_autocompletion"] = "disable_id_autocompletion=1"
+            else:
+                kv.pop("disable_id_autocompletion", None)
+            ordered = [p for p in parts if "=" not in p] + list(kv.values())
+            return ";".join(ordered)
+
         if existing:
             seen_ids.add(existing.id)
-            value_changed = existing.value != exact_val or (existing.strategy or "").upper() != strategy
+            is_verified = (existing.verification_status or "").lower() == "verified"
+            figma_value_changed = existing.value != exact_val
+            strategy_changed = (not is_verified) and (existing.strategy or "").upper() != strategy
             screen_changed = existing.screen_id is not None and existing.screen_id != sc.id
 
-            if value_changed or screen_changed:
+            if figma_value_changed or screen_changed:
                 impacted_screen_ids.add(sc.id)
                 if existing.screen_id:
                     impacted_screen_ids.add(existing.screen_id)
-                if value_changed:
+                if figma_value_changed:
                     modified.append(
                         {
                             "locator_id": existing.id,
@@ -269,7 +321,7 @@ def sync_locators_strict_from_figma(
                         }
                     )
                 # Preserve history as evidence and mark previously verified locator STALE (requires re-verification!)
-                if (existing.verification_status or "").lower() == "verified":
+                if is_verified:
                     db.add(
                         LocatorEvidence(
                             project_id=project_id,
@@ -298,6 +350,10 @@ def sync_locators_strict_from_figma(
                 existing.case_id = case_key
                 existing.element_key = el_key
             else:
+                if strategy_changed:
+                    # Keep platform-appropriate expected strategy across refreshes without
+                    # overwriting runtime-verified strategies or falsely marking Figma changed.
+                    existing.strategy = strategy
                 if is_dup and existing.verification_status != "duplicate":
                     existing.verification_status = "duplicate"
                 if not existing.provenance_status:
@@ -311,6 +367,7 @@ def sync_locators_strict_from_figma(
             existing.figma_element_name = el.name
             existing.observed_content = el.expected_copy or existing.observed_content
             existing.source = "figma_extract"
+            existing.notes = _ensure_strategy_notes(existing.notes)
         else:
             row = Locator(
                 project_id=project_id,
@@ -330,7 +387,9 @@ def sync_locators_strict_from_figma(
                 figma_element_node_id=el.figma_component_node,
                 figma_element_name=el.name,
                 provenance_status="figma_authoritative",
-                notes=f"figma_screen={sc.figma_node_id};figma_el={el.figma_component_node or ''}",
+                notes=_ensure_strategy_notes(
+                    f"figma_screen={sc.figma_node_id};figma_el={el.figma_component_node or ''}"
+                ),
             )
             db.add(row)
             db.flush()
@@ -343,6 +402,8 @@ def sync_locators_strict_from_figma(
     removed: list[dict[str, Any]] = []
     for row in existing_rows:
         if row.id in seen_ids:
+            continue
+        if row.source == "device_captured":
             continue
         if row.source not in FIGMA_PROVENANCE_SOURCES:
             # Flag non-Figma-provenance rows explicitly (Appium must not own production locators)
@@ -389,11 +450,16 @@ def sync_locators_strict_from_figma(
                 ).all()
             )
 
+    from app.services.device_capture import supersede_device_locators
+
+    db.flush()
+    superseded_device = supersede_device_locators(db, project_id, platform=platform)
     db.commit()
     invalidate_dashboard_cache(project_id)
     return {
         "project_id": project_id,
         "platform": platform,
+        "superseded_device_captured_count": superseded_device,
         "figma_file_key": file_key,
         "figma_version_id": version_id,
         "added_count": len(added),
@@ -459,7 +525,7 @@ def record_runtime_verification_result(
     elif not visible:
         mismatch_kind = "not_visible_in_app"
         detail_msg = f"Figma locator '{locator.value}' exists on '{screen_name}' but is not visible."
-    elif expected_text and observed_text and expected_text != observed_text.strip():
+    elif expected_text and (observed_text is None or expected_text != observed_text.strip()):
         mismatch_kind = "text_mismatch"
         detail_msg = (
             f"Text discrepancy for '{locator.value}' on '{screen_name}': "
@@ -467,6 +533,8 @@ def record_runtime_verification_result(
         )
 
     if mismatch_kind is None:
+        from app.services.locator_failure_recovery import close_clarifications_for_verified_locator
+
         locator.verification_status = "verified"
         locator.provenance_status = "figma_authoritative"
         locator.last_verified_at = _utcnow()
@@ -480,6 +548,7 @@ def record_runtime_verification_result(
             detail=f"Verified unique & visible on {device_udid or 'device'} (observed_text={observed_text or 'n/a'})",
         )
         db.add(ev)
+        closed_count = close_clarifications_for_verified_locator(db, locator.project_id, locator)
         db.commit()
         invalidate_dashboard_cache(locator.project_id)
         return {
@@ -488,14 +557,72 @@ def record_runtime_verification_result(
             "match_count": match_count,
             "visible": visible,
             "observed_text": observed_text,
+            "closed_clarifications": closed_count,
             "discrepancy": None,
         }
 
-    # Mismatch: keep Figma value intact (NEVER substitute/replace), record evidence & open QA clarification!
+    # Diagnose root cause deterministically BEFORE ever opening a QA clarification.
+    from app.services.locator_failure_recovery import (
+        compute_impacted_artifacts,
+        dedup_clarification_key,
+        diagnose_locator_failure,
+    )
+
+    diag = diagnose_locator_failure(
+        error_detail=error_detail,
+        match_count=match_count,
+        visible=visible,
+        strategy=locator.strategy,
+        value=locator.value,
+        platform=locator.platform or "android",
+        disable_id_autocompletion=("disable_id_autocompletion=1" in (locator.notes or "")),
+    )
+
+    if diag["is_infrastructure"] or diag["root_cause"] in {
+        "wrong_screen",
+        "strategy_mismatch",
+        "android_bare_id_autocompletion",
+    }:
+        # Technical/infrastructure/strategy failure: never mark invalid or spam QA!
+        if diag["root_cause"] in {"strategy_mismatch", "android_bare_id_autocompletion"}:
+            locator.strategy = diag.get("recommended_strategy") or locator.strategy
+            notes = locator.notes or ""
+            if diag.get("disable_id_locator_autocompletion") and "disable_id_autocompletion=1" not in notes:
+                locator.notes = f"{notes.rstrip(';')};disable_id_autocompletion=1".lstrip(";")
+            locator.verification_status = "figma_extracted"
+        else:
+            locator.verification_status = "unverified"
+        ev = LocatorEvidence(
+            project_id=locator.project_id,
+            locator_id=locator.id,
+            kind="runtime_diagnostic",
+            result=diag["root_cause"],
+            device_udid=device_udid,
+            artifact_path=artifact_path,
+            detail=diag["summary"],
+        )
+        db.add(ev)
+        db.commit()
+        invalidate_dashboard_cache(locator.project_id)
+        return {
+            "locator_id": locator.id,
+            "status": locator.verification_status,
+            "match_count": match_count,
+            "visible": visible,
+            "observed_text": observed_text,
+            "discrepancy": diag["root_cause"],
+            "clarification_created": False,
+            "diagnosis": diag,
+        }
+
+    # Genuine application/locator mismatch: keep Figma value intact, record evidence & open deduplicated clarification
     if mismatch_kind == "ambiguous_multiple_matches":
         locator.verification_status = "duplicate"
-    elif mismatch_kind == "not_found_in_app":
+    elif mismatch_kind in {"not_found_in_app", "not_visible_in_app", "text_mismatch"}:
         locator.verification_status = "invalid"
+    else:
+        locator.verification_status = "unverified"
+    locator.last_verified_at = None
     ev = LocatorEvidence(
         project_id=locator.project_id,
         locator_id=locator.id,
@@ -506,13 +633,26 @@ def record_runtime_verification_result(
         detail=detail_msg,
     )
     db.add(ev)
+    dkey = dedup_clarification_key(
+        project_id=locator.project_id,
+        screen_id=locator.screen_id,
+        platform=locator.platform or "android",
+        locator_value=locator.value or "",
+        root_cause=diag["root_cause"],
+    )
+    impacted = compute_impacted_artifacts(
+        db,
+        locator.project_id,
+        screen_id=locator.screen_id,
+        locator_key=locator.element_key or locator.value,
+    )
     _upsert_clarification(
         db,
         locator.project_id,
-        question_key=f"runtime:mismatch:{locator.id}:{mismatch_kind}",
+        question_key=dkey,
         category="locator",
         question=(
-            f"Runtime discrepancy ({mismatch_kind}) on '{screen_name}' for Figma locator "
+            f"Runtime discrepancy ({diag['root_cause']}) on '{screen_name}' for Figma locator "
             f"'{locator.value}' ({locator.figma_element_name or locator.element_key}). "
             "Should the locator be updated in Figma or fixed in the application build?"
         ),
@@ -521,6 +661,8 @@ def record_runtime_verification_result(
         figma_node_id=locator.figma_element_node_id or (screen.figma_node_id if screen else None),
         evidence={
             "locator_id": locator.id,
+            "root_cause": diag["root_cause"],
+            "owner": diag["owner"],
             "figma_screen_name": screen_name,
             "figma_screen_node_id": locator.figma_screen_node_id,
             "figma_element_node_id": locator.figma_element_node_id,
@@ -535,6 +677,14 @@ def record_runtime_verification_result(
         },
         priority="high",
     )
+    q_row = db.scalar(
+        select(QAClarification).where(
+            QAClarification.project_id == locator.project_id,
+            QAClarification.question_key == dkey,
+        )
+    )
+    if q_row is not None:
+        q_row.impacted_json = json.dumps(impacted, ensure_ascii=False)
     db.commit()
     invalidate_dashboard_cache(locator.project_id)
     return {
@@ -643,11 +793,28 @@ def validate_script_figma_provenance(db: Session, script: GeneratedScript) -> li
         ).all()
     )
 
+    from app.services.developer_locators import (
+        PROV_SUPERSEDED_BY_FIGMA,
+        SOURCE as DEVELOPER_SOURCE,
+        developer_locator_issue,
+    )
+    from app.services.device_capture import SOURCE as DEVICE_SOURCE, device_locator_issue
+
     for loc in case_locs:
+        if loc.source == DEVELOPER_SOURCE and loc.provenance_status == PROV_SUPERSEDED_BY_FIGMA:
+            continue
         st = (loc.verification_status or "").lower()
         if st in {"stale", "duplicate", "missing", "invalid"}:
             issues.append(f"Locator '{loc.element_key}' is {st} — cannot mark script execution-ready.")
-        if loc.source not in FIGMA_PROVENANCE_SOURCES and not loc.figma_element_node_id and loc.source != "import":
+        if loc.source == DEVICE_SOURCE:
+            device_issue = device_locator_issue(loc)
+            if device_issue:
+                issues.append(device_issue)
+        elif loc.source == DEVELOPER_SOURCE:
+            developer_issue = developer_locator_issue(loc)
+            if developer_issue:
+                issues.append(developer_issue)
+        elif loc.source not in FIGMA_PROVENANCE_SOURCES and not loc.figma_element_node_id and loc.source != "import":
             issues.append(
                 f"Locator '{loc.element_key}' (source={loc.source}) lacks Figma provenance — Appium-discovered locators cannot be used as production selectors."
             )

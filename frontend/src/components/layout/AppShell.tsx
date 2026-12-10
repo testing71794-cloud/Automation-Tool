@@ -1,4 +1,4 @@
-import { Link, NavLink, Outlet, useNavigate } from 'react-router-dom'
+import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import {
   LayoutDashboard,
   FileSpreadsheet,
@@ -20,7 +20,7 @@ import {
   LogOut,
   Smartphone,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { useProject } from '@/lib/project'
@@ -74,7 +74,23 @@ export function AppShell() {
   const { project, projects, error, switchProject, createProject } = useProject()
   const { session, logout } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
+  const prevProjectIdRef = useRef<number | undefined>(undefined)
   const [projectError, setProjectError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (
+      project?.id != null &&
+      prevProjectIdRef.current !== undefined &&
+      prevProjectIdRef.current !== project.id &&
+      location.search
+    ) {
+      navigate(location.pathname, { replace: true })
+    }
+    if (project?.id != null) {
+      prevProjectIdRef.current = project.id
+    }
+  }, [project?.id])
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
@@ -90,9 +106,13 @@ export function AppShell() {
     try {
       if (value === NEW_PROJECT) {
         const name = window.prompt('New project name')?.trim()
-        if (name) await createProject(name)
+        if (name) {
+          await createProject(name)
+          if (location.search) navigate(location.pathname, { replace: true })
+        }
         return
       }
+      if (location.search) navigate(location.pathname, { replace: true })
       await switchProject(Number(value))
     } catch (e: unknown) {
       setProjectError(String((e as Error).message || e))

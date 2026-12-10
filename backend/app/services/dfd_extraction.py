@@ -33,15 +33,29 @@ _PSEUDO_RE = re.compile(
     re.IGNORECASE,
 )
 _ERROR_RE = re.compile(
-    r"\b(invalid|error|fail(?:ed|ure)?|incorrect|wrong|duplicate|denied|unsuccessful|stay(?:s)? on|remain(?:s)? on|show error)\b",
+    r"\b(invalid|error|fail(?:ed|ure)?|incorrect|wrong|duplicate|denied|unsuccessful|no account found|already registered|stay(?:s)? on|remain(?:s)? on|show error)\b",
     re.IGNORECASE,
 )
-_AUTO_RE = re.compile(r"\b(auto(?:matic(?:ally)?)?|after\s+\d+\s*(?:ms|s|sec|seconds)?|timeout|timer|delay)\b", re.IGNORECASE)
+_AUTO_RE = re.compile(
+    r"\b(auto(?:matic(?:ally)?)?|after\s+\d+\s*(?:ms|s|sec|seconds)?|timeout|timer|delay)\b"
+    r"|\bsplash\s+(?:completes?|finishes?|ends?|loads?|auto[- ]?advances?)\b"
+    r"|\bauto[- ]?advances?\b|\bautomatically\s+(?:advances?|transitions?|navigates?|redirects?)\b",
+    re.IGNORECASE,
+)
 _ALT_RE = re.compile(r"\b(skip|alternative|alternate|optional)\b|\(dashed\)", re.IGNORECASE)
 _COND_RE = re.compile(r"\b(if|when|unless|valid|first launch|returning|condition)\b|\?", re.IGNORECASE)
+_NODE_ID_RE = re.compile(r"^\d+:\d+$")
 _SWIPE_RE = re.compile(r"\bswipe\s*(left|right|up|down)?\b", re.IGNORECASE)
 _TAP_RE = re.compile(
-    r"\b(tap|click|press|button|link|next|skip|get started|log\s?in|log\s?out|sign\s?up|sign\s?in|create|submit|continue|back|close|done)\b",
+    r"\b(tap|click|press|button|link|next|skip|get started|log\s?in|log\s?out|sign\s?up|sign\s?in|"
+    r"create|submit|continue|back|close|done|got it|ok|cancel|confirm|forgot password|"
+    r"show password|hide password|toggle password|already have an account|don['\u2019]?t have an account|"
+    r"terms|privacy|send recovery|resend|retry|dismiss|sign up later|apple|google|facebook)\b",
+    re.IGNORECASE,
+)
+_INPUT_RE = re.compile(
+    r"\b(focus|fill|enter|type|select|valid|correct|change|edit|clear|input|field|keyboard|"
+    r"succeeds|success|failure|invalid|error|no account found|already registered|authorization)\b",
     re.IGNORECASE,
 )
 
@@ -75,6 +89,8 @@ def classify_label(label: str | None, *, dashed: bool = False, self_loop: bool =
         action = "swipe"
     elif tap:
         action = "tap"
+    elif _INPUT_RE.search(text):
+        action = "input"
     else:
         action = "unspecified" if text else None
     if _ERROR_RE.search(text) or (self_loop and not text):
@@ -91,15 +107,27 @@ def classify_label(label: str | None, *, dashed: bool = False, self_loop: bool =
     return {"action": action, "direction": direction, "edge_type": edge_type, "outcome": outcome, "condition": condition}
 
 
-def _finalize(nodes: list[str], raw_edges: list[dict[str, Any]], *, start: str | None, method: str, warnings: list[str]) -> dict[str, Any]:
+def _finalize(
+    nodes: list[str],
+    raw_edges: list[dict[str, Any]],
+    *,
+    start: str | None,
+    method: str,
+    warnings: list[str],
+    extra_pseudo: set[str] | None = None,
+) -> dict[str, Any]:
     """Normalize raw (source, target, label, dashed) edges into the stored extraction structure."""
     seen_nodes: list[str] = []
     for n in nodes + [e["source"] for e in raw_edges] + [e["target"] for e in raw_edges]:
         n = _clean_text(n)
         if n and n not in seen_nodes:
             seen_nodes.append(n)
-    pseudo = [n for n in seen_nodes if is_pseudo_node(n)]
-    screens = [n for n in seen_nodes if n not in pseudo]
+    pseudo_set = {n for n in seen_nodes if is_pseudo_node(n)} | {n for n in (extra_pseudo or set()) if n}
+    pseudo = [n for n in seen_nodes if n in pseudo_set]
+    for p in sorted(pseudo_set):
+        if p not in pseudo:
+            pseudo.append(p)
+    screens = [n for n in seen_nodes if n not in pseudo_set]
     edges: list[dict[str, Any]] = []
     for idx, e in enumerate(raw_edges):
         src, dst = _clean_text(e["source"]), _clean_text(e["target"])
@@ -111,19 +139,21 @@ def _finalize(nodes: list[str], raw_edges: list[dict[str, Any]], *, start: str |
         for k in ("action", "direction", "edge_type", "outcome", "condition"):
             if e.get(k):
                 cls[k] = e[k]
+        provenance = {k: e[k] for k in ("from_node_id", "to_node_id", "evidence_source") if e.get(k)}
         edges.append(
             {
                 "seq": len(edges) + 1,
                 "source": src,
                 "target": dst,
                 "label": label or None,
-                "is_start": src in pseudo,
+                "is_start": src in pseudo_set and (is_pseudo_node(src) or src.lower() in {"start", "begin", "entry"}),
                 **cls,
+                **provenance,
             }
         )
     starting_point = _clean_text(start) if start else None
     if not starting_point:
-        starts = [e["target"] for e in edges if e["is_start"] and e["target"] not in pseudo]
+        starts = [e["target"] for e in edges if e["is_start"] and e["target"] not in pseudo_set]
         if len(set(starts)) == 1:
             starting_point = starts[0]
         elif len(set(starts)) > 1:
@@ -165,25 +195,139 @@ def parse_json_dfd(obj: Any) -> dict[str, Any]:
     if items is None:
         raise DfdValidationError("JSON navigation file needs an 'edges' (or navigation/transitions/connections) list.")
     raw: list[dict[str, Any]] = []
+    node_ids: dict[str, str] = {}
+
+    def _node_hint(name: Any, node_id: Any) -> None:
+        name, node_id = _clean_text(name), str(node_id or "").strip()
+        if name and node_id and _NODE_ID_RE.match(node_id):
+            node_ids.setdefault(name, node_id)
+
     for item in items:
         if isinstance(item, (list, tuple)) and len(item) >= 2:
             raw.append({"source": item[0], "target": item[1], "label": item[2] if len(item) > 2 else None})
         elif isinstance(item, dict):
+            src = item.get("from") or item.get("source") or item.get("source_screen") or item.get("from_screen")
+            dst = item.get("to") or item.get("target") or item.get("destination") or item.get("destination_screen") or item.get("to_screen")
+            _node_hint(src, item.get("from_node_id"))
+            _node_hint(dst, item.get("to_node_id"))
+            ev = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
+            from_node, to_node = str(item.get("from_node_id") or "").strip(), str(item.get("to_node_id") or "").strip()
             raw.append(
                 {
-                    "source": item.get("from") or item.get("source") or item.get("source_screen") or item.get("from_screen"),
-                    "target": item.get("to") or item.get("target") or item.get("destination") or item.get("destination_screen") or item.get("to_screen"),
+                    "source": src,
+                    "target": dst,
                     "label": item.get("label") or item.get("action") or item.get("trigger"),
                     "dashed": bool(item.get("dashed") or item.get("alternative")),
                     "direction": (item.get("direction") or None),
                     "edge_type": item.get("type") if item.get("type") in ("navigation", "auto_transition", "conditional", "alternative", "error") else None,
                     "outcome": item.get("outcome") if item.get("outcome") in ("positive", "negative") else None,
                     "condition": item.get("condition"),
+                    "from_node_id": from_node if _NODE_ID_RE.match(from_node) else None,
+                    "to_node_id": to_node if _NODE_ID_RE.match(to_node) else None,
+                    "evidence_source": _clean_text(ev.get("evidenceSource") or item.get("evidence_source")) or None,
                 }
             )
-    screens = [s if isinstance(s, str) else (s or {}).get("name", "") for s in obj.get("screens") or []]
+
+    edge_nodes = {_clean_text(r["source"]) for r in raw} | {_clean_text(r["target"]) for r in raw}
+    screens: list[str] = []
+    screen_aliases: dict[str, str] = {}
+    for s in obj.get("screens") or []:
+        if isinstance(s, str):
+            sc = _clean_text(s)
+            if sc:
+                screens.append(sc)
+        elif isinstance(s, dict):
+            code = _clean_text(s.get("code"))
+            name = _clean_text(s.get("name"))
+            if code and name:
+                screen_aliases[code] = name
+                screen_aliases[name] = code
+                _node_hint(code, s.get("figma_node_id"))
+                _node_hint(name, s.get("figma_node_id"))
+                canonical = code if (code in edge_nodes or name not in edge_nodes) else name
+                screens.append(canonical)
+            else:
+                canonical = name or code
+                if canonical:
+                    _node_hint(canonical, s.get("figma_node_id"))
+                    screens.append(canonical)
+
+    # Parse external_or_decision_nodes (start markers, routing decision pseudo-nodes, out-of-scope external targets)
+    raw_ext = obj.get("external_or_decision_nodes")
+    ext_map: dict[str, str] = {}
+    if isinstance(raw_ext, dict):
+        ext_map = {_clean_text(k): _clean_text(v) for k, v in raw_ext.items() if _clean_text(k)}
+    elif isinstance(raw_ext, list):
+        for item in raw_ext:
+            if isinstance(item, str) and _clean_text(item):
+                ext_map[_clean_text(item)] = _clean_text(item)
+            elif isinstance(item, dict):
+                k = _clean_text(item.get("id") or item.get("key") or item.get("name") or item.get("code"))
+                if k:
+                    ext_map[k] = _clean_text(item.get("name") or item.get("description") or k)
+
+    start_nodes: dict[str, str] = {}
+    decision_nodes: dict[str, str] = {}
+    external_nodes: dict[str, str] = {}
+    incoming_nodes = {_clean_text(r["target"]) for r in raw}
+    outgoing_nodes = {_clean_text(r["source"]) for r in raw}
+    for key, desc in ext_map.items():
+        if is_pseudo_node(key) or is_pseudo_node(desc):
+            start_nodes[key] = desc
+        elif key in incoming_nodes and key in outgoing_nodes:
+            decision_nodes[key] = desc
+        else:
+            external_nodes[key] = desc
+
+    # Deterministically bridge decision nodes (e.g., ON_06E -> platform -> ON_02A / ON_02B)
+    # and preserve provenance without leaving broken pseudo-screen gaps.
+    if decision_nodes:
+        bridged_raw: list[dict[str, Any]] = [
+            r
+            for r in raw
+            if _clean_text(r["source"]) not in decision_nodes and _clean_text(r["target"]) not in decision_nodes
+        ]
+        for dnode, ddesc in decision_nodes.items():
+            ins = [r for r in raw if _clean_text(r["target"]) == dnode]
+            outs = [r for r in raw if _clean_text(r["source"]) == dnode]
+            for in_e in ins:
+                for out_e in outs:
+                    src_name = _clean_text(in_e["source"])
+                    dst_name = _clean_text(out_e["target"])
+                    if not src_name or not dst_name or src_name == dst_name:
+                        continue
+                    in_lbl = _clean_text(in_e.get("label"))
+                    out_lbl = _clean_text(out_e.get("label"))
+                    combined_lbl = f"{in_lbl} ({out_lbl})" if (in_lbl and out_lbl) else (in_lbl or out_lbl)
+                    bridged_raw.append(
+                        {
+                            "source": src_name,
+                            "target": dst_name,
+                            "label": combined_lbl,
+                            "dashed": bool(in_e.get("dashed") or out_e.get("dashed")),
+                            "direction": in_e.get("direction") or out_e.get("direction"),
+                            "edge_type": out_e.get("edge_type") or in_e.get("edge_type"),
+                            "outcome": out_e.get("outcome") or in_e.get("outcome"),
+                            "condition": out_lbl or in_e.get("condition"),
+                            "from_node_id": in_e.get("from_node_id"),
+                            "to_node_id": out_e.get("to_node_id"),
+                            "evidence_source": f"Bridged via DFD decision node '{dnode}' ({ddesc})",
+                        }
+                    )
+        raw = bridged_raw
+
+    extra_pseudo = set(start_nodes) | set(decision_nodes) | set(external_nodes)
     start = obj.get("start") or obj.get("starting_point") or obj.get("launch_screen")
-    return _finalize(screens, raw, start=start, method="deterministic_json", warnings=warnings)
+    result = _finalize(screens, raw, start=start, method="deterministic_json", warnings=warnings, extra_pseudo=extra_pseudo)
+    if node_ids:
+        result["figma_node_ids"] = node_ids
+    if screen_aliases:
+        result["screen_aliases"] = screen_aliases
+    if decision_nodes:
+        result["decision_nodes"] = decision_nodes
+    if external_nodes:
+        result["external_nodes"] = external_nodes
+    return result
 
 
 # ---------------------------------------------------------------------------

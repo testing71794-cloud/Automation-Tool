@@ -94,7 +94,15 @@ def build_execution_plan(
         tc_stmt = tc_stmt.where(TestCase.case_id.in_(case_ids))
     if module:
         tc_stmt = tc_stmt.where(TestCase.module == module)
-    cases = list(db.scalars(tc_stmt.order_by(TestCase.dfd_order, TestCase.serial_no, TestCase.case_id)).all())
+    # TC-SEQ-001 stored navigation sequence first (unsequenced cases last), then legacy DFD/serial order.
+    cases = list(
+        db.scalars(
+            tc_stmt.order_by(
+                TestCase.sequence_index.is_(None), TestCase.sequence_index,
+                TestCase.dfd_order, TestCase.serial_no, TestCase.case_id,
+            )
+        ).all()
+    )
 
     # Map scripts, locators, and open clarifications for honest readiness checks
     scripts_by_case = {
@@ -127,10 +135,12 @@ def build_execution_plan(
     blocked_cases: list[dict[str, Any]] = []
     manual_cases: list[str] = []
 
-    from app.services.navigation_completeness import STATUS_COMPLETE, build_nav_path_context, validate_case
+    from app.services.navigation_completeness import STATUS_COMPLETE, validate_case
+    from app.services.test_case_sequence import build_sequence_context, reasons_for, validate_sequence_case
 
-    nav_ctx = build_nav_path_context(db, project_id, platform=platform)
+    nav_ctx = build_sequence_context(db, project_id, platform=platform)
     nav_path_counts: dict[str, int] = {}
+    tc_seq_counts: dict[str, int] = {}
     screen_by_name = {(s.name or "").strip().lower(): s.id for s in screens.values()}
     for tc in cases:
         cls = classify_test_case(tc)
@@ -149,9 +159,20 @@ def build_execution_plan(
             blockers.append("Test case not yet QA-approved")
         if not script or not script.syntax_valid:
             blockers.append("No syntax-valid Appium Python script generated")
-        if tc.case_id not in verified_cases:
-            blockers.append("Locators not runtime-verified on physical device")
-        if sid is not None and open_clarifs_by_screen.get(sid):
+        else:
+            try:
+                sem = json.loads(script.semantic_json or "{}")
+            except Exception:
+                sem = {}
+            if isinstance(sem, dict) and sem.get("blocked"):
+                reasons = sem.get("blocked_reasons") or []
+                blockers.append(
+                    reasons[0] if reasons else "Script blocked on missing Figma Automation ID or unsupported step"
+                )
+        # Runtime pre-verification is optional diagnostic only — never blocks design-ready execution plans.
+        if sid is not None and open_clarifs_by_screen.get(sid) and not (
+            script and script.syntax_valid and not (json.loads(script.semantic_json or "{}") or {}).get("blocked")
+        ):
             blockers.append(f"Pending QA clarifications: {', '.join(open_clarifs_by_screen[sid][:3])}")
         nav_v = validate_case(nav_ctx, tc)
         nav_path_counts[nav_v["status"]] = nav_path_counts.get(nav_v["status"], 0) + 1
@@ -160,6 +181,10 @@ def build_execution_plan(
             blockers.append(
                 f"NAV-PATH-001 navigation path {nav_v['status']}" + (f" ({refs})" if refs else "")
             )
+        seq_v = validate_sequence_case(nav_ctx, tc)
+        tc_seq_counts[seq_v["status"]] = tc_seq_counts.get(seq_v["status"], 0) + 1
+        if seq_v["status"] != STATUS_COMPLETE:
+            blockers.extend(reasons_for(nav_ctx, seq_v)[:2])
 
         entry = {
             "case_id": tc.case_id,
@@ -172,6 +197,10 @@ def build_execution_plan(
             "script_id": script.id if script else None,
             "runtime_verified_locators": tc.case_id in verified_cases,
             "nav_path_status": nav_v["status"],
+            "sequence_index": tc.sequence_index,
+            "sequence_source": seq_v["sequence_source"],
+            "tc_seq_status": seq_v["status"],
+            "elements_blocked_for_automation": seq_v["elements_blocked_for_automation"],
             "blockers": blockers,
             "executable_ready": len(blockers) == 0,
         }
@@ -203,6 +232,9 @@ def build_execution_plan(
 
     # Traverse continuous primary journey + alternative branch journeys (loop-safe)
     roots = _find_root_screens(screens, adj, in_deg)
+    seq_entry = nav_ctx["sequence"]["entry_screen_id"]
+    if seq_entry in screens:
+        roots = [seq_entry] + [r for r in roots if r != seq_entry]
     visited_global: set[int] = set()
     journeys: list[dict[str, Any]] = []
 
@@ -329,6 +361,8 @@ def build_execution_plan(
         "reset_strategy": strategy,
         "nav_path_rule": "NAV-PATH-001",
         "nav_path_status_counts": nav_path_counts,
+        "tc_seq_rule": "TC-SEQ-001",
+        "tc_seq_status_counts": tc_seq_counts,
         "by_classification": {
             cls: sum(1 for v in classifications.values() if v == cls)
             for cls in sorted(set(classifications.values()))

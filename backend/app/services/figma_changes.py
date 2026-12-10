@@ -140,9 +140,11 @@ def check_figma_changes(
         }
     candidate_index = _index_screens(candidate_screens)
 
+    from app.services.figma_ingest import primary_version_clause
+
     latest = db.scalar(
         select(FigmaVersion)
-        .where(FigmaVersion.project_id == project.id)
+        .where(FigmaVersion.project_id == project.id, primary_version_clause())
         .order_by(FigmaVersion.fetched_at.desc())
     )
 

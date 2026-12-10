@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
 import { AiActionButton } from '@/components/AiActionButton'
+import { AutomationIdReviewPanel } from '@/components/AutomationIdReviewPanel'
 import { useNavigate } from 'react-router-dom'
 import {
   AlertTriangle,
@@ -34,15 +35,17 @@ import { statusBadge } from '@/lib/utils'
 import { useProject } from '@/lib/project'
 
 const STATUS_LABELS: Record<string, string> = {
-  figma_extracted: 'Figma Extracted',
+  figma_extracted: 'Design Ready (Figma)',
+  developer_provided: 'Design Ready (Dev Doc)',
   verified: 'Runtime Verified',
-  unverified: 'Unverified',
+  unverified: 'Design Ready',
   missing: 'Missing',
   duplicate: 'Duplicate',
   stale: 'Stale',
-  imported: 'Imported (Mapped)',
+  superseded: 'Superseded (History)',
+  imported: 'Design Ready (Imported)',
   discovered: 'Discovered (Mapped)',
-  invalid: 'Invalid',
+  invalid: 'Confirmed Invalid',
 }
 const MANUAL_STATUSES = ['figma_extracted', 'unverified', 'missing', 'duplicate', 'stale', 'imported', 'invalid']
 const statusLabel = (s: string) => STATUS_LABELS[s] || s
@@ -57,6 +60,11 @@ export function LocatorsPage() {
   const [q, setQ] = useState('')
   const [status, setStatus] = useState('')
   const [screenFilter, setScreenFilter] = useState('')
+  const [page, setPage] = useState(1)
+  const pageSize = 50
+  const [serverScreenOptions, setServerScreenOptions] = useState<{ id: string; label: string }[] | null>(null)
+  const [hasUnlinkedScreens, setHasUnlinkedScreens] = useState(false)
+  const prevProjectIdRef = useRef<number | undefined>(undefined)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [hierarchy, setHierarchy] = useState<any>(null)
@@ -79,24 +87,60 @@ export function LocatorsPage() {
   const [figmaSyncReport, setFigmaSyncReport] = useState<any | null>(null)
   const [evidenceItems, setEvidenceItems] = useState<any[] | null>(null)
   const [selectedLocatorDetail, setSelectedLocatorDetail] = useState<any | null>(null)
+  const [showRuntimeDiag, setShowRuntimeDiag] = useState(false)
+  const [showIdReview, setShowIdReview] = useState(false)
   const [toolBusy, setToolBusy] = useState(false)
 
-  const load = async () => {
+  const load = async (opts?: { pageOverride?: number; qOverride?: string; statusOverride?: string; screenOverride?: string }) => {
     if (!project?.id) return
     setError(null)
-    const data = await api.locators({ platform, q, status, page_size: 200 })
+    const activeQ = opts?.qOverride !== undefined ? opts.qOverride : q
+    const activeStatus = opts?.statusOverride !== undefined ? opts.statusOverride : status
+    const activeScreen = opts?.screenOverride !== undefined ? opts.screenOverride : screenFilter
+    const activePage = opts?.pageOverride ?? page
+    const data = await api.locators({
+      platform,
+      q: activeQ,
+      status: activeStatus,
+      screen_id: activeScreen || undefined,
+      page: activePage,
+      page_size: pageSize,
+    })
     setItems(data.items)
     setTotal(data.total)
     setCoverage(data.coverage ?? null)
     setTierSummary(data.tier_summary ?? null)
+    setServerScreenOptions(data.screen_options ?? null)
+    setHasUnlinkedScreens(Boolean(data.has_unlinked_screens))
   }
 
   useEffect(() => {
     if (!project?.id) return
+    if (prevProjectIdRef.current !== undefined && prevProjectIdRef.current !== project.id) {
+      prevProjectIdRef.current = project.id
+      setQ('')
+      setStatus('')
+      setScreenFilter('')
+      setPage(1)
+      setMissingReport(null)
+      setConflictsReport(null)
+      setDifferencesReport(null)
+      setFigmaSyncReport(null)
+      setEvidenceItems(null)
+      setSelectedLocatorDetail(null)
+      load({ pageOverride: 1, qOverride: '', statusOverride: '', screenOverride: '' }).catch((e) =>
+        setError(String(e.message || e)),
+      )
+      return
+    }
+    prevProjectIdRef.current = project.id
     load().catch((e) => setError(String(e.message || e)))
-  }, [project?.id, platform, q, status])
+  }, [project?.id, platform, q, status, screenFilter, page])
 
   const screenOptions = useMemo(() => {
+    if (serverScreenOptions && serverScreenOptions.length > 0) {
+      return serverScreenOptions.map((s) => [String(s.id), s.label] as [string, string])
+    }
     const map = new Map<string, string>()
     for (const row of items) {
       if (row.screen_id != null) {
@@ -104,7 +148,7 @@ export function LocatorsPage() {
       }
     }
     return [...map.entries()].sort((a, b) => Number(a[0]) - Number(b[0]))
-  }, [items])
+  }, [serverScreenOptions, items])
 
   const runSyncFromFigma = async () => {
     setToolBusy(true)
@@ -149,11 +193,17 @@ export function LocatorsPage() {
     }
   }
 
-  const filteredItems = useMemo(() => {
-    if (!screenFilter) return items
-    if (screenFilter === 'unlinked') return items.filter((r) => r.screen_id == null)
-    return items.filter((r) => String(r.screen_id) === screenFilter)
-  }, [items, screenFilter])
+  const filteredItems = items
+  const hasActiveFilters = Boolean(q.trim() || status || screenFilter)
+  const totalPages = Math.max(1, Math.ceil(total / pageSize))
+  const rangeStart = total === 0 ? 0 : (page - 1) * pageSize + 1
+  const rangeEnd = total === 0 ? 0 : Math.min(page * pageSize, total)
+  const clearAllFilters = () => {
+    setQ('')
+    setStatus('')
+    setScreenFilter('')
+    setPage(1)
+  }
 
   const capture = async () => {
     setMessage(null)
@@ -320,13 +370,31 @@ export function LocatorsPage() {
     }
   }
 
-  const runBulkVerifyReadiness = async () => {
+  const runBulkVerifyReadiness = async (mode: 'verify_all' | 'verify_screen' | 'retry_failed' = 'verify_all') => {
     setToolBusy(true)
     setMessage(null)
     setError(null)
     try {
-      const res = await api.bulkVerifyLocators({ platform, dry_run: true, authorize_device: false })
+      const res = await api.bulkVerifyLocators(
+        { platform, dry_run: true, authorize_device: false },
+        { mode },
+      )
       setMessage(res.message)
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
+  const runAutoResolveLocatorIssues = async () => {
+    setToolBusy(true)
+    setMessage(null)
+    setError(null)
+    try {
+      const res = await api.autoResolveLocatorClarifications(platform)
+      setMessage(res.message)
+      await load()
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -355,9 +423,9 @@ export function LocatorsPage() {
         title="Locator Repository"
         subtitle={
           <>
-            Strict Figma-based locator source of truth for{' '}
+            Design-time Figma automation ID source of truth for{' '}
             <span className="font-semibold text-navy-950 dark:text-white">{project?.name}</span> ·{' '}
-            <strong>Figma defines. Appium verifies. QA clarifies discrepancies.</strong>
+            <strong>Figma defines. Portal maps &amp; generates. Appium validates during execution.</strong>
           </>
         }
         actions={
@@ -367,10 +435,6 @@ export function LocatorsPage() {
               <RefreshCw className="h-3.5 w-3.5" />
               Fetch / Refresh Figma Locators
             </Button>
-            <Button size="sm" variant="secondary" disabled={toolBusy} onClick={runViewDifferences}>
-              <GitCompare className="h-3.5 w-3.5" />
-              Figma vs App Differences
-            </Button>
             <Button size="sm" variant="secondary" disabled={toolBusy} onClick={runDiscoverMissing}>
               <Sparkles className="h-3.5 w-3.5" />
               View Missing
@@ -379,17 +443,17 @@ export function LocatorsPage() {
               <ShieldAlert className="h-3.5 w-3.5" />
               Check Duplicates
             </Button>
+            <Button
+              size="sm"
+              variant={showIdReview ? 'accent' : 'secondary'}
+              onClick={() => setShowIdReview((v) => !v)}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {showIdReview ? 'Hide ID Review' : 'Automation ID Review'}
+            </Button>
             <Button size="sm" variant="secondary" disabled={toolBusy} onClick={runAskQa}>
               <HelpCircle className="h-3.5 w-3.5" />
               Ask QA
-            </Button>
-            <Button size="sm" variant="secondary" disabled={toolBusy} onClick={() => openEvidence()}>
-              <History className="h-3.5 w-3.5" />
-              Evidence ({tierSummary?.evidence_count ?? 0})
-            </Button>
-            <Button size="sm" variant="secondary" disabled={toolBusy} onClick={capture}>
-              <Smartphone className="h-3.5 w-3.5" />
-              Diagnostic Hierarchy
             </Button>
           </>
         }
@@ -398,52 +462,140 @@ export function LocatorsPage() {
       {error && <AlertBanner tone="error" message={error} />}
       {message && <AlertBanner tone="info" message={message} />}
 
-      {/* Honest Verification Tier KPIs */}
+      {showIdReview && (
+        <AutomationIdReviewPanel
+          platform={platform}
+          projectId={project?.id}
+          onChanged={() => {
+            load().catch(() => {})
+          }}
+        />
+      )}
+
+      {/* Simplified Design-Time Locator Repository KPIs (no runtime verification prerequisite) */}
       <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
         <KpiCard
-          label="Total Locators"
+          label="Total IDs"
           value={coverage?.total ?? total}
-          hint={`${coverage?.total_pages ?? 0} screens tracked`}
+          hint={`${platform.toUpperCase()} active Figma/dev IDs`}
           icon={<Crosshair className="h-4 w-4" />}
           onClick={() => setStatus('')}
           active={status === ''}
         />
         <KpiCard
-          label="Runtime Verified"
-          value={tiers.runtime_verified ?? coverage?.verified ?? 0}
-          hint="Device-verified evidence"
-          tone="pass"
-          onClick={() => setStatus(status === 'verified' ? '' : 'verified')}
-          active={status === 'verified'}
-        />
-        <KpiCard
-          label="Mapped / Imported"
-          value={tiers.mapped ?? (coverage ? coverage.imported + coverage.discovered : 0)}
-          hint="Curated, pending device check"
+          label="Unique IDs"
+          value={(coverage as any)?.unique_locator_ids ?? coverage?.total ?? total}
+          hint="Distinct developer automation IDs"
           tone="accent"
-          onClick={() => setStatus(status === 'imported' ? '' : 'imported')}
-          active={status === 'imported'}
-        />
-        <KpiCard
-          label="Figma Extracted"
-          value={tiers.figma_extracted ?? 0}
-          hint="Auto-extracted TestIDs"
-          onClick={() => setStatus(status === 'figma_extracted' ? '' : 'figma_extracted')}
+          onClick={() => setStatus('figma_extracted')}
           active={status === 'figma_extracted'}
         />
         <KpiCard
-          label="Missing / Unverified"
-          value={(coverage as any)?.missing_element_count ?? tiers.unverified ?? 0}
-          hint={`${(coverage as any)?.missing_case_key_count ?? 0} missing case key(s)`}
-          tone={(((coverage as any)?.missing_element_count ?? 0) > 0 || (tiers.unverified ?? 0) > 0) ? 'blocked' : 'default'}
+          label="Shared IDs"
+          value={(coverage as any)?.shared_locator_occurrences ?? 0}
+          hint="Cross-screen reused occurrences"
+        />
+        <KpiCard
+          label="Mapped Cases"
+          value={coverage ? `${coverage.cases_with_locators}/${coverage.total_cases}` : '—'}
+          hint={`+${(coverage as any)?.cases_manual_or_gesture ?? 0} gesture/splash · ${coverage?.cases_without_locators ?? 0} unmapped`}
+          tone={coverage && (coverage.cases_without_locators ?? 0) === 0 ? 'pass' : 'default'}
+        />
+        <KpiCard
+          label="Missing Mandatory IDs"
+          value={(coverage as any)?.missing_element_count ?? 0}
+          hint={`${(coverage as any)?.assertion_targets_without_id_count ?? 0} visual/text · ${(coverage as any)?.missing_case_key_count ?? 0} missing keys`}
+          tone={
+            ((coverage as any)?.missing_element_count ?? 0) > 0 ||
+            ((coverage as any)?.missing_case_key_count ?? 0) > 0
+              ? 'blocked'
+              : 'pass'
+          }
           onClick={runDiscoverMissing}
         />
         <KpiCard
-          label="Cases Mapped"
-          value={coverage ? `${coverage.cases_with_locators}/${coverage.total_cases}` : '—'}
-          hint={`${(coverage as any)?.cases_with_verified_locators ?? 0} runtime-verified`}
+          label="Design Readiness"
+          value={
+            (coverage as any)?.design_readiness_pct != null
+              ? `${(coverage as any).design_readiness_pct}%`
+              : (coverage?.total ?? total) > 0
+                ? 'Ready'
+                : 'Pending'
+          }
+          hint="Figma IDs trusted · validated on run"
+          tone={
+            (coverage as any)?.design_readiness_status === 'ready'
+              ? 'pass'
+              : (coverage as any)?.design_readiness_status === 'partial'
+                ? 'accent'
+                : 'default'
+          }
         />
       </div>
+
+      {/* Optional Runtime Diagnostics Section (collapsible; never required for design-time or execution preflight) */}
+      <SectionCard
+        title="Optional Runtime Diagnostics"
+        subtitle="Diagnostics only — not required for mapping, script generation, or execution preflight. Actual locator availability is validated automatically during Appium execution."
+        actions={
+          <Button size="sm" variant="secondary" onClick={() => setShowRuntimeDiag((v) => !v)}>
+            <Smartphone className="h-3.5 w-3.5" />
+            {showRuntimeDiag ? 'Hide Diagnostics' : 'Show Optional Diagnostics'}
+          </Button>
+        }
+        bodyClassName={showRuntimeDiag ? 'p-4 space-y-4' : 'hidden'}
+      >
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <KpiCard
+            label="Pre-Verified (Optional)"
+            value={tiers.runtime_verified ?? coverage?.verified ?? 0}
+            hint="Cached device diagnostic checks"
+            tone={(tiers.runtime_verified ?? coverage?.verified ?? 0) > 0 ? 'pass' : 'default'}
+            onClick={() => setStatus(status === 'verified' ? '' : 'verified')}
+            active={status === 'verified'}
+          />
+          <KpiCard
+            label="Confirmed Runtime Mismatches"
+            value={coverage?.invalid ?? 0}
+            hint="Unverified IDs are never marked invalid"
+            tone={(coverage?.invalid ?? 0) > 0 ? 'blocked' : 'default'}
+            onClick={() => setStatus(status === 'invalid' ? '' : 'invalid')}
+            active={status === 'invalid'}
+          />
+          <KpiCard
+            label="Diagnostic Evidence Rows"
+            value={tierSummary?.evidence_count ?? 0}
+            hint="Preserved historical runtime checks"
+            onClick={() => openEvidence()}
+          />
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" variant="secondary" disabled={toolBusy} onClick={() => runBulkVerifyReadiness('verify_all')}>
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            Optional Verify All
+          </Button>
+          <Button size="sm" variant="secondary" disabled={toolBusy} onClick={() => runBulkVerifyReadiness('retry_failed')}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            Retry Failed
+          </Button>
+          <Button size="sm" variant="secondary" disabled={toolBusy} onClick={runAutoResolveLocatorIssues}>
+            <Sparkles className="h-3.5 w-3.5" />
+            Auto Resolve Technical Failures
+          </Button>
+          <Button size="sm" variant="secondary" disabled={toolBusy} onClick={runViewDifferences}>
+            <GitCompare className="h-3.5 w-3.5" />
+            Figma vs App Differences
+          </Button>
+          <Button size="sm" variant="secondary" disabled={toolBusy} onClick={() => openEvidence()}>
+            <History className="h-3.5 w-3.5" />
+            Evidence ({tierSummary?.evidence_count ?? 0})
+          </Button>
+          <Button size="sm" variant="secondary" disabled={toolBusy} onClick={capture}>
+            <Smartphone className="h-3.5 w-3.5" />
+            Capture Hierarchy
+          </Button>
+        </div>
+      </SectionCard>
 
       {/* Diagnostic Panels (Figma Sync Diff, Figma vs App Differences, Missing, Conflicts, Evidence) */}
       {figmaSyncReport && (
@@ -617,13 +769,19 @@ export function LocatorsPage() {
               className="pl-9"
               placeholder="Search case, element key, value…"
               value={q}
-              onChange={(e) => setQ(e.target.value)}
+              onChange={(e) => {
+                setQ(e.target.value)
+                setPage(1)
+              }}
             />
           </div>
           <select
             className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
             value={platform}
-            onChange={(e) => setPlatform(e.target.value)}
+            onChange={(e) => {
+              setPlatform(e.target.value)
+              setPage(1)
+            }}
           >
             <option value="android">Android</option>
             <option value="ios">iOS</option>
@@ -631,7 +789,10 @@ export function LocatorsPage() {
           <select
             className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
             value={status}
-            onChange={(e) => setStatus(e.target.value)}
+            onChange={(e) => {
+              setStatus(e.target.value)
+              setPage(1)
+            }}
           >
             <option value="">All statuses</option>
             {['figma_extracted', 'verified', 'unverified', 'missing', 'duplicate', 'stale', 'imported', 'discovered', 'invalid'].map(
@@ -645,16 +806,24 @@ export function LocatorsPage() {
           <select
             className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
             value={screenFilter}
-            onChange={(e) => setScreenFilter(e.target.value)}
+            onChange={(e) => {
+              setScreenFilter(e.target.value)
+              setPage(1)
+            }}
           >
             <option value="">View Screen-wise ({screenOptions.length} screens)</option>
-            <option value="unlinked">Unlinked screen</option>
+            {(hasUnlinkedScreens || screenFilter === 'unlinked') && <option value="unlinked">Unlinked screen</option>}
             {screenOptions.map(([sid, sname]) => (
               <option key={sid} value={sid}>
                 {sname} (#{sid})
               </option>
             ))}
           </select>
+          {hasActiveFilters && (
+            <Button size="sm" variant="ghost" onClick={clearAllFilters}>
+              Clear All Filters
+            </Button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60">
@@ -750,13 +919,27 @@ export function LocatorsPage() {
       <SectionCard bodyClassName="p-0">
         {filteredItems.length === 0 ? (
           <div className="p-6">
-            <EmptyState
-              icon={<Crosshair className="h-7 w-7" />}
-              title="No locators found"
-              description="Adjust your filters, ingest a Figma snapshot to extract TestIDs, or add a mapped locator above."
-            />
+            {hasActiveFilters && (coverage?.total ?? 0) > 0 ? (
+              <EmptyState
+                icon={<Crosshair className="h-7 w-7" />}
+                title="No locators match these filters"
+                description={`This project has ${coverage?.total ?? 0} ${platform} locator(s), but none match the active search, status, or screen filter.`}
+                action={
+                  <Button variant="secondary" onClick={clearAllFilters}>
+                    Clear All Filters
+                  </Button>
+                }
+              />
+            ) : (
+              <EmptyState
+                icon={<Crosshair className="h-7 w-7" />}
+                title="No locators found"
+                description="Adjust your filters, ingest a Figma snapshot to extract TestIDs, or add a mapped locator above."
+              />
+            )}
           </div>
         ) : (
+          <>
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-slate-50/80 dark:bg-slate-900/50 border-b border-border">
@@ -877,6 +1060,20 @@ export function LocatorsPage() {
               </tbody>
             </table>
           </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3 text-xs text-muted">
+            <span className="tabular-nums">
+              Showing {rangeStart}–{rangeEnd} of {total} matching · page {page} of {totalPages}
+            </span>
+            <div className="flex items-center gap-2">
+              <Button size="sm" variant="secondary" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>
+                Prev
+              </Button>
+              <Button size="sm" variant="secondary" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>
+                Next
+              </Button>
+            </div>
+          </div>
+          </>
         )}
       </SectionCard>
 

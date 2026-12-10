@@ -16,6 +16,7 @@ export type AuthSession = {
 
 export type ClearDataModule =
   | 'figma_flow'
+  | 'figma_inventory'
   | 'test_cases'
   | 'locators'
   | 'scripts'
@@ -90,6 +91,27 @@ export type Project = {
   counts: Record<string, number>
 }
 
+export type FigmaAccount = {
+  id?: string | null
+  email?: string | null
+  handle?: string | null
+  checked_at?: string | null
+}
+
+export type FigmaFetchProgress = {
+  project_id: number
+  status: 'idle' | 'running' | 'completed' | 'warning' | 'rate_limited' | 'failed'
+  stage: string
+  label: string
+  detail?: string | null
+  percent: number
+  file_key?: string | null
+  scope_node_id?: string | null
+  bytes_received?: number | null
+  elapsed_ms: number
+  updated_at?: string | null
+}
+
 export type FigmaConfig = {
   project_id: number
   figma_file_url?: string | null
@@ -104,6 +126,9 @@ export type FigmaConfig = {
   token_seconds_remaining?: number | null
   token_expired?: boolean
   token_validity_days?: number
+  account?: FigmaAccount | null
+  rate_limit_limited?: boolean
+  rate_limit_until?: string | null
 }
 
 export type PipelineJob = {
@@ -134,10 +159,60 @@ export type TestCase = {
   android_status: string
   ios_status: string
   has_script: boolean
+  automation_tag?: string | null
   automation_readiness?: string | null
   approval_status?: string | null
   approved_by?: string | null
   approved_at?: string | null
+  screen_id?: number | null
+  screen_code?: string | null
+  screen_name?: string | null
+  figma_module_name?: string | null
+  figma_flow_name?: string | null
+  is_manual_only?: boolean
+  sequence_index?: number | null
+  sequence_source?: string | null
+  sequence_status?: string | null
+}
+
+export type ElementVerificationItem = {
+  element_id: number
+  element_key: string
+  figma_element_name?: string | null
+  figma_node_id?: string | null
+  type?: string | null
+  locator_key?: string | null
+  strategy?: string | null
+  value?: string | null
+  automation: 'figma_locator' | 'blocked_missing_locator'
+  note?: string | null
+}
+
+export type CaseSequenceStatus = {
+  status: string
+  reasons: string[]
+  validation: {
+    sequence_status: string
+    sequence_source: string
+    screen_position: number | null
+    sequence_path_screen_ids: number[]
+    element_total: number
+    elements_blocked_for_automation: number
+    blocking_clarification_ids: number[]
+    element_verification: ElementVerificationItem[]
+  } | null
+}
+
+export type SequenceApplyResult = {
+  rule: string
+  total_cases: number
+  after: Record<string, number>
+  resequenced: number
+  element_verifications_added: number
+  requires_reapproval_case_ids: string[]
+  created_clarification_ids: number[]
+  failing_by_gap: Record<string, number>
+  by_sequence_source: Record<string, number>
 }
 
 export type TestCaseCoverageReport = {
@@ -268,10 +343,23 @@ export type ReadinessGate = {
   reasons: string[]
 }
 
+export type ReadinessDimension = {
+  label: string
+  phase: 'design_time' | 'runtime'
+  status: string
+  ready_count: number
+  total_count: number
+  pct: number
+  detail: string
+}
+
 export type PlatformReadiness = {
   project_id: number
   project_name: string
   overall_status: string
+  design_readiness_status?: string
+  runtime_readiness_status?: string
+  dimensions?: Record<string, ReadinessDimension>
   gates: Record<string, ReadinessGate>
   counts: Record<string, number>
 }
@@ -309,16 +397,31 @@ export type AcceptanceChecklist = {
 
 export type LocatorCoverage = {
   total: number
+  unique_locator_ids?: number
+  shared_locator_occurrences?: number
+  locators_by_scope?: Record<string, number>
   by_status: Record<string, number>
+  design_ready_locators?: number
+  design_readiness_status?: string
+  design_readiness_pct?: number
   verified: number
+  unverified?: number
   discovered: number
   imported: number
+  figma_extracted?: number
   invalid: number
   screens_covered: number
   cache_screens: number
   suite_screens: number
   total_pages: number
   cases_with_locators: number
+  cases_manual_or_gesture?: number
+  cases_with_verified_locators?: number
+  cases_without_locators?: number
+  missing_element_count?: number
+  assertion_targets_without_id_count?: number
+  excluded_non_locator_count?: number
+  missing_case_key_count?: number
   total_cases: number
 }
 
@@ -355,11 +458,210 @@ export type ScreenRow = {
   screen_code: string
   figma_node_id: string
   name?: string | null
+  original_name?: string | null
+  display_name?: string | null
+  functional_module?: string | null
+  module_status?: string | null
+  page_name?: string | null
+  module_name?: string | null
+  module_node_id?: string | null
+  flow_name?: string | null
+  flow_node_id?: string | null
+  flow_order?: number | null
+  screen_order?: number | null
+  design_notes?: string | null
   fingerprint?: string | null
   created_at: string
   updated_at: string
   element_count?: number | null
   locator_count?: number | null
+  removed_at?: string | null
+  removed_by?: string | null
+  removed_reason?: string | null
+}
+
+export type HierarchyScreenNode = {
+  id: number
+  screen_code: string
+  figma_node_id: string
+  viewport_node_id?: string | null
+  name?: string | null
+  original_name?: string | null
+  display_name?: string | null
+  functional_module?: string | null
+  module_status?: string | null
+  screen_order?: number | null
+  has_design_notes: boolean
+  design_notes?: string | null
+  element_count: number
+  locator_count: number
+  verified_locator_count: number
+  test_case_count: number
+  approved_case_count: number
+  nav_out_count: number
+  needs_revalidation: boolean
+}
+
+export type HierarchyFlowNode = {
+  flow_key: string
+  flow_name: string
+  flow_node_id?: string | null
+  flow_order: number
+  release_tag?: string | null
+  screen_count: number
+  element_count: number
+  locator_count: number
+  verified_locator_count: number
+  test_case_count: number
+  approved_case_count: number
+  screens: HierarchyScreenNode[]
+}
+
+export type HierarchyModuleNode = {
+  module_key: string
+  module_name: string
+  module_node_id?: string | null
+  flow_count: number
+  screen_count: number
+  element_count: number
+  locator_count: number
+  verified_locator_count: number
+  test_case_count: number
+  approved_case_count: number
+  flows: HierarchyFlowNode[]
+}
+
+export type FigmaHierarchyResponse = {
+  project_id: number
+  summary: {
+    module_count: number
+    flow_count: number
+    screen_count: number
+    element_count: number
+    locator_count: number
+    verified_locator_count: number
+    test_case_count: number
+    approved_case_count: number
+  }
+  modules: HierarchyModuleNode[]
+}
+
+export type AutomationIdReviewItem = {
+  locator_id: number
+  screen_id?: number | null
+  screen_name?: string | null
+  screen_code?: string | null
+  module_name?: string | null
+  flow_name?: string | null
+  flow_order?: number | null
+  screen_order?: number | null
+  element_key: string
+  figma_element_name?: string | null
+  figma_element_node_id?: string | null
+  figma_screen_node_id?: string | null
+  automation_id: string
+  strategy: string
+  platform: string
+  source: string
+  provenance_status?: string | null
+  verification_status: string
+  lifecycle_stage: 'proposed' | 'implemented_unverified' | 'runtime_verified'
+  shared_across_screens: boolean
+  shared_screen_count: number
+  same_screen_duplicate: boolean
+  review_status: 'pending_review' | 'approved' | 'change_requested' | 'removed' | 'needs_clarification'
+  review_replacement_id?: string | null
+  review_notes?: string | null
+  reviewed_by?: string | null
+  reviewed_at?: string | null
+}
+
+export type AutomationIdReviewResponse = {
+  project_id: number
+  platform: string
+  summary: {
+    total: number
+    unique_ids: number
+    shared_across_screens: number
+    same_screen_duplicates: number
+    approved: number
+    change_requested: number
+    removed: number
+    needs_clarification: number
+    pending_review: number
+    proposed: number
+    implemented_unverified: number
+    runtime_verified: number
+  }
+  items: AutomationIdReviewItem[]
+}
+
+export type AutomationIdReconcileScreenRow = {
+  screen_id?: number | null
+  screen_name: string
+  screen_code: string
+  figma_node_id?: string | null
+  module_name?: string | null
+  flow_name?: string | null
+  match_method?: string | null
+  expected_count: number
+  fetched_count: number
+  matched_count: number
+  missing_count: number
+  extra_count: number
+  missing_ids: { automation_id: string; element_name?: string; reason?: string }[]
+  extra_ids: { automation_id: string; element_name?: string; element_node_id?: string | null }[]
+  same_screen_duplicates: string[]
+  mismatch_reasons: string[]
+  status: string
+}
+
+export type AutomationIdReconcileReport = {
+  project_id: number
+  platform: string
+  summary: {
+    expected_occurrences: number
+    fetched_occurrences: number
+    matched_occurrences: number
+    expected_unique_ids: number
+    fetched_unique_ids: number
+    annotated_screens_expected: number
+    annotated_screens_fetched: number
+    missing_count: number
+    extra_count: number
+    same_screen_duplicate_count: number
+    legitimate_reused_id_count: number
+    unlinked_locator_count: number
+    exact_match_screens: number
+    discrepancy_screens: number
+  }
+  flow_totals: {
+    flow_name: string
+    screens: number
+    expected: number
+    fetched: number
+    matched: number
+    missing: number
+    extra: number
+  }[]
+  reused_ids: { automation_id: string; screen_count: number; screens: string[] }[]
+  screens: AutomationIdReconcileScreenRow[]
+}
+
+export type ScreenRemovePreview = {
+  project_id: number
+  screens: { id: number; name?: string | null; screen_code: string; figma_node_id: string; removed: boolean }[]
+  element_count: number
+  locator_count: number
+  nav_edges_out: number
+  nav_edges_in: number
+  test_case_count: number
+  approved_test_cases: string[]
+  draft_test_cases: string[]
+  open_qa_clarifications: number
+  dfd_screen_mappings: number
+  active_job: { table: string; job_id: string } | null
+  can_delete_permanently: boolean
 }
 
 export type ScreenElement = {
@@ -463,6 +765,51 @@ export type KnowledgeRecord = {
   confidence?: number | null
   evidence_ref?: string | null
   updated_at: string
+}
+
+export type ReferenceDoc = {
+  id: number
+  project_id: number
+  document: string
+  version_no: number
+  current: boolean
+  filename: string
+  aliases: { filename: string; sha256: string }[]
+  file_type: string
+  size_bytes: number | null
+  sha256: string | null
+  content_sha256: string | null
+  parse_status: string
+  parse_error: string | null
+  frame_count: number
+  error_message_count: number
+  approval_status: string
+  revalidation_status: string | null
+}
+
+export type ReferenceFrameRef = {
+  code: string
+  title: string
+  screen_id: number | null
+  platforms: string[]
+  removed_in_design?: boolean
+}
+
+export type ReferenceReport = {
+  frames_total: number
+  counts: { mapped: number; ambiguous: number; missing: number }
+  mapped_without_element_data: number
+  mapped_without_locators: number
+  by_document: {
+    document: string
+    file: string
+    frames: number
+    mapped: ReferenceFrameRef[]
+    ambiguous: ReferenceFrameRef[]
+    missing: ReferenceFrameRef[]
+    no_element_data: ReferenceFrameRef[]
+  }[]
+  referenced_but_absent: { code: string; documents: string[] }[]
 }
 
 let scopedProjectId: number | null = null
@@ -664,6 +1011,20 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.blob()) as T
 }
 
+export type TestCasesSummary = {
+  total: number
+  approved: number
+  draft: number
+  rejected: number
+  with_scripts: number
+  android_scripts: number
+  ios_scripts: number
+  total_script_files: number
+  automatable_approved: number
+  modules_count: number
+  figma_flows: string[]
+}
+
 export const api = {
   authLogin: (email: string, password: string) =>
     request<AuthSession>('/api/auth/login', {
@@ -724,6 +1085,31 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ module, confirm: 'CLEAR' }),
     }),
+  screenRemovePreview: (projectId: number, screenIds: number[]) =>
+    request<ScreenRemovePreview>(
+      `/api/projects/${projectId}/screens/remove-preview?screen_ids=${screenIds.join(',')}`,
+    ),
+  removeScreens: (projectId: number, screenIds: number[], reason?: string) =>
+    request<{ removed: number; already_removed: number }>(`/api/projects/${projectId}/screens/remove`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ screen_ids: screenIds, reason: reason || null }),
+    }),
+  restoreScreens: (projectId: number, screenIds: number[]) =>
+    request<{ restored: number; not_removed: number }>(`/api/projects/${projectId}/screens/restore`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ screen_ids: screenIds }),
+    }),
+  deleteScreensPermanently: (projectId: number, screenIds: number[], includeDraftCases: boolean) =>
+    request<{ deleted_screens: number; deleted: Record<string, number>; deleted_draft_cases: string[] }>(
+      `/api/projects/${projectId}/screens/delete-permanent`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ screen_ids: screenIds, confirm: 'DELETE', include_draft_cases: includeDraftCases }),
+      },
+    ),
   updateProject: (
     id: number,
     body: {
@@ -740,6 +1126,31 @@ export const api = {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+    }),
+  previewHardDeleteProject: (id: number) =>
+    request<{
+      project_id: number
+      project_name: string
+      slug: string
+      is_active: boolean
+      row_counts: Record<string, number>
+      total_rows: number
+      disk_dirs: string[]
+      active_job: { table: string; job_id: string } | null
+    }>(`/api/projects/${id}/hard-delete/preview`),
+  hardDeleteProject: (id: number, confirm: string, deleteFiles = true) =>
+    request<{
+      deleted_project_id: number
+      deleted_project_name: string
+      slug: string
+      deleted_rows: Record<string, number>
+      total_deleted_rows: number
+      removed_dirs: string[]
+      backup_path: string | null
+      next_active_project_id: number | null
+      message: string
+    }>(`/api/projects/${id}?confirm=${encodeURIComponent(confirm)}&delete_files=${deleteFiles ? 'true' : 'false'}`, {
+      method: 'DELETE',
     }),
   databaseHealth: () =>
     request<{
@@ -766,6 +1177,9 @@ export const api = {
     return pending
   },
   readiness: () => request<PlatformReadiness>('/api/readiness'),
+  figmaReadiness: (refresh = false) =>
+    request<Record<string, unknown>>(`/api/figma/readiness?refresh=${refresh ? 'true' : 'false'}`),
+  figmaHierarchy: () => request<FigmaHierarchyResponse>('/api/figma/hierarchy'),
   deploymentGates: () => request<DeploymentGatesResponse>('/api/deployment/gates'),
   acceptanceChecklist: () => request<AcceptanceChecklist>('/api/acceptance/checklist'),
   testCases: (params: Record<string, string | number | boolean | undefined>) => {
@@ -773,10 +1187,27 @@ export const api = {
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== null && v !== '') q.set(k, String(v))
     })
-    return request<{ project_id: number; project_name: string; total: number; items: TestCase[]; modules: string[] }>(
+    return request<{
+      project_id: number
+      project_name: string
+      total: number
+      page?: number
+      page_size?: number
+      items: TestCase[]
+      modules: string[]
+      summary?: TestCasesSummary
+    }>(
       `/api/test-cases?${q}`,
     )
   },
+  caseSequence: (caseId: string) =>
+    request<CaseSequenceStatus>(`/api/test-cases/${encodeURIComponent(caseId)}/sequence`),
+  applySequence: () =>
+    request<SequenceApplyResult>(`/api/test-cases/sequence/apply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    }),
   updateTestCase: (caseId: string, body: Partial<TestCase>) =>
     request<TestCase>(`/api/test-cases/${caseId}`, {
       method: 'PATCH',
@@ -796,6 +1227,22 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ dry_run: true, ...body }),
+    }),
+  deleteTestCases: (body: {
+    case_ids: string[]
+    include_approved?: boolean
+    include_with_results?: boolean
+  }) =>
+    request<{
+      deleted_case_ids: string[]
+      deleted: Record<string, number>
+      blocked_case_ids: string[]
+      missing_case_ids: string[]
+      message: string
+    }>('/api/test-cases/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
     }),
   approveTestCases: (body: { case_ids?: string[]; approve_all_drafts?: boolean; status?: string; admin_override_nav_path?: boolean }) =>
     request<{
@@ -823,7 +1270,11 @@ export const api = {
     })
     return request<{
       total: number
+      page?: number
+      page_size?: number
       items: any[]
+      screen_options?: { id: string; label: string }[]
+      has_unlinked_screens?: boolean
       coverage?: LocatorCoverage
       tier_summary?: {
         total: number
@@ -845,6 +1296,35 @@ export const api = {
     request<any>(`/api/locators/differences?platform=${encodeURIComponent(platform)}`),
   locatorConflicts: (platform?: string) =>
     request<any>(`/api/locators/conflicts${platform ? `?platform=${encodeURIComponent(platform)}` : ''}`),
+  automationIdReview: (platform = 'android') =>
+    request<AutomationIdReviewResponse>(
+      `/api/locators/automation-id-review?platform=${encodeURIComponent(platform)}`,
+    ),
+  submitAutomationIdFeedback: (
+    items: {
+      locator_id: number
+      decision: 'approved' | 'change_requested' | 'removed' | 'needs_clarification'
+      replacement_id?: string | null
+      notes?: string | null
+      create_clarification?: boolean
+    }[],
+  ) =>
+    request<{ updated: number; clarifications_created: number; errors: any[] }>(
+      '/api/locators/automation-id-review/feedback',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items }),
+      },
+    ),
+  reconcileAutomationIds: async (file: File, platform = 'android') => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<AutomationIdReconcileReport>(
+      `/api/locators/automation-id-review/reconcile?platform=${encodeURIComponent(platform)}`,
+      { method: 'POST', body: fd },
+    )
+  },
   resolveLocatorConflict: (body: {
     keep_locator_id: number
     deprecate_locator_ids: number[]
@@ -861,18 +1341,34 @@ export const api = {
     request<{ total: number; items: any[] }>(
       locatorId != null ? `/api/locators/${locatorId}/evidence` : '/api/locators/evidence',
     ),
-  bulkVerifyLocators: (body: {
-    locator_ids?: number[]
-    platform?: string
-    device_udid?: string
-    app_package?: string
-    dry_run?: boolean
-    authorize_device?: boolean
-  }) =>
-    request<any>('/api/locators/verify-bulk', {
+  bulkVerifyLocators: (
+    body: {
+      locator_ids?: number[]
+      platform?: string
+      device_udid?: string
+      app_package?: string
+      dry_run?: boolean
+      authorize_device?: boolean
+    },
+    opts?: { mode?: 'verify_all' | 'verify_screen' | 'retry_failed'; screen_id?: number },
+  ) => {
+    const qs = new URLSearchParams()
+    if (opts?.mode) qs.set('mode', opts.mode)
+    if (opts?.screen_id != null) qs.set('screen_id', String(opts.screen_id))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<any>(`/api/locators/verify-bulk${suffix}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
+    })
+  },
+  remapCaseLocators: (platform = 'android') =>
+    request<any>(`/api/locators/remap-cases?platform=${encodeURIComponent(platform)}`, {
+      method: 'POST',
+    }),
+  autoResolveLocatorClarifications: (platform = 'android') =>
+    request<any>(`/api/clarifications/auto-resolve-locator-issues?platform=${encodeURIComponent(platform)}`, {
+      method: 'POST',
     }),
   createLocator: (body: any) =>
     request('/api/locators', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
@@ -890,6 +1386,20 @@ export const api = {
     request('/api/locators/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   generateScripts: (body: any) =>
     request<any[]>('/api/scripts/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  scriptsSummary: () =>
+    request<{
+      project_id: number
+      total_cases: number
+      approved_cases: number
+      eligible_cases: number
+      manual_only_cases: number
+      unique_cases_with_scripts: number
+      android_scripts: number
+      ios_scripts: number
+      total_script_files: number
+      duplicates_found: number
+      orphans_found: number
+    }>('/api/scripts/summary'),
   scripts: (params: Record<string, string | undefined> = {}) => {
     const q = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => v && q.set(k, v))
@@ -910,6 +1420,24 @@ export const api = {
       body: JSON.stringify({ items }),
     }),
   coverageReport: () => request<any>('/api/reports/coverage'),
+  approvedCoverageReport: () =>
+    request<{
+      project_id: number
+      total: number
+      approved_link: number
+      draft_or_unvalidated: number
+      blocked: number
+      uncovered: number
+      approved_link_pct: number | null
+      scope: string
+      items: {
+        item_id: string
+        state: string
+        screen_id: number | null
+        requirement_code: string | null
+        approved_case_ids: string[]
+      }[]
+    }>('/api/reports/approved-coverage'),
   locatorReport: () => request<any>('/api/reports/locators'),
   scriptReport: () => request<any>('/api/reports/scripts'),
   generationReport: () => request<any>('/api/reports/generation'),
@@ -917,6 +1445,79 @@ export const api = {
     request<any[]>(`/api/devices?platform=${platform}${appPackage ? `&app_package=${encodeURIComponent(appPackage)}` : ''}`),
   preflight: (body: any) =>
     request('/api/execution/preflight', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  executionAppConfig: (params: { platform?: string; device_udid?: string; app_build_path?: string } = {}) => {
+    const q = new URLSearchParams()
+    if (params.platform) q.set('platform', params.platform)
+    if (params.device_udid) q.set('device_udid', params.device_udid)
+    if (params.app_build_path) q.set('app_build_path', params.app_build_path)
+    const qs = q.toString()
+    return request<{
+      project_id: number
+      project_name: string
+      platform: string
+      app_package?: string | null
+      app_activity?: string | null
+      bundle_id?: string | null
+      app_build_path?: string | null
+      appium_url?: string | null
+      sources: Record<string, string | null>
+      builds: any[]
+      installed_candidates: string[]
+    }>(`/api/execution/app-config${qs ? `?${qs}` : ''}`)
+  },
+  prepareExecution: (body: {
+    scope: 'selected' | 'module' | 'all'
+    platform: 'android' | 'ios'
+    case_ids?: string[]
+    script_ids?: number[]
+    module?: string
+    auto_generate_missing?: boolean
+    require_approved?: boolean
+  }) =>
+    request<{
+      project_id: number
+      platform: string
+      scope: string
+      module?: string | null
+      eligible_case_ids: string[]
+      executable_case_ids: string[]
+      executable_script_ids: number[]
+      blocked_case_ids: string[]
+      excluded_manual_cases: any[]
+      excluded_unapproved_cases: any[]
+      auto_generated_case_ids: string[]
+      plan: any
+      message: string
+    }>('/api/execution/prepare', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  startUnifiedExecution: (body: {
+    platform: string
+    case_ids?: string[]
+    script_ids?: number[]
+    module?: string
+    run_all?: boolean
+    device_udid?: string
+    device_udids?: string[]
+    appium_url?: string
+    appium_urls_by_device?: Record<string, string>
+    app_package?: string
+    app_activity?: string
+    app_build_path?: string
+    bundle_id?: string
+    reset_strategy?: string
+    preserve_state_authorized?: boolean
+    auto_generate_scripts?: boolean
+    allow_draft?: boolean
+    authorize_device?: boolean
+  }) =>
+    request<any>('/api/execution/unified/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
   startExecution: (body: any) =>
     request('/api/execution/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   startScriptAdapterExecution: (body: {
@@ -979,6 +1580,7 @@ export const api = {
     figma_file_key?: string | null
     figma_access_token?: string | null
     clear_token?: boolean
+    clear_rate_limit?: boolean
   }) =>
     request<FigmaConfig>('/api/figma/config', {
       method: 'PUT',
@@ -989,13 +1591,15 @@ export const api = {
     request<Record<string, unknown>>(
       `/api/figma/connection-status${ping ? '?ping=true' : ''}`,
     ),
-  deviceConnectivity: (params: { appium_url?: string; app_package?: string } = {}) => {
+  deviceConnectivity: (params: { platform?: string; appium_url?: string; app_package?: string } = {}) => {
     const q = new URLSearchParams()
+    if (params.platform) q.set('platform', params.platform)
     if (params.appium_url) q.set('appium_url', params.appium_url)
     if (params.app_package) q.set('app_package', params.app_package)
     const qs = q.toString()
     return request<Record<string, unknown>>(`/api/devices/connectivity${qs ? `?${qs}` : ''}`)
   },
+  figmaFetchProgress: () => request<FigmaFetchProgress>('/api/figma/fetch/progress'),
   fetchFigma: (body: {
     file_url?: string | null
     file_key?: string | null
@@ -1036,7 +1640,7 @@ export const api = {
     }),
   figmaPipelineJob: (jobId: string) => request<PipelineJob>(`/api/figma/pipeline/${jobId}`),
   figmaPipelineJobs: () => request<{ items: PipelineJob[] }>('/api/figma/pipeline/jobs'),
-  screens: (params: { q?: string; figma_version_id?: number; limit?: number; offset?: number } = {}) => {
+  screens: (params: { q?: string; figma_version_id?: number; limit?: number; offset?: number; removed?: boolean } = {}) => {
     const q = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== null && v !== '') q.set(k, String(v))
@@ -1089,12 +1693,27 @@ export const api = {
       body: JSON.stringify(body),
     }),
   dfdState: () => request<any>('/api/dfd'),
-  dfdUpload: (file: File, documentName?: string) => {
+  dfdUpload: (
+    file: File,
+    documentName?: string,
+    opts: { approve_as_source?: boolean; auto_run?: boolean; request_ai?: boolean } = {},
+  ) => {
     const form = new FormData()
     form.append('file', file)
     if (documentName) form.append('document_name', documentName)
+    form.append('approve_as_source', String(!!opts.approve_as_source))
+    form.append('auto_run', String(opts.auto_run ?? true))
+    form.append('request_ai', String(opts.request_ai ?? true))
     return request<any>('/api/dfd/upload', { method: 'POST', body: form })
   },
+  dfdAutoResolve: (versionId: number, body: { approve?: boolean; request_ai?: boolean }) =>
+    request<any>(`/api/dfd/versions/${versionId}/auto-resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ background: true, ...body }),
+    }),
+  dfdPipelineJob: (jobId: string) => request<any>(`/api/dfd/pipeline/${jobId}`),
+  dfdPipelineCancel: (jobId: string) => request<any>(`/api/dfd/pipeline/${jobId}/cancel`, { method: 'POST' }),
   dfdVersion: (id: number, filters: Record<string, string> = {}) => {
     const q = new URLSearchParams(Object.entries(filters).filter(([, v]) => v))
     const qs = q.toString()
@@ -1202,6 +1821,7 @@ export const api = {
       resolution_source?: string
       screen_id?: string
       module?: string
+      blocked_category?: string
     } = {},
   ) => {
     const q = new URLSearchParams()
@@ -1212,6 +1832,13 @@ export const api = {
     return request<any>(`/api/clarifications${qs ? `?${qs}` : ''}`)
   },
   syncClarifications: () => request<any>('/api/clarifications/sync', { method: 'POST' }),
+  autoResolveClarifications: (reevaluateDfd = false) =>
+    request<any>('/api/clarifications/auto-resolve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reevaluate_dfd: reevaluateDfd }),
+    }),
+  reevaluateClarifications: () => request<any>('/api/clarifications/reevaluate', { method: 'POST' }),
   createClarification: (body: {
     question: string
     category?: string
@@ -1222,6 +1849,15 @@ export const api = {
     assigned_to?: string
   }) =>
     request<any>('/api/clarifications', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  previewClarificationParse: (
+    id: number,
+    body: { answer: string; answer_meta?: Record<string, unknown> },
+  ) =>
+    request<any>(`/api/clarifications/${id}/preview-parse`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -1330,6 +1966,23 @@ export const api = {
       `/api/knowledge${qs ? `?${qs}` : ''}`,
     )
   },
+  referenceDocs: () => request<{ items: ReferenceDoc[]; total: number; max_upload_mb: number }>('/api/reference-docs'),
+  referenceReport: () => request<ReferenceReport>('/api/reference-docs/report'),
+  uploadReferenceDoc: async (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<{ status: string; message: string; document: ReferenceDoc }>('/api/reference-docs/upload', {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  applyReferenceDocs: () =>
+    request<{
+      enriched: { updated_case_ids: string[]; requires_reapproval_case_ids: string[] }
+      created: { inserted: number | null; inserted_case_ids: string[] | null }
+      qa_clarifications: { created_ids: number[]; existing_ids: number[] }
+    }>('/api/reference-docs/apply', { method: 'POST' }),
+  referenceDocFileUrl: (id: number) => withProject(`/api/reference-docs/${id}/file`),
   createKnowledge: (body: {
     title: string
     body: string

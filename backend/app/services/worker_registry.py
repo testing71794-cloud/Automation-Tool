@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import select, update, or_
 from sqlalchemy.orm import Session, selectinload
 
 from app.auth.passwords import hash_password, verify_password
@@ -67,15 +67,17 @@ def authenticate_worker(session: Session, worker_id: str, bearer_token: str | No
     if not bearer_token:
         raise HTTPException(401, "Worker bearer token required")
     row = session.get(Worker, worker_id)
-    if not row or not verify_worker_token(bearer_token, row.auth_token_hash):
+    if not row or row.status == "disabled" or not verify_worker_token(bearer_token, row.auth_token_hash):
         raise HTTPException(401, "Invalid worker credentials")
     return row
 
 
 def effective_worker_status(row: Worker, now: datetime | None = None) -> str:
     now = now or utcnow()
+    if row.status == "disabled":
+        return "disabled"
     if row.last_heartbeat is None:
-        return row.status if row.status in ("disabled",) else "offline"
+        return "offline"
     hb = row.last_heartbeat
     if hb.tzinfo is None:
         hb = hb.replace(tzinfo=timezone.utc)
@@ -86,13 +88,13 @@ def effective_worker_status(row: Worker, now: datetime | None = None) -> str:
 
 
 def effective_device_status(device: WorkerDevice, now: datetime | None = None) -> str:
+    worker = device.worker
+    if worker and effective_worker_status(worker, now) != "online":
+        return "offline"
     if device.reserved_holder:
         return "reserved"
     if device.status in ("busy", "unavailable"):
         return device.status
-    worker = device.worker
-    if worker and effective_worker_status(worker, now) in ("stale", "offline"):
-        return "offline"
     return device.status or "available"
 
 
@@ -152,6 +154,8 @@ def worker_heartbeat(
     devices: list[dict[str, Any]] | None,
 ) -> Worker:
     now = utcnow()
+    if worker.status == "disabled":
+        raise HTTPException(403, "Worker is disabled")
     worker.status = status or "online"
     worker.last_heartbeat = now
     if capabilities is not None:
@@ -185,7 +189,7 @@ def worker_heartbeat(
     for existing in session.scalars(
         select(WorkerDevice).where(WorkerDevice.worker_id == worker.id)
     ).all():
-        if existing.udid not in seen and not existing.reserved_holder:
+        if devices is not None and existing.udid not in seen and not existing.reserved_holder:
             existing.status = "offline"
             existing.last_heartbeat = now
     worker.updated_at = now
@@ -259,12 +263,24 @@ def reserve_device(
                 "reserved_worker_id": device.reserved_worker_id,
             },
         )
+    if effective_worker_status(worker) != "online" or (
+        not device.reserved_holder and device.status != "available"
+    ):
+        raise HTTPException(409, "Worker or device is not available")
     now = utcnow()
-    device.reserved_holder = holder
-    device.reserved_worker_id = worker.id
-    device.reserved_at = now
-    device.status = "reserved"
-    device.updated_at = now
+    # SQLite ignores SELECT FOR UPDATE; use a conditional write to prevent double leasing.
+    changed = session.execute(update(WorkerDevice).where(
+        WorkerDevice.id == device.id,
+        WorkerDevice.worker_id == worker.id,
+        or_(
+            (WorkerDevice.reserved_holder.is_(None) & (WorkerDevice.status == "available")),
+            WorkerDevice.reserved_holder == holder,
+        ),
+    ).values(reserved_holder=holder, reserved_worker_id=worker.id, reserved_at=now,
+             status="reserved", updated_at=now))
+    if changed.rowcount != 1:
+        session.rollback()
+        raise HTTPException(409, "Device reservation changed concurrently")
     session.commit()
     session.refresh(device)
     return device
@@ -297,11 +313,17 @@ def release_device(
             },
         )
     now = utcnow()
-    device.reserved_holder = None
-    device.reserved_worker_id = None
-    device.reserved_at = None
-    device.status = "available"
-    device.updated_at = now
+    # Releasing an offline device must not create false availability.
+    next_status = "available" if effective_worker_status(worker, now) == "online" else "offline"
+    changed = session.execute(update(WorkerDevice).where(
+        WorkerDevice.id == device.id,
+        WorkerDevice.worker_id == worker.id,
+        or_(WorkerDevice.reserved_holder.is_(None), WorkerDevice.reserved_holder == holder),
+    ).values(reserved_holder=None, reserved_worker_id=None, reserved_at=None,
+             status=next_status, updated_at=now))
+    if changed.rowcount != 1:
+        session.rollback()
+        raise HTTPException(409, "Device reservation changed concurrently")
     session.commit()
     session.refresh(device)
     return device

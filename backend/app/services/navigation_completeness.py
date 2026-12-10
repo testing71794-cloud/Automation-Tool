@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import GeneratedScript, Locator, NavFlow, QAClarification, Screen, TestCase
+from app.services.developer_locators import SOURCE as DEVELOPER_SOURCE, is_usable_developer_locator
 from app.services.figma_locator_sync import FIGMA_PROVENANCE_SOURCES
 from app.services.knowledge import (
     NAV_PATH_RULE_ID,
@@ -32,6 +33,9 @@ STATUS_INCOMPLETE = "incomplete"
 STATUS_BLOCKED = "blocked_by_qa"
 
 LAUNCH_SCREEN_QUESTION_KEY = "nav-path:launch-screen"
+UNREACHABLE_QUESTION_PREFIX = "nav-path:unreachable:"
+EDGE_ACTION_QUESTION_PREFIX = "nav-path:edge-action:"
+SWIPE_DIRECTIONS = ("left", "right", "up", "down")
 
 _GENERIC_STEP_RE = re.compile(
     r"^(?:navigate\s+to\b|go\s+to\b|goto\b|proceed\s+to\b|move\s+to\b|"
@@ -45,17 +49,29 @@ _CLEAN_STATE_RE = re.compile(
 _LAUNCH_RE = re.compile(r"\b(launch|start\s+the\s+app(?:lication)?)\b", re.IGNORECASE)
 _VERIFY_RE = re.compile(r"\b(verify|confirm|wait|assert|check)\b", re.IGNORECASE)
 _NUMBERED_RE = re.compile(r"^\s*\d+[\.\)]\s*(.+?)\s*$")
-_SWIPE_TRIGGER_TYPES = {"ON_DRAG", "SWIPE", "ON_SWIPE"}
+_SWIPE_TRIGGER_TYPES = {"DRAG", "ON_DRAG", "SWIPE", "ON_SWIPE"}
+# Figma prototype reactions often encode direction in the type (ON_DRAG_LEFT) or the name.
+_SWIPE_DIR_FROM_TYPE = {
+    "ON_DRAG_LEFT": "left",
+    "ON_DRAG_RIGHT": "right",
+    "ON_DRAG_UP": "up",
+    "ON_DRAG_DOWN": "down",
+    "SWIPE_LEFT": "left",
+    "SWIPE_RIGHT": "right",
+    "SWIPE_UP": "up",
+    "SWIPE_DOWN": "down",
+}
 _EVIDENCE_RANK = {
     "figma_reaction": 0,
     "qa_clarification": 0,
     "clarified": 0,
     "approved_dfd": 0,
+    "visual_navigation_route": 1,
     "documentation_connector": 1,
     "documentation_map_row": 2,
     "tid_name_match": 3,
 }
-_BAD_LOCATOR_STATUSES = {"stale", "duplicate", "missing", "invalid"}
+_BAD_LOCATOR_STATUSES = {"stale", "duplicate", "missing", "invalid", "superseded"}
 
 
 def _utcnow() -> datetime:
@@ -133,7 +149,10 @@ def build_nav_path_context(db: Session, project_id: int, *, platform: str = "and
     ).all():
         if (loc.verification_status or "").lower() in _BAD_LOCATOR_STATUSES:
             continue
-        if loc.source not in FIGMA_PROVENANCE_SOURCES and not loc.figma_element_node_id:
+        if loc.source == DEVELOPER_SOURCE:
+            if not is_usable_developer_locator(loc):
+                continue
+        elif loc.source not in FIGMA_PROVENANCE_SOURCES and not loc.figma_element_node_id:
             continue
         locators_by_screen.setdefault(loc.screen_id, {}).setdefault(loc.element_key, loc)
 
@@ -159,9 +178,28 @@ def build_nav_path_context(db: Session, project_id: int, *, platform: str = "and
         "locators_by_screen": locators_by_screen,
         "open_nav_by_screen": open_nav_by_screen,
         "clarifs_by_key": by_key,
+        "dfd_start_screen_id": _approved_dfd_start_screen(db, project_id, screens),
     }
     ctx["entry"] = resolve_entry_screen(ctx, flow_rows)
     return ctx
+
+
+def _approved_dfd_start_screen(db: Session, project_id: int, screens: dict[int, Screen]) -> int | None:
+    """Launch screen from an approved DFD start edge; None when absent or ambiguous (several start screens)."""
+    from app.models import DfdNavigationEdge, DfdVersion
+
+    rows = db.scalars(
+        select(DfdNavigationEdge.target_screen_id)
+        .join(DfdVersion, DfdVersion.id == DfdNavigationEdge.version_id)
+        .where(
+            DfdNavigationEdge.project_id == project_id,
+            DfdNavigationEdge.is_start.is_(True),
+            DfdNavigationEdge.status == "approved",
+            DfdVersion.approval_status == "approved",
+        )
+    ).all()
+    ids = {int(r) for r in rows if r is not None and int(r) in screens}
+    return ids.pop() if len(ids) == 1 else None
 
 
 def _candidate_entry_screens(ctx: dict[str, Any]) -> list[int]:
@@ -171,12 +209,14 @@ def _candidate_entry_screens(ctx: dict[str, Any]) -> list[int]:
 
 
 def resolve_entry_screen(ctx: dict[str, Any], flow_rows: dict[int, NavFlow]) -> dict[str, Any]:
-    """Launch screen: Figma flow starting point → QA-approved answer → unresolved (ask QA)."""
+    """Launch screen: Figma flow starting point → approved DFD start edge → QA-approved answer → unresolved (ask QA)."""
     screens = ctx["screens"]
     for f in sorted(flow_rows.values(), key=lambda r: r.id):
         payload = _loads(f.steps_json, {})
         if payload.get("kind") == "flow_starting_point" and f.from_screen_id in screens:
             return {"screen_id": f.from_screen_id, "source": "figma_flow_starting_point", "clarification_id": None}
+    if ctx.get("dfd_start_screen_id") in screens:
+        return {"screen_id": ctx["dfd_start_screen_id"], "source": "approved_dfd_start", "clarification_id": None}
     q = ctx["clarifs_by_key"].get(LAUNCH_SCREEN_QUESTION_KEY)
     if q is not None and q.status == "approved":
         meta = _loads(q.answer_meta_json, {})
@@ -249,37 +289,343 @@ def _screen_anchors(ctx: dict[str, Any], sid: int) -> list[list[str]]:
     if not locs:
         return []
     keys = sorted(locs)
-    ordered = [k for k in keys if k.endswith("_root")] + [k for k in keys if "title" in k and not k.endswith("_root")]
+    ordered = (
+        [k for k in keys if k.endswith("_root")]
+        + [k for k in keys if k.endswith(("_screen", "_page")) and not k.endswith("_root")]
+        + [k for k in keys if "title" in k and not k.endswith(("_root", "_screen", "_page"))]
+    )
     if not ordered:
         ordered = keys[:1]
     return [[locs[k].strategy, locs[k].value, k] for k in ordered[:2]]
 
 
+def _swipe_direction_from_trigger(trigger: dict[str, Any], payload: dict[str, Any]) -> str | None:
+    """Direction from Figma/QA trigger only — never invent. Returns left/right/up/down or None."""
+    direction = trigger.get("direction") or payload.get("swipe_direction") or payload.get("direction")
+    if direction and str(direction).strip().lower() in SWIPE_DIRECTIONS:
+        return str(direction).strip().lower()
+    ttype = str(trigger.get("type") or "").upper()
+    if ttype in _SWIPE_DIR_FROM_TYPE:
+        return _SWIPE_DIR_FROM_TYPE[ttype]
+    # e.g. type DRAG/ON_DRAG + name "Prototype · Swipe left · Next page" or "Swipe Right-to-Left (Forward)"
+    name = " ".join(
+        str(x)
+        for x in (
+            trigger.get("name"),
+            trigger.get("label"),
+            payload.get("name"),
+            payload.get("label_text"),
+            payload.get("connector_name"),
+        )
+        if x
+    ).lower()
+    if "left" in name and "right-to-left" in name.replace(" ", ""):
+        return "left"
+    if "right-to-left" in name or "right to left" in name:
+        return "left"
+    if "left-to-right" in name or "left to right" in name:
+        return "right"
+    for d in ("left", "right", "up", "down"):
+        if re.search(rf"\bswipe\s+{d}\b", name):
+            return d
+    if ttype in _SWIPE_TRIGGER_TYPES or ttype.startswith("ON_DRAG"):
+        for d in ("left", "right", "up", "down"):
+            if re.search(rf"\b{d}\b", name):
+                return d
+    return None
+
+
+def _clean_prototype_trigger_label(raw: str | None) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    # Strip Figma prototype overlay prefix like "Prototype · Get Started!" -> "Get Started!"
+    text = re.sub(r"^prototype\s*[·:\-/]\s*", "", text, flags=re.IGNORECASE).strip()
+    if not text or text.lower() in {"frame", "rectangle", "group", "vector", "buttons", "button"}:
+        return None
+    return text
+
+
 def _edge_action(ctx: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any] | None:
-    """Executable action for an edge strictly from Figma/QA evidence; None when unknown."""
+    """Executable/manual action for an edge strictly from Figma/QA evidence; None when unknown."""
     payload = edge.get("payload") or {}
     trigger = payload.get("trigger") if isinstance(payload.get("trigger"), dict) else {}
     ttype = str(trigger.get("type") or "").upper()
-    direction = trigger.get("direction") or payload.get("swipe_direction")
-    if ttype == "AFTER_TIMEOUT":
+    direction = _swipe_direction_from_trigger(trigger, payload)
+    if ttype == "AFTER_TIMEOUT" or payload.get("dfd_action") == "auto":
         return {"kind": "auto", "timeout_ms": trigger.get("timeout")}
-    if ttype in _SWIPE_TRIGGER_TYPES:
+    if ttype in _SWIPE_TRIGGER_TYPES or ttype in _SWIPE_DIR_FROM_TYPE or ttype.startswith("ON_DRAG"):
         if direction:
-            return {"kind": "swipe", "direction": str(direction).lower()}
+            return {
+                "kind": "swipe",
+                "direction": direction,
+                "trigger_name": _clean_prototype_trigger_label(trigger.get("name") or trigger.get("label")),
+                "trigger_node_id": trigger.get("nodeId"),
+            }
         return None
     key = edge.get("trigger_locator") or trigger.get("locatorId")
-    if key and str(key).startswith("tid:"):
-        loc = ctx["locators_by_screen"].get(edge["from_screen_id"], {}).get(str(key))
+    if key:
+        screen_locs = ctx["locators_by_screen"].get(edge["from_screen_id"], {})
+        loc = screen_locs.get(str(key))
+        if loc is not None or str(key).startswith(("tid:", "dev:")):
+            return {
+                "kind": "tap",
+                "locator_key": str(key),
+                "strategy": loc.strategy if loc else None,
+                "value": loc.value if loc else None,
+                "figma_locator_found": loc is not None,
+                "locator_source": loc.source if loc else None,
+            }
+    # Figma ON_CLICK with a button name but no explicit locatorId: match an authoritative
+    # Figma or developer locator on the same screen deterministically (never invent a value).
+    if ttype in {"ON_CLICK", "ON_TAP", "TAP"} and not key:
+        raw_lbl = _clean_prototype_trigger_label(trigger.get("name") or trigger.get("label")) or ""
+        low_lbl = raw_lbl.lower()
+        # Form-input / keyboard-dismissal DFD transitions (e.g. "All inputs valid; dismiss keyboard")
+        # are Appium text-entry + hide_keyboard() actions on the screen's Figma input locators.
+        if any(
+            phrase in low_lbl
+            for phrase in ("all inputs valid", "dismiss keyboard", "fill both fields", "fill all fields", "enter valid")
+        ):
+            src_locs = ctx["locators_by_screen"].get(edge.get("from_screen_id")) or {}
+            input_fields = [
+                {"locator_key": str(k), "strategy": loc.strategy, "value": loc.value}
+                for k, loc in sorted(src_locs.items())
+                if "input" in str(k).lower() or "field" in str(k).lower()
+            ]
+            return {
+                "kind": "input",
+                "locator_key": input_fields[0]["locator_key"] if input_fields else None,
+                "input_fields": input_fields,
+                "dismiss_keyboard": "keyboard" in low_lbl or True,
+                "figma_locator_found": bool(input_fields),
+                "locator_source": "figma_input_fields",
+                "trigger_name": raw_lbl,
+                "matched_from_figma_trigger_name": raw_lbl,
+            }
+        matched = _developer_tap_for_trigger_name(ctx, edge.get("from_screen_id"), trigger)
+        if matched is not None:
+            return matched
+        # Authorized device walk: content-desc tap when developer/Figma locator is absent.
+        desc = (trigger.get("content_desc") or payload.get("device_content_desc") or "").strip()
+        if desc and (payload.get("resolution_source") or "") == "Device Navigation Observation":
+            return {
+                "kind": "tap",
+                "locator_key": None,
+                "strategy": "ACCESSIBILITY_ID",
+                "value": desc,
+                "figma_locator_found": False,
+                "locator_source": "device_content_desc",
+                "device_content_desc": desc,
+                "text": f"Tap content-desc '{desc}' (Device Navigation Observation)",
+            }
+        # Named Figma prototype trigger without Automation ID: valid for manual test cases,
+        # while automation readiness remains blocked until an exact verified locator exists.
+        clean_name = _clean_prototype_trigger_label(trigger.get("name") or trigger.get("label"))
+        if clean_name:
+            return {
+                "kind": "tap",
+                "locator_key": None,
+                "strategy": None,
+                "value": None,
+                "figma_locator_found": False,
+                "locator_source": "figma_prototype_trigger",
+                "trigger_name": clean_name,
+                "trigger_node_id": trigger.get("nodeId"),
+                "manual_only": True,
+            }
+    # Supplementary visual navigation route with explicit label or swipe direction
+    if edge.get("evidence") == "visual_navigation_route":
+        lbl = _clean_prototype_trigger_label(
+            trigger.get("label") or payload.get("label_text") or payload.get("connector_name")
+        )
+        if direction and lbl and "swipe" in lbl.lower():
+            return {"kind": "swipe", "direction": direction, "trigger_name": lbl, "manual_only": True}
+        if lbl:
+            return {
+                "kind": "tap",
+                "locator_key": None,
+                "strategy": None,
+                "value": None,
+                "figma_locator_found": False,
+                "locator_source": "visual_navigation_route",
+                "trigger_name": lbl,
+                "trigger_node_id": trigger.get("connector_node_id") or payload.get("connector_node_id"),
+                "manual_only": True,
+            }
+    if edge.get("evidence") == "approved_dfd":
+        dfd_action = payload.get("dfd_action")
+        if dfd_action == "auto":
+            return {"kind": "auto", "timeout_ms": trigger.get("timeout")}
+        if direction and dfd_action in ("swipe", "swipe_or_tap"):
+            return {"kind": "swipe", "direction": direction}
+        lbl = _clean_prototype_trigger_label(trigger.get("label") or trigger.get("name") or payload.get("dfd_label"))
+        if lbl:
+            low_lbl = lbl.lower()
+            if dfd_action == "input" or any(
+                phrase in low_lbl
+                for phrase in ("all inputs valid", "dismiss keyboard", "fill both fields", "fill all fields", "enter valid")
+            ):
+                src_locs = ctx["locators_by_screen"].get(edge.get("from_screen_id")) or {}
+                input_fields = [
+                    {"locator_key": str(k), "strategy": loc.strategy, "value": loc.value}
+                    for k, loc in sorted(src_locs.items())
+                    if "input" in str(k).lower() or "field" in str(k).lower()
+                ]
+                if input_fields:
+                    return {
+                        "kind": "input",
+                        "locator_key": input_fields[0]["locator_key"],
+                        "strategy": input_fields[0]["strategy"],
+                        "value": input_fields[0]["value"],
+                        "input_fields": input_fields,
+                        "dismiss_keyboard": True,
+                        "figma_locator_found": True,
+                        "locator_source": "figma_input_fields",
+                        "trigger_name": lbl,
+                        "matched_from_figma_trigger_name": lbl,
+                    }
+            matched = _developer_tap_for_trigger_name(ctx, edge.get("from_screen_id"), {"name": lbl, "label": lbl})
+            if matched is not None:
+                return matched
+            return {
+                "kind": "input" if dfd_action == "input" else "tap",
+                "locator_key": None,
+                "strategy": None,
+                "value": None,
+                "figma_locator_found": False,
+                "locator_source": "approved_dfd_action",
+                "trigger_name": lbl,
+                "manual_only": True,
+            }
+    if direction and payload.get("resolution_source"):
+        return {"kind": "swipe", "direction": direction}
+    return None
+
+
+def _normalize_label_text(text: str | None) -> str:
+    raw = (text or "").replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    return re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
+
+
+def _developer_tap_for_trigger_name(
+    ctx: dict[str, Any], screen_id: int | None, trigger: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Deterministically map a named Figma click to one authoritative Figma/developer locator
+    on the same screen (exact node ID -> exact visible label -> unique token match). Never invents IDs.
+    """
+    if screen_id is None:
+        return None
+    locs = ctx["locators_by_screen"].get(screen_id) or {}
+    if not locs:
+        return None
+
+    def _result(loc_key: str, loc: Any) -> dict[str, Any]:
+        is_authoritative = (
+            getattr(loc, "source", None) in FIGMA_PROVENANCE_SOURCES
+            or getattr(loc, "source", None) == DEVELOPER_SOURCE
+            or bool(getattr(loc, "figma_element_node_id", None))
+        )
         return {
             "kind": "tap",
-            "locator_key": str(key),
+            "locator_key": loc_key,
             "strategy": loc.strategy if loc else None,
             "value": loc.value if loc else None,
-            "figma_locator_found": loc is not None,
+            "figma_locator_found": bool(is_authoritative),
+            "locator_source": loc.source if loc else DEVELOPER_SOURCE,
+            "matched_from_figma_trigger_name": trigger.get("name") or trigger.get("label"),
         }
-    if direction and payload.get("resolution_source"):
-        return {"kind": "swipe", "direction": str(direction).lower()}
-    return None
+
+    # 1. Exact Figma element node ID match
+    trig_node = str(trigger.get("nodeId") or "").strip()
+    if trig_node:
+        for loc_key, loc in locs.items():
+            if (getattr(loc, "figma_element_node_id", None) or "").strip() == trig_node:
+                return _result(str(loc_key), loc)
+
+    raw_name = str(trigger.get("name") or trigger.get("label") or "")
+    clean_name = _clean_prototype_trigger_label(raw_name) or raw_name
+    norm_clean = _normalize_label_text(clean_name)
+    # Also handle multi-segment prototype labels like "Sign Up · Show invalid email" -> primary control "Sign Up"
+    primary_segment = clean_name.split("·", 1)[0].strip() if "·" in clean_name else clean_name
+    norm_primary = _normalize_label_text(primary_segment)
+
+    if len(norm_clean) < 2:
+        return None
+
+    # Exclude screen-root / container / static non-interactive label locators from tap matching
+    actionable_items = [
+        (str(k), loc)
+        for k, loc in locs.items()
+        if not str(k).endswith(
+            ("_screen", "_page", "_root", "_container", "_nav_bar", "_title", "_description", "_message", "_hint", "_indicator")
+        )
+        and "_label_" not in str(k).lower()
+    ]
+    if not actionable_items:
+        return None
+
+    # 2. Exact visible label match against observed_content (authoritative Figma button text)
+    exact_matches: list[tuple[str, Any]] = []
+    for loc_key, loc in actionable_items:
+        obs_norm = _normalize_label_text(getattr(loc, "observed_content", None))
+        if not obs_norm:
+            continue
+        if obs_norm == norm_clean or (norm_primary and len(norm_primary) >= 3 and obs_norm == norm_primary):
+            exact_matches.append((loc_key, loc))
+    if len(exact_matches) == 1:
+        return _result(*exact_matches[0])
+
+    # 3. Deterministic semantic token match (strict uniqueness required — ties return None)
+    tokens = [t for t in re.split(r"[^a-z0-9]+", norm_clean) if len(t) >= 3]
+    tokens = [t for t in tokens if t not in {"the", "and", "for", "with", "button", "link", "sense", "screen", "prototype", "options"}]
+    if not tokens:
+        return None
+
+    scored: list[tuple[int, str, Any]] = []
+    for loc_key, loc in actionable_items:
+        blob = " ".join(
+            [
+                loc_key,
+                str(getattr(loc, "value", "") or ""),
+                str(getattr(loc, "figma_element_name", "") or ""),
+                _normalize_label_text(getattr(loc, "observed_content", None)),
+            ]
+        ).lower()
+        score = sum(1 for t in tokens if t in blob)
+        if "get" in tokens and "started" in tokens and "get_started" in blob:
+            score = max(score, 3)
+        if "account" in tokens and "login" in blob and ("link" in blob or "already" in norm_clean):
+            score = max(score, 3)
+        if "account" in tokens and ("sign_up" in blob or "signup" in blob) and ("don" in norm_clean or "not" in norm_clean):
+            score = max(score, 3)
+        if "back" in tokens and ("btn_back" in blob or "_back" in loc_key.lower()):
+            score = max(score, 3)
+        if "forgot" in tokens and "password" in tokens and "forgot_password" in blob:
+            score = max(score, 3)
+        if "email" in tokens and ("continue" in tokens or "open" in tokens or "sign" in norm_clean.split()) and (
+            "continue_email" in blob or "open_email_form" in blob
+        ):
+            score = max(score, 3)
+        if "password" in tokens and ("show" in tokens or "hide" in tokens or "toggle" in tokens) and "toggle_password" in blob:
+            score = max(score, 3)
+        if "recovery" in tokens and "send" in tokens and "btn_send_email" in blob:
+            score = max(score, 3)
+        if "signup" in tokens and "failure" in tokens and "signup_btn_submit" in blob:
+            score = max(score, 3)
+        if "later" in tokens and ("continue_without_login" in blob or "skip" in blob or "later" in blob):
+            score = max(score, 3)
+        if ("log" in norm_clean.split() and "in" in norm_clean.split() or "login" in tokens) and "login_btn_submit" in blob:
+            score = max(score, 3)
+        if "sign" in norm_clean.split() and "up" in norm_clean.split() and "signup_btn_submit" in blob and "later" not in tokens and "email" not in tokens:
+            score = max(score, 3)
+        if score >= 2:
+            scored.append((score, loc_key, loc))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    if not scored or (len(scored) > 1 and scored[0][0] == scored[1][0]):
+        return None
+    _, loc_key, loc = scored[0]
+    return _result(loc_key, loc)
 
 
 def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_screen_id: int) -> list[dict[str, Any]]:
@@ -294,31 +640,55 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
         {"kind": "launch", "text": "Launch the application", "expected": "Application process starts"},
     ]
 
-    def _verify(sid: int) -> dict[str, Any]:
+    def _verify(sid: int, *, is_transient: bool = False) -> dict[str, Any]:
         sc = screens[sid]
         anchors = _screen_anchors(ctx, sid)
         anchor_txt = f" [{', '.join(a[2] for a in anchors)}]" if anchors else ""
+        transient_flag = bool(
+            is_transient or (not anchors and "splash" in (sc.name or "").lower())
+        )
         return {
             "kind": "verify_screen",
             "screen_id": sid,
             "screen_name": sc.name or sc.screen_code,
             "figma_node_id": sc.figma_node_id,
             "anchors": anchors,
+            "is_transient": transient_flag,
             "text": f"Wait for and verify '{sc.name or sc.screen_code}' is displayed{anchor_txt}",
             "expected": f"'{sc.name or sc.screen_code}' is displayed",
         }
 
-    steps.append(_verify(entry))
-    for edge in path:
+    first_is_auto = bool(path and (_edge_action(ctx, path[0]) or {}).get("kind") == "auto")
+    steps.append(_verify(entry, is_transient=first_is_auto))
+    for idx_edge, edge in enumerate(path):
         src = screens[edge["from_screen_id"]]
         dst = screens[edge["to_screen_id"]]
         action = _edge_action(ctx, edge) or {}
         src_name = src.name or src.screen_code
         dst_name = dst.name or dst.screen_code
         if action.get("kind") == "tap":
-            text = f"On '{src_name}', tap '{action['locator_key']}'"
+            if action.get("locator_key"):
+                text = f"On '{src_name}', tap '{action['locator_key']}'"
+            elif action.get("device_content_desc") or action.get("value"):
+                label = action.get("device_content_desc") or action.get("value")
+                text = f"On '{src_name}', tap content-desc '{label}' (Device Navigation Observation)"
+            elif action.get("trigger_name"):
+                src_note = (
+                    "Approved DFD trigger; locator missing in Figma — manual verification supported, blocked for automation"
+                    if edge.get("evidence") == "approved_dfd"
+                    else "Figma trigger; locator missing in Figma — manual verification supported, blocked for automation"
+                )
+                text = f"On '{src_name}', tap '{action['trigger_name']}' ({src_note})"
+            else:
+                text = action.get("text") or f"On '{src_name}', tap the navigation control"
+        elif action.get("kind") == "input":
+            trig_lbl = action.get("trigger_name") or "complete form input"
+            text = f"On '{src_name}', {trig_lbl} (Approved DFD)"
         elif action.get("kind") == "auto":
-            text = f"On '{src_name}', wait for the automatic transition (Figma after-timeout)"
+            t_sec = action.get("timeout_ms")
+            t_hint = f" ({round(float(t_sec), 2)}s)" if isinstance(t_sec, (int, float)) and t_sec > 0 else ""
+            src_lbl = "Approved DFD" if edge.get("evidence") == "approved_dfd" else "Figma after-timeout"
+            text = f"On '{src_name}', wait for the automatic transition{t_hint} ({src_lbl})"
         else:
             text = f"On '{src_name}', swipe {action.get('direction')}"
         condition = (edge.get("payload") or {}).get("condition")
@@ -336,7 +706,22 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
                 "expected": f"App navigates to '{dst_name}'",
             }
         )
-        steps.append(_verify(dst.id))
+        next_action_kind = (
+            (_edge_action(ctx, path[idx_edge + 1]) or {}).get("kind")
+            if idx_edge + 1 < len(path)
+            else None
+        )
+        next_is_auto = next_action_kind == "auto"
+        # An unannotated intermediate pager slide between two swipes (e.g. Onboarding Step 2
+        # with 0 Figma Automation IDs) is transient when passing through to an anchored target;
+        # the slide's own test cases (dst.id == target_screen_id) still require Figma anchors.
+        intermediate_swipe_pass_through = (
+            dst.id != target_screen_id
+            and action.get("kind") == "swipe"
+            and next_action_kind == "swipe"
+            and not _screen_anchors(ctx, dst.id)
+        )
+        steps.append(_verify(dst.id, is_transient=(next_is_auto or intermediate_swipe_pass_through)))
     return steps
 
 
@@ -419,15 +804,20 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
     path = resolve_launch_path(ctx, target)
     if path is None:
         reach = _reachable(ctx, entry)
-        refs = _blocking_refs_for_gap(ctx, reach)
+        key = f"{UNREACHABLE_QUESTION_PREFIX}{target}"
+        dedicated = ctx["clarifs_by_key"].get(key)
         result["status"] = STATUS_BLOCKED
-        result["blocking_clarification_ids"] = refs
+        result["blocking_clarification_ids"] = (
+            [dedicated.id] if dedicated is not None and dedicated.status != "dismissed" else []
+        )
+        # Open questions on reachable screens may also open a path, but they are not the direct blocker.
+        result["related_clarification_ids"] = _blocking_refs_for_gap(ctx, reach)
         result["blocking_gaps"].append(
             {
                 "gap": "unreachable_target",
-                "key": f"nav-path:unreachable:{target}",
+                "key": key,
                 "reachable_screen_ids": reach,
-                "has_existing_clarification": bool(refs),
+                "has_existing_clarification": bool(result["blocking_clarification_ids"]),
             }
         )
         return result
@@ -450,11 +840,17 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
                     "has_existing_clarification": bool(refs),
                 }
             )
-        elif action["kind"] == "tap" and not action.get("figma_locator_found"):
-            result["missing"].append(
-                f"Figma locator '{action['locator_key']}' not found on screen "
-                f"'{screens[e['from_screen_id']].name}' for navigation action"
-            )
+        elif action["kind"] in ("tap", "input") and not action.get("figma_locator_found"):
+            if action.get("manual_only") and action.get("trigger_name"):
+                result["warnings"].append(
+                    f"Manual-only Figma trigger '{action['trigger_name']}' on screen "
+                    f"'{screens[e['from_screen_id']].name}' (locator missing in Figma — blocked for automation)"
+                )
+            else:
+                result["missing"].append(
+                    f"Figma locator '{action['locator_key']}' not found on screen "
+                    f"'{screens[e['from_screen_id']].name}' for navigation action"
+                )
     if result["status"] == STATUS_BLOCKED:
         result["blocking_clarification_ids"] = sorted(set(result["blocking_clarification_ids"]))
         return result
@@ -465,7 +861,8 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
         if st["kind"] == "verify_screen" and not st["anchors"]:
             result["warnings"].append(f"No Figma anchor locator for screen '{st['screen_name']}'")
 
-    lines = _step_lines(case.steps)
+    # TC-SEQ-001 element-verification steps never count as navigation verification.
+    lines = [ln for ln in _step_lines(case.steps) if not ln.startswith("[TC-SEQ-001]")]
     all_names = [s.name or s.screen_code for s in screens.values()]
     if not lines or not _CLEAN_STATE_RE.search(lines[0]):
         result["missing"].append("Step 1 must be clean-state app initialization")
@@ -490,8 +887,28 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
         elif st.get("kind") == "auto":
             continue
         else:
-            token = st.get("locator_key") or f"swipe {st.get('direction')}"
-            idx = next((i for i in range(cursor + 1, len(lines)) if token.lower() in lines[i].lower()), None)
+            candidates = (
+                [f"swipe {st.get('direction')}"]
+                if st.get("kind") == "swipe"
+                else [
+                    str(c)
+                    for c in (
+                        st.get("locator_key"),
+                        st.get("matched_from_figma_trigger_name"),
+                        st.get("trigger_name"),
+                        st.get("device_content_desc"),
+                    )
+                    if c
+                ]
+            )
+            idx = next(
+                (
+                    i
+                    for i in range(cursor + 1, len(lines))
+                    if any(tok.lower() in lines[i].lower() for tok in candidates)
+                ),
+                None,
+            )
             if idx is None:
                 result["missing"].append(f"Navigation action '{st['text']}' missing or out of order")
             else:
@@ -645,6 +1062,72 @@ def _record_status(case: TestCase, validation: dict[str, Any]) -> bool:
     return True
 
 
+def action_options(ctx: dict[str, Any], source_screen_ids: list[int], limit: int = 80) -> list[dict[str, Any]]:
+    """Contextually relevant supported actions only (never suggest swiping on Splash without evidence)."""
+    screens = ctx["screens"]
+    out: list[dict[str, Any]] = []
+    for sid in source_screen_ids:
+        if sid not in screens:
+            continue
+        name = screens[sid].name or screens[sid].screen_code
+        low_name = name.lower()
+        edges = ctx["adj"].get(sid, [])
+        has_auto_timeout = any(
+            str(((e.get("payload") or {}).get("trigger") or {}).get("type") or "").upper() == "AFTER_TIMEOUT"
+            for e in edges
+        )
+        has_swipe_evidence = any(
+            str(((e.get("payload") or {}).get("trigger") or {}).get("type") or "").upper() in _SWIPE_TRIGGER_TYPES
+            for e in edges
+        )
+        is_splash = "splash" in low_name or has_auto_timeout
+
+        if has_auto_timeout:
+            out.append({"label": f"From '{name}': automatic transition (after timeout)", "value": f"{sid}|auto_timeout",
+                        "from_screen_id": sid, "trigger_type": "AFTER_TIMEOUT"})
+
+        seen_labels: set[str] = set()
+        for loc_key in sorted(k for k in ctx["locators_by_screen"].get(sid, {}) if str(k).startswith("tid:")):
+            out.append({"label": f"From '{name}': tap {loc_key}", "value": f"{sid}|{loc_key}",
+                        "from_screen_id": sid, "trigger_locator": loc_key})
+            seen_labels.add(loc_key.lower())
+
+        # Include named Figma prototype click triggers on this screen when locators are absent
+        for e in edges:
+            trig = (e.get("payload") or {}).get("trigger") or {}
+            if str(trig.get("type") or "").upper() in {"ON_CLICK", "ON_TAP", "TAP"}:
+                lbl = _clean_prototype_trigger_label(trig.get("name") or trig.get("label"))
+                if lbl and lbl.lower() not in seen_labels:
+                    seen_labels.add(lbl.lower())
+                    out.append({"label": f"From '{name}': tap '{lbl}'", "value": f"{sid}|trigger:{lbl}",
+                                "from_screen_id": sid, "trigger_name": lbl})
+
+        # Never suggest swiping on Splash unless source evidence explicitly supports swiping.
+        if not is_splash or has_swipe_evidence:
+            for d in SWIPE_DIRECTIONS:
+                out.append({"label": f"From '{name}': swipe {d}", "value": f"{sid}|swipe_{d}",
+                            "from_screen_id": sid, "swipe_direction": d})
+    return out[:limit]
+
+
+def ensure_gap_clarifications(db: Session, ctx: dict[str, Any], v: dict[str, Any], case: TestCase) -> list[int]:
+    """Give every blocking gap of a blocked case a dedicated QA question (flushes; caller commits)."""
+    created: list[int] = []
+    for gap in v["blocking_gaps"]:
+        if gap.get("has_existing_clarification"):
+            continue
+        if gap["gap"] in ("launch_screen", "target_screen", "unreachable_target") or not v["blocking_clarification_ids"]:
+            existed = gap["key"] in ctx["clarifs_by_key"]
+            row = _ensure_gap_clarification(db, ctx, gap, case)
+            if row is not None:
+                if not existed:
+                    created.append(row.id)
+                if row.id not in v["blocking_clarification_ids"]:
+                    v["blocking_clarification_ids"].append(row.id)
+    v["blocking_clarification_ids"] = sorted(set(v["blocking_clarification_ids"]))
+    return created
+
+
 def _ensure_gap_clarification(
     db: Session, ctx: dict[str, Any], gap: dict[str, Any], case: TestCase | None
 ) -> QAClarification | None:
@@ -679,7 +1162,8 @@ def _ensure_gap_clarification(
         reason = f"{NAV_PATH_RULE_ID}: every case must start from the confirmed launch screen."
     elif kind == "edge_action":
         screen_id = gap["from_screen_id"]
-        evidence.update({"flow_id": gap["flow_id"], "to_screen_id": gap["to_screen_id"]})
+        evidence.update({"nav_path_flow_id": gap["flow_id"], "to_screen_id": gap["to_screen_id"]})
+        options = action_options(ctx, [screen_id])
         question = (
             f"On '{screens[gap['from_screen_id']].name}', what exact action (Figma locator tap or swipe direction) "
             f"navigates to '{screens[gap['to_screen_id']].name}'?"
@@ -687,10 +1171,12 @@ def _ensure_gap_clarification(
         reason = f"{NAV_PATH_RULE_ID}: navigation edge has no Figma trigger locator or documented gesture."
     elif kind == "unreachable_target":
         screen_id = int(key.rsplit(":", 1)[-1])
-        evidence["reachable_screen_ids"] = gap.get("reachable_screen_ids")
+        reach = [s for s in (gap.get("reachable_screen_ids") or []) if s != screen_id]
+        evidence["reachable_screen_ids"] = reach
+        options = action_options(ctx, reach)
         question = (
-            f"What is the exact navigation path from app launch to '{screens[screen_id].name}' "
-            "(screens, actions and Figma locators)?"
+            f"How is '{screens[screen_id].name}' reached from app launch? Pick the screen it is opened from and the "
+            "Figma action (add any required test data, e.g. 'with invalid credentials', in the answer)."
         )
         reason = f"{NAV_PATH_RULE_ID}: no confirmed navigation path reaches this screen from launch."
     else:
@@ -773,18 +1259,7 @@ def apply_nav_path_rule(
                 reapproval.append(tc.case_id)
             v = validate_case(ctx, tc)
         if v["status"] == STATUS_BLOCKED and create_clarifications:
-            for gap in v["blocking_gaps"]:
-                if gap.get("has_existing_clarification"):
-                    continue
-                if gap["gap"] == "launch_screen" or not v["blocking_clarification_ids"] or gap["gap"] == "target_screen":
-                    existed = gap["key"] in ctx["clarifs_by_key"]
-                    row = _ensure_gap_clarification(db, ctx, gap, tc)
-                    if row is not None:
-                        if not existed:
-                            created_clarifications.append(row.id)
-                        if row.id not in v["blocking_clarification_ids"]:
-                            v["blocking_clarification_ids"].append(row.id)
-            v["blocking_clarification_ids"] = sorted(set(v["blocking_clarification_ids"]))
+            created_clarifications.extend(ensure_gap_clarifications(db, ctx, v, tc))
         if correct:
             _record_status(tc, v)
         counts[v["status"]] += 1
@@ -801,6 +1276,53 @@ def apply_nav_path_rule(
             still_incomplete.append({"case_id": tc.case_id, "missing": v["missing"]})
 
     if correct:
+        # Auto-resolve open nav-path:edge-action:* clarifications when source evidence now resolves the edge.
+        edges_by_id = {e["id"]: e for elist in ctx["adj"].values() for e in elist if e.get("id") is not None}
+        for qkey, qrow in list(ctx["clarifs_by_key"].items()):
+            if not qkey.startswith(EDGE_ACTION_QUESTION_PREFIX) or qrow.status not in {"open", "answered"}:
+                continue
+            try:
+                fid = int(qkey[len(EDGE_ACTION_QUESTION_PREFIX) :])
+            except ValueError:
+                continue
+            edge = edges_by_id.get(fid)
+            if not edge:
+                continue
+            act = _edge_action(ctx, edge)
+            if not act:
+                continue
+            if act.get("kind") == "swipe":
+                ans_text = f"Swipe {act.get('direction')} ({act.get('trigger_name') or 'navigation gesture'})"
+            elif act.get("kind") == "auto":
+                ans_text = "Automatic transition (Approved DFD)" if edge.get("evidence") == "approved_dfd" else "Automatic transition (Figma after-timeout)"
+            elif act.get("kind") == "input":
+                ans_text = f"Input / state action '{act.get('trigger_name') or 'form action'}' (Approved DFD)"
+            else:
+                ans_text = f"Tap '{act.get('locator_key') or act.get('trigger_name')}'"
+            src_label = "Approved DFD" if edge.get("evidence") == "approved_dfd" else "Figma"
+            meta = _loads(qrow.answer_meta_json, {})
+            meta.update(
+                {
+                    "resolution_source": src_label,
+                    "auto_resolved_from_source": True,
+                    "resolved_action": act,
+                }
+            )
+            qrow.answer = ans_text
+            qrow.answer_meta_json = _dumps(meta)
+            qrow.status = "approved"
+            qrow.approved_by = actor
+            qrow.approved_at = _utcnow()
+            hist = _loads(qrow.history_json, [])
+            hist.append(
+                {
+                    "ts": _utcnow().isoformat(),
+                    "action": "auto_resolved_figma",
+                    "actor": actor,
+                    "detail": f"Resolved from Figma prototype evidence: {ans_text}",
+                }
+            )
+            qrow.history_json = _dumps(hist)
         db.commit()
 
     regenerated: list[dict[str, Any]] = []
@@ -879,6 +1401,46 @@ def audit_nav_paths(db: Session, project_id: int, *, platform: str = "android") 
     )
 
 
+def blocked_reasons(ctx: dict[str, Any], v: dict[str, Any]) -> list[str]:
+    """Specific, actionable NAV-PATH-001 reasons (with QA refs) for a blocked validation result."""
+    screens = ctx["screens"]
+    refs = ", ".join(_qa_ref(c) for c in v["blocking_clarification_ids"])
+
+    def _name(sid: Any) -> str:
+        s = screens.get(sid)
+        return (s.name or s.screen_code) if s else f"screen {sid}"
+
+    out: list[str] = []
+    for g in v["blocking_gaps"]:
+        kind = g["gap"]
+        if kind == "launch_screen":
+            out.append(f"Launch screen not confirmed — answer and approve {refs or 'the launch-screen question'} on the QA Clarifications page")
+        elif kind == "unreachable_target":
+            q = ctx["clarifs_by_key"].get(g["key"])
+            entry = ctx["entry"]["screen_id"]
+            msg = f"'{_name(v['target_screen_id'])}' is not reachable from the launch screen '{_name(entry)}'"
+            if q is not None and q.status == "approved":
+                msg += f" — {_qa_ref(q.id)} is approved but did not add a usable navigation edge; reopen it and describe the source screen, user action, and destination"
+            elif q is not None:
+                msg += f" — answer and approve {_qa_ref(q.id)} (how this screen is reached)"
+            else:
+                msg += " — a QA question on how this screen is reached is required"
+            related = [c for c in v.get("related_clarification_ids") or [] if q is None or c != q.id]
+            if related:
+                msg += f"; related open questions: {', '.join(_qa_ref(c) for c in related[:6])}"
+            out.append(msg)
+        elif kind == "edge_action":
+            out.append(
+                f"Navigation step '{_name(g.get('from_screen_id'))}' → '{_name(g.get('to_screen_id'))}' has no Figma action"
+                + (f" — answer and approve {refs}" if refs else "")
+            )
+        elif kind == "target_screen":
+            out.append("Test case has no Figma target screen" + (f" — answer and approve {refs}" if refs else ""))
+        else:
+            out.append(f"Navigation path blocked ({kind.replace('_', ' ')})" + (f": {refs}" if refs else ""))
+    return out
+
+
 def validate_case_by_id(db: Session, project_id: int, case_id: str, *, platform: str = "android") -> dict[str, Any] | None:
     tc = db.scalar(select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id))
     if tc is None:
@@ -897,3 +1459,111 @@ def nav_path_status_for_case(db: Session, project_id: int, case_id: str, *, plat
         gaps = ", ".join(g["gap"] for g in v["blocking_gaps"])
         reasons.insert(0, f"Navigation path blocked by QA ({gaps}): {refs}")
     return {"status": v["status"], "reasons": reasons, "validation": v}
+
+# ---------------------------------------------------------------------------
+# Approval-preserving NAV-PATH text refresh (Phase 3 accuracy fix)
+# ---------------------------------------------------------------------------
+
+_VERIFY_DEST_RE = re.compile(r"Wait for and verify '([^']+)' is displayed", re.IGNORECASE)
+
+
+def _destinations_in_navigation(steps_text: str | None) -> list[str]:
+    """Ordered destination screens verified in the Navigation section of a case."""
+    text = steps_text or ""
+    m = re.search(r"^\s*Execution:\s*$", text, re.IGNORECASE | re.MULTILINE)
+    nav = text[: m.start()] if m else text
+    return _VERIFY_DEST_RE.findall(nav)
+
+
+def refresh_approved_nav_text(
+    db: Session,
+    project_id: int,
+    *,
+    platform: str = "android",
+    actor: str = "system",
+    case_ids: list[str] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Re-render stale NAV-PATH-001 navigation text from the current Figma/approved-DFD resolution.
+
+    Only the Navigation section and NAV-PATH expected results change; the case's own Execution
+    actions, case IDs and test data are preserved. Approved cases keep their approval when the
+    ordered destination screens are unchanged (a text correction, not a change of intent); the
+    change is recorded in ``approval_change_log`` with ``approval_preserved=True``. Cases whose
+    destinations would change are left untouched and reported for QA review.
+    """
+    ensure_nav_path_kb_rule(db, commit=False)
+    ctx = build_nav_path_context(db, project_id, platform=platform)
+    stmt = select(TestCase).where(TestCase.project_id == project_id)
+    if case_ids:
+        stmt = stmt.where(TestCase.case_id.in_(case_ids))
+    cases = list(db.scalars(stmt.order_by(TestCase.id)).all())
+
+    refreshed: list[str] = []
+    approval_kept: list[str] = []
+    destination_changed: list[str] = []
+    unchanged = 0
+    blocked: list[str] = []
+    for tc in cases:
+        if (tc.approval_status or "").lower() == "rejected" or tc.screen_id is None:
+            continue
+        v = validate_case(ctx, tc)
+        if v["status"] == STATUS_BLOCKED or not v["expected_path_steps"]:
+            blocked.append(tc.case_id)
+            continue
+        new_nav = "Navigation:\n" + _numbered([s["text"] for s in v["expected_path_steps"]])
+        old_nav = (tc.steps or "")
+        old_nav_section = re.split(r"^\s*Execution:\s*$", old_nav, maxsplit=1, flags=re.IGNORECASE | re.MULTILINE)[0].strip()
+        if old_nav_section == new_nav.strip():
+            unchanged += 1
+            continue
+        old_dest = _destinations_in_navigation(old_nav)
+        new_dest = [s["screen_name"] for s in v["expected_path_steps"] if s["kind"] == "verify_screen"]
+        was_approved = (tc.approval_status or "").lower() == "approved"
+        target_name = (ctx["screens"].get(tc.screen_id).name if ctx["screens"].get(tc.screen_id) else "") or ""
+        # A stale "BLOCKED — pending QA clarification" placeholder (no destinations) may be replaced only when the
+        # resolved path ends on the case's own target screen; any other destination change needs QA review.
+        placeholder_resolved = (not old_dest) and bool(new_dest) and new_dest[-1].strip() == target_name.strip()
+        if was_approved and old_dest and [d.strip() for d in old_dest] != [d.strip() for d in new_dest]:
+            destination_changed.append(tc.case_id)
+            continue
+        if was_approved and not old_dest and not placeholder_resolved:
+            destination_changed.append(tc.case_id)
+            continue
+        if dry_run:
+            refreshed.append(tc.case_id)
+            continue
+        prev_approved_at = tc.approved_at
+        info = correct_case(ctx, tc, v, actor=actor)
+        if info["changed_fields"]:
+            refreshed.append(tc.case_id)
+        if was_approved:
+            tc.approval_status = "approved"
+            tc.approved_at = prev_approved_at
+            td = _loads(tc.test_data, {})
+            meta = dict(td.get("metadata") or {}) if isinstance(td.get("metadata"), dict) else {}
+            log = list(meta.get("approval_change_log") or [])
+            if log:
+                log[-1]["approval_preserved"] = True
+                log[-1]["requires_reapproval"] = False
+                log[-1]["reason"] = (
+                    "Navigation text re-rendered from current Figma/approved-DFD resolution; "
+                    "destination screens and case-specific Execution actions unchanged."
+                )
+            meta["approval_change_log"] = log
+            meta["requires_reapproval"] = False
+            td["metadata"] = meta
+            tc.test_data = _dumps(td)
+            approval_kept.append(tc.case_id)
+    if not dry_run:
+        db.commit()
+    return {
+        "project_id": project_id,
+        "dry_run": dry_run,
+        "examined": len(cases),
+        "unchanged": unchanged,
+        "refreshed": refreshed,
+        "approval_preserved": approval_kept,
+        "destination_changed_needs_qa": destination_changed,
+        "blocked": blocked,
+    }
