@@ -325,44 +325,110 @@ def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) ->
                 covered.add(f"{cat}:{sid}")
                 covered.add(f"legacy:{cat}:{sid}")
 
-    # Element keys that carry a Figma Automation ID (non-removed locator rows), for automation-level coverage.
-    automatable_keys = {
-        str(loc.element_key)
-        for loc in db.scalars(select(Locator).where(Locator.project_id == project_id)).all()
-        if loc.element_key and not loc.screen_removed
-    }
-    # Structured evidence from the current generator format (APPROVED, NAV-PATH-resolved cases only):
-    # explicit actions -> functional (interaction) coverage;
-    # navigation_path -> verified journey screens and exact transition (flow) coverage.
-    for row in rows:
-        if (row.approval_status or "").lower() != "approved" or row.screen_id is None:
+    # Element keys and locator values carrying an authoritative Figma/developer Automation ID.
+    loc_rows = list(db.scalars(select(Locator).where(Locator.project_id == project_id)).all())
+    automatable_keys: set[str] = set()
+    loc_to_keys_by_screen: dict[int, dict[str, set[str]]] = {}
+    for loc in loc_rows:
+        if loc.screen_removed:
             continue
+        if loc.element_key:
+            automatable_keys.add(str(loc.element_key))
+        if loc.value:
+            automatable_keys.add(str(loc.value))
+        if loc.screen_id is not None:
+            m = loc_to_keys_by_screen.setdefault(int(loc.screen_id), {})
+            for tok in (loc.element_key, loc.value, loc.figma_element_node_id):
+                if tok:
+                    s = m.setdefault(str(tok), set())
+                    if loc.element_key:
+                        s.add(str(loc.element_key))
+                    if loc.value:
+                        s.add(str(loc.value))
+
+    screen_elements_by_sid: dict[int, list[Element]] = {}
+    for el in db.scalars(
+        select(Element).where(Element.project_id == project_id, Element.screen_id.in_(screen_ids))
+    ).all():
+        screen_elements_by_sid.setdefault(int(el.screen_id), []).append(el)
+
+    # Gather ALL approved, NAV-PATH-complete cases in the project so outgoing navigation_path
+    # interactions on source screen S (from a case targeting destination D) are credited to S!
+    all_approved_rows = list(
+        db.scalars(
+            select(TestCase).where(
+                TestCase.project_id == project_id,
+                TestCase.approval_status == "approved",
+            )
+        ).all()
+    )
+    actioned_by_screen: dict[int, set[str]] = {}
+    for row in all_approved_rows:
         td = _loads(row.test_data)
         if not isinstance(td, dict):
             continue
         meta = td.get("metadata") or {}
         if isinstance(meta, dict) and meta.get("nav_path_status") not in (None, "resolved", "complete"):
             continue
-        sid = row.screen_id
-        nav_steps = [s for s in (td.get("navigation_path") or []) if isinstance(s, dict)]
-        case_actions = [s for s in (td.get("actions") or []) if isinstance(s, dict)]
-        screen_actions = [s for s in nav_steps if s.get("from_screen_id") == sid]
-        actioned = {
-            str(s["locator_key"])
-            for s in [*screen_actions, *case_actions]
-            if s.get("kind") in {"tap", "input", "type", "toggle", "select"} and s.get("locator_key")
-        }
+        for st in td.get("navigation_path") or []:
+            if not isinstance(st, dict):
+                continue
+            if st.get("kind") == "verify_screen" and st.get("screen_id") in screen_ids:
+                covered.add(f"navigation:{st['screen_id']}:journey")
+            fid = st.get("flow_id")
+            if fid and st.get("from_screen_id") and st.get("to_screen_id"):
+                if st["from_screen_id"] in screen_ids:
+                    covered.add(f"navigation:{st['from_screen_id']}:outgoing:{fid}")
+                if st["to_screen_id"] in screen_ids:
+                    covered.add(f"navigation:{st['to_screen_id']}:incoming:{fid}")
+            src_sid = st.get("from_screen_id")
+            if src_sid in screen_ids and st.get("kind") in {"tap", "input", "type", "toggle", "select"}:
+                bucket = actioned_by_screen.setdefault(int(src_sid), set())
+                for k in (st.get("locator_key"), st.get("value"), st.get("trigger_node_id")):
+                    if k:
+                        bucket.add(str(k))
+                for fld in st.get("input_fields") or []:
+                    if isinstance(fld, dict):
+                        for k in (fld.get("locator_key"), fld.get("value")):
+                            if k:
+                                bucket.add(str(k))
+        if row.screen_id not in screen_ids:
+            continue
+        sid = int(row.screen_id)
+        bucket = actioned_by_screen.setdefault(sid, set())
+        for act in td.get("actions") or []:
+            if not isinstance(act, dict):
+                continue
+            akind = str(act.get("kind") or "").strip().lower()
+            if akind in {"tap", "input", "type", "toggle", "select"}:
+                for k in (act.get("locator_key"), act.get("value"), act.get("element_key")):
+                    if k:
+                        bucket.add(str(k))
+            elif akind == "verify_figma_transition":
+                ttype = str(act.get("trigger_type") or "").strip().upper()
+                if ttype not in {"AFTER_TIMEOUT", "AUTO", "DRAG", "ON_DRAG", "SWIPE"}:
+                    for k in (act.get("locator_key"), act.get("value"), act.get("trigger_node_id")):
+                        if k:
+                            bucket.add(str(k))
+                fid = act.get("flow_id")
+                dst_sid = act.get("destination_screen_id")
+                if fid:
+                    covered.add(f"navigation:{sid}:outgoing:{fid}")
+                    if dst_sid in screen_ids:
+                        covered.add(f"navigation:{dst_sid}:incoming:{fid}")
+            elif akind in {"verify_validation_state", "verify_screen_controls"}:
+                for k in act.get("interacted_keys") or []:
+                    if k:
+                        bucket.add(str(k))
         for ref in td.get("locator_refs") or []:
             eid = ref.get("element_id") if isinstance(ref, dict) else None
             if not eid:
                 continue
             ekey = str(ref.get("element_key") or "")
-            if ekey not in automatable_keys:
-                continue  # no Figma Automation ID: listed as blocked for automation, never counted as covered
+            lkey = str(ref.get("locator_key") or "")
+            if ekey not in automatable_keys and lkey not in automatable_keys:
+                continue
             covered.add(f"ui:{sid}:el:{eid}")
-            key = str(ref.get("locator_key") or "")
-            if key in actioned or ekey in actioned:
-                covered.add(f"functional:{sid}:el:{eid}")
         for ver in td.get("tc_seq_element_verification") or []:
             if (
                 isinstance(ver, dict)
@@ -370,15 +436,21 @@ def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) ->
                 and ver.get("automation") in {"figma_locator", "developer_locator"}
             ):
                 covered.add(f"ui:{sid}:el:{ver['element_id']}")
-        for st in td.get("navigation_path") or []:
-            if not isinstance(st, dict):
-                continue
-            if st.get("kind") == "verify_screen" and st.get("screen_id"):
-                covered.add(f"navigation:{st['screen_id']}:journey")
-            fid = st.get("flow_id")
-            if fid and st.get("from_screen_id") and st.get("to_screen_id"):
-                covered.add(f"navigation:{st['from_screen_id']}:outgoing:{fid}")
-                covered.add(f"navigation:{st['to_screen_id']}:incoming:{fid}")
+
+    # Credit exact functional element coverage whenever an approved interactive action exercised that element
+    for sid, acted_tokens in actioned_by_screen.items():
+        expanded = set(acted_tokens)
+        screen_loc_map = loc_to_keys_by_screen.get(sid, {})
+        for tok in list(acted_tokens):
+            expanded.update(screen_loc_map.get(tok, set()))
+        for el in screen_elements_by_sid.get(sid, []):
+            el_tokens = {
+                str(t)
+                for t in (el.element_key, getattr(el, "figma_component_node", None))
+                if t
+            }
+            if el_tokens & expanded:
+                covered.add(f"functional:{sid}:el:{el.id}")
     return covered
 
 

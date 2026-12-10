@@ -832,12 +832,41 @@ def download_script_report(
         raise HTTPException(400, "Select at least one script")
     report = script_validation_report(db, project.id, platform=platform, script_ids=script_ids or None)
     rows = [
-        [i["script_id"], i["case_id"], i["platform"], i["syntax_valid"], i["syntax_message"], i["readiness_status"], " | ".join(i["issues"])]
+        [
+            i["script_id"],
+            i["case_id"],
+            i["platform"],
+            i["syntax_valid"],
+            i["syntax_message"],
+            i["readiness_status"],
+            " | ".join(i["issues"]),
+            i.get("logic_valid"),
+            i.get("offline_simulation_passed"),
+            i.get("validation_status"),
+            " | ".join(
+                f"{d.get('code')}@L{d.get('line') or '?'}: {d.get('message')}"
+                for d in (i.get("defects") or [])
+            ),
+        ]
         for i in report["items"]
     ]
     output = io.StringIO(newline="")
     writer = csv.writer(output)
-    writer.writerow(["script_id", "case_id", "platform", "syntax_valid", "syntax_message", "readiness_status", "issues"])
+    writer.writerow(
+        [
+            "script_id",
+            "case_id",
+            "platform",
+            "syntax_valid",
+            "syntax_message",
+            "readiness_status",
+            "issues",
+            "logic_valid",
+            "offline_simulation_passed",
+            "validation_status",
+            "defects",
+        ]
+    )
     writer.writerows(rows)
     return Response(
         output.getvalue(),
@@ -1645,6 +1674,41 @@ def import_locators(
     return {"inserted": inserted, "skipped_existing": skipped, "errors": errors}
 
 
+@router.post("/locators/reconcile-excel")
+async def reconcile_locators_excel(
+    file: UploadFile = File(...),
+    platforms: str = Query("android", description="Comma-separated platforms (android,ios)"),
+    apply: bool = Query(True),
+    update_cases_and_scripts: bool = Query(True),
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Reconcile a developer Automation ID Excel workbook (.xlsx/.xlsm) against Figma screens & DB locators."""
+    from app.services.excel_locator_reconcile import reconcile_excel_locators
+
+    fname = (file.filename or "").strip()
+    if not fname.lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(400, "Only .xlsx and .xlsm workbooks are supported")
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "Uploaded file is empty")
+    plats = tuple(p.strip().lower() for p in platforms.split(",") if p.strip().lower() in {"android", "ios"}) or ("android",)
+    result = reconcile_excel_locators(
+        db,
+        project.id,
+        file_bytes=data,
+        filename=fname,
+        platforms=plats,
+        apply=apply,
+        update_cases_and_scripts=update_cases_and_scripts,
+        actor=user.email,
+    )
+    if apply:
+        invalidate_dashboard_cache(project.id)
+    return result
+
+
 @router.post("/locators", response_model=LocatorOut)
 def create_locator(
     payload: LocatorCreate, project: Project = Depends(current_project), db: Session = Depends(get_db)
@@ -1953,11 +2017,41 @@ def _parse_ids(raw: str | None) -> list[int]:
 def scripts_validation(
     platform: str | None = None,
     ids: str | None = Query(None, description="Comma-separated script ids"),
+    simulate: bool = Query(True, description="Run offline mock-driver positive/negative simulation"),
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Static validation only (syntax + locator readiness). No device execution."""
-    return script_validation_report(db, project.id, platform=platform, script_ids=_parse_ids(ids) or None)
+    """Automatic static, semantic, traceability & offline mock-driver validation. No device execution."""
+    return script_validation_report(
+        db,
+        project.id,
+        platform=platform,
+        script_ids=_parse_ids(ids) or None,
+        simulate=simulate,
+    )
+
+
+@router.post("/scripts/fix-revalidate")
+def post_scripts_fix_revalidate(
+    payload: dict[str, Any] | None = None,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Deterministically fix syntax, semantic, or simulation-failing scripts and revalidate (preserves manual edits)."""
+    from app.services.script_validator import fix_and_revalidate_scripts
+
+    body = payload or {}
+    platform = str(body.get("platform") or "android").lower()
+    raw_ids = body.get("script_ids") or body.get("ids")
+    script_ids = [int(x) for x in raw_ids] if isinstance(raw_ids, list) and raw_ids else None
+    force_overwrite = bool(body.get("force_overwrite_manual", False))
+    return fix_and_revalidate_scripts(
+        db,
+        project.id,
+        platform=platform,
+        script_ids=script_ids,
+        force_overwrite_manual=force_overwrite,
+    )
 
 
 @router.get("/scripts/export/zip")

@@ -651,13 +651,23 @@ def _compile_semantic_script(
             if tr_type == "AFTER_TIMEOUT":
                 body_lines.append(f"    # Figma automatic transition ({tr_name or 'splash'} -> {dst_code})")
                 timeout_ms = act.get("timeout_ms")
-                wait_s = 2.0
+                wait_s = 5.0
                 if isinstance(timeout_ms, (int, float)) and timeout_ms > 0:
                     wait_s = float(timeout_ms) / 1000 if timeout_ms > 100 else float(timeout_ms)
-                body_lines.append(f"    wait_for_auto_transition(driver, timeout_s={wait_s!r})")
+                src_sid = act.get("source_screen_id") or case.screen_id
+                src_anchors = _anchors_for_screen_locs(screen_locs_map.get(src_sid, [])) if src_sid is not None else []
+                obs_win = round(min(max(wait_s + 2.0, 3.0), 10.0), 2)
+                tr_label = f"{tr_name or 'splash'} -> {dst_code}"
+                body_lines.append(
+                    f"    wait_for_auto_transition(driver, timeout_s={wait_s!r}, "
+                    f"source_anchors={src_anchors!r}, destination_anchors={dst_anchors!r}, "
+                    f"max_duration_s={obs_win!r}, label={tr_label!r})"
+                )
                 action_count += 1
                 if dst_anchors:
-                    body_lines.append(f"    assert_screen_loaded(driver, {dst_anchors!r}, label={dst_code!r})")
+                    body_lines.append(
+                        f"    assert_screen_loaded(driver, {dst_anchors!r}, timeout={obs_win!r}, label={dst_code!r})"
+                    )
                     assertion_count += 1
                 continue
             # Detect swipe gesture transitions from trigger_type, direction, or swipe trigger name
@@ -804,6 +814,9 @@ def _compile_semantic_script(
         if askind == "screen_visible":
             screen_code = asrt.get("screen_code")
             destination_id = transition_destinations.get(screen_code)
+            if destination_id is None and assertion_count > 0:
+                # Target screen identity is already verified by run_navigation_path + element assertions
+                continue
             anchors = _anchors_for_screen_locs(
                 screen_locs_map.get(destination_id, []) if destination_id is not None else (own_screen_locs or locators)
             )

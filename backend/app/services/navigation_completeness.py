@@ -629,6 +629,66 @@ def _developer_tap_for_trigger_name(
     return _result(loc_key, loc)
 
 
+_DESIGN_DURATION_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b", re.IGNORECASE)
+
+
+def _transient_screen_meta(
+    ctx: dict[str, Any], sid: int, *, explicit_transient: bool = False
+) -> dict[str, Any]:
+    """Derive transient classification and bounded observation window from approved outgoing transitions and screen metadata.
+
+    A transient screen (e.g. Splash) stays transient even when it has anchors or is the final target screen.
+    """
+    sc = ctx["screens"][sid]
+    low_name = (sc.name or "").lower()
+    low_code = (sc.screen_code or "").lower()
+    notes = getattr(sc, "design_notes", None) or ""
+    low_notes = notes.lower()
+
+    auto_timeout_s: float | None = None
+    timing_source: str | None = None
+    auto_dst_id: int | None = None
+    has_auto_outgoing = False
+    for edge in ctx["adj"].get(sid, []):
+        act = _edge_action(ctx, edge) or {}
+        if act.get("kind") == "auto":
+            has_auto_outgoing = True
+            auto_dst_id = edge.get("to_screen_id")
+            raw_ms = act.get("timeout_ms")
+            if isinstance(raw_ms, (int, float)) and raw_ms > 0:
+                auto_timeout_s = round(float(raw_ms) / 1000.0 if raw_ms > 100 else float(raw_ms), 2)
+                timing_source = edge.get("evidence") or "approved_transition"
+            break
+
+    is_splash_or_loading = (
+        "splash" in low_name
+        or "splash" in low_code
+        or "auto transition" in low_notes
+        or "auto-transition" in low_notes
+        or "after timeout" in low_notes
+    )
+    if auto_timeout_s is None and is_splash_or_loading and notes:
+        m = _DESIGN_DURATION_RE.search(notes)
+        if m:
+            val = float(m.group(1))
+            if 0.5 <= val <= 30.0:
+                auto_timeout_s = round(val, 2)
+                timing_source = "screen_design_notes"
+
+    is_transient = bool(explicit_transient or has_auto_outgoing or is_splash_or_loading)
+    observation_window_s: float | None = None
+    if is_transient:
+        base_s = auto_timeout_s if auto_timeout_s is not None else 5.0
+        observation_window_s = round(min(max(base_s + 2.0, 3.0), 8.0), 2)
+    return {
+        "is_transient": is_transient,
+        "expected_duration_s": auto_timeout_s,
+        "observation_window_s": observation_window_s,
+        "timing_source": timing_source,
+        "auto_destination_screen_id": auto_dst_id,
+    }
+
+
 def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_screen_id: int) -> list[dict[str, Any]]:
     screens = ctx["screens"]
     entry = ctx["entry"]["screen_id"]
@@ -645,19 +705,26 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
         sc = screens[sid]
         anchors = _screen_anchors(ctx, sid)
         anchor_txt = f" [{', '.join(a[2] for a in anchors)}]" if anchors else ""
-        transient_flag = bool(
-            is_transient or (not anchors and "splash" in (sc.name or "").lower())
-        )
-        return {
+        t_meta = _transient_screen_meta(ctx, sid, explicit_transient=is_transient)
+        step: dict[str, Any] = {
             "kind": "verify_screen",
             "screen_id": sid,
             "screen_name": sc.name or sc.screen_code,
             "figma_node_id": sc.figma_node_id,
             "anchors": anchors,
-            "is_transient": transient_flag,
+            "is_transient": t_meta["is_transient"],
             "text": f"Wait for and verify '{sc.name or sc.screen_code}' is displayed{anchor_txt}",
             "expected": f"'{sc.name or sc.screen_code}' is displayed",
         }
+        if t_meta["observation_window_s"] is not None:
+            step["observation_window_s"] = t_meta["observation_window_s"]
+        if t_meta["expected_duration_s"] is not None:
+            step["expected_duration_s"] = t_meta["expected_duration_s"]
+        if t_meta["timing_source"]:
+            step["timing_source"] = t_meta["timing_source"]
+        if t_meta["auto_destination_screen_id"] is not None:
+            step["auto_destination_screen_id"] = t_meta["auto_destination_screen_id"]
+        return step
 
     first_is_auto = bool(path and (_edge_action(ctx, path[0]) or {}).get("kind") == "auto")
     steps.append(_verify(entry, is_transient=first_is_auto))
@@ -687,9 +754,23 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
             text = f"On '{src_name}', {trig_lbl} (Approved DFD)"
         elif action.get("kind") == "auto":
             t_sec = action.get("timeout_ms")
-            t_hint = f" ({round(float(t_sec), 2)}s)" if isinstance(t_sec, (int, float)) and t_sec > 0 else ""
+            src_meta = _transient_screen_meta(ctx, src.id, explicit_transient=True)
+            exp_s = (
+                round(float(t_sec) / 1000.0 if float(t_sec) > 100 else float(t_sec), 2)
+                if isinstance(t_sec, (int, float)) and t_sec > 0
+                else src_meta["expected_duration_s"]
+            )
+            obs_s = round(min(max((exp_s or 5.0) + 2.0, 3.0), 10.0), 2)
+            t_hint = f" ({exp_s}s)" if exp_s is not None else ""
             src_lbl = "Approved DFD" if edge.get("evidence") == "approved_dfd" else "Figma after-timeout"
             text = f"On '{src_name}', wait for the automatic transition{t_hint} ({src_lbl})"
+            action = {
+                **action,
+                "source_anchors": _screen_anchors(ctx, src.id),
+                "destination_anchors": _screen_anchors(ctx, dst.id),
+                "expected_duration_s": exp_s,
+                "observation_window_s": obs_s,
+            }
         else:
             text = f"On '{src_name}', swipe {action.get('direction')}"
         condition = (edge.get("payload") or {}).get("condition")

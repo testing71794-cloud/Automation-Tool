@@ -1,5 +1,17 @@
 # Validation Results
 
+## Independent Validation & Offline Simulation Fix — 2026-12-10 (Antigravity)
+
+- **Confirmed defects fixed (`0` production DB writes, `0` device runs, `0` live Figma calls):**
+  - `backend/app/services/script_helpers_v2.py`: Added missing `NoSuchElementException`, `WebDriverException`, and `_is_fatal_webdriver_error` to `EXTENDED_HELPERS_MODULE`.
+  - `backend/app/services/script_validator.py`: Compiled/loaded `EXTENDED_HELPERS_MODULE` into an in-memory `support.helpers` module (`_load_helpers_module()`) inside `simulate_script_offline()`, eliminating `SIM_IMPORT_ERROR` across all scripts.
+  - `backend/app/services/script_generator.py`: Avoided redundant target-screen `assert_screen_loaded` after target element assertions.
+- **Revalidation evidence:**
+  - `pytest backend/tests -q --tb=short`: **314 passed, 1 skipped, 0 failed** (`exit code 0`, `11m36s`).
+  - Frontend `npx tsc --noEmit -p tsconfig.app.json; npm run build`: **0 errors** (`4.01s`).
+  - Project 7 `script_validation_report(db, 7, platform="android", simulate=True)`: `static_valid=120`, `logic_valid=120`, `offline_simulation_passed=116`, `validation_failed=4` (`AUTO-UI-0001`, `0002`, `0003`, `0026`, `0028` all `Design Ready` with positive & negative mock simulation passing; `AUTO-UI-0045..0048` on disk caught cleanly as `SIM_SKIP_TOUCHED_DRIVER` because their un-regenerated on-disk files call `launch_app(driver)` before `pytest.skip`).
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 lines modified**. `PRAGMA quick_check`: `ok`. `:8000/api/health` and `:5173/` HTTP `200`. Exports verified: Excel `120` rows, ZIP `120` scripts (`126` entries, `bad_crc=None`), validation CSV `447` bytes.
+
 ## Full Regression & Read-Only Verification — 2026-12-10 (Cursor handover)
 
 - **Full backend regression (`pytest backend/tests -q --tb=short`)**: **314 passed, 1 skipped, 0 failed** (exit code 0, 251.9s). All five previously open regression failures (`test_ai_service.py`, `test_batch2_coverage_approvals.py`, `test_production_hardening.py`, `test_signup_later_qa.py`, `test_standalone_figma_scope_regression.py`) are resolved and passing.

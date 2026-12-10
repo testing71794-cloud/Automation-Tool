@@ -379,12 +379,41 @@ export function ScriptsPage() {
     setBusy(true)
     setError(null)
     try {
-      const report = await api.scriptValidation({ platform })
+      const targetIds =
+        checkedIds.size > 0
+          ? [...checkedIds]
+          : search.trim() || readinessFilter || moduleFilter
+            ? filteredScripts.map((s) => s.id)
+            : undefined
+      const report = await api.scriptValidation({ platform, ids: targetIds, simulate: true })
       setValidation(report)
-      const summary = Object.entries(report.by_readiness || {})
-        .map(([k, v]) => `${k}: ${v}`)
-        .join(' · ')
-      setMessage(`Static validation of ${report.total} script(s) · ${summary} · ${report.with_issues} with issues`)
+      const vs = report.validation_summary || {}
+      setMessage(
+        `Validated ${report.total} script(s) · Static Valid: ${vs.static_valid ?? 0} · Logic Valid: ${vs.logic_valid ?? 0} · ` +
+          `Offline Sim Passed: ${vs.offline_simulation_passed ?? 0} · Design Ready: ${vs.design_ready ?? 0} · ` +
+          `Pending Dev ID: ${vs.pending_developer_id ?? 0} · Failed: ${vs.validation_failed ?? 0}`,
+      )
+      await load(platform)
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const fixAndRevalidate = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const targetIds = checkedIds.size > 0 ? [...checkedIds] : undefined
+      const res = await api.fixRevalidateScripts({ platform, script_ids: targetIds })
+      setValidation(res.report)
+      const vs = res.report?.validation_summary || {}
+      setMessage(
+        `Fix & Revalidate inspected ${res.inspected} script(s): fixed ${res.fixed_count} defective script(s) ` +
+          `(failed ${res.before_failed} → ${res.after_failed}) · Static: ${vs.static_valid ?? 0} · Logic: ${vs.logic_valid ?? 0} · ` +
+          `Offline Sim: ${vs.offline_simulation_passed ?? 0}${res.skipped_manual_edit_case_ids?.length ? ` · Manual edits preserved: ${res.skipped_manual_edit_case_ids.length}` : ''}`,
+      )
       await load(platform)
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
@@ -397,13 +426,13 @@ export function ScriptsPage() {
     if (!selected) return
     setError(null)
     try {
-      const report = await api.scriptValidation({ ids: [selected.id] })
+      const report = await api.scriptValidation({ ids: [selected.id], simulate: true })
       const item = report.items?.[0]
       setValidation(report)
       setMessage(
-        item?.issues?.length
-          ? `${selected.case_id} (${item.readiness_status}) · issues: ${item.issues.join('; ')}`
-          : `${selected.case_id} · Validation OK (${item?.readiness_status ?? selected.readiness_status})`,
+        item?.defects?.length
+          ? `${selected.case_id} (${item.validation_status}) · ${item.defects.map((d: any) => `${d.code}${d.line ? `@L${d.line}` : ''}: ${d.message}`).join('; ')}`
+          : `${selected.case_id} · ${item?.validation_status ?? selected.readiness_status} (Static OK · Logic OK · Offline Sim ${item?.offline_simulation_passed ? 'Passed' : 'Skipped'})`,
       )
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
@@ -417,6 +446,7 @@ export function ScriptsPage() {
   }
 
   const issuesById = new Map<number, string[]>((validation?.items || []).map((i: any) => [i.script_id, i.issues]))
+  const validationItemById = new Map<number, any>((validation?.items || []).map((i: any) => [i.script_id, i]))
 
   const parseSemantic = (raw?: string | null) => {
     if (!raw) return null
@@ -446,6 +476,7 @@ export function ScriptsPage() {
 
   const selectedSemantic = selected ? parseSemantic(selected.semantic_json) : null
   const selectedIssues = selected ? issuesById.get(selected.id) || [] : []
+  const selectedValItem = selected ? validationItemById.get(selected.id) || null : null
 
   return (
     <div className="space-y-6">
@@ -480,7 +511,7 @@ export function ScriptsPage() {
               <CheckCircle2 className="h-3.5 w-3.5" />
               {validation ? 'Revalidate Scripts' : 'Validate Scripts'}
             </Button>
-            <Button size="sm" variant="secondary" disabled={busy} onClick={() => generate('invalid')}>
+            <Button size="sm" variant="secondary" disabled={busy} onClick={fixAndRevalidate}>
               <RefreshCw className="h-3.5 w-3.5" />
               Fix &amp; Revalidate
             </Button>
@@ -918,6 +949,35 @@ export function ScriptsPage() {
             />
           ) : (
             <div className="space-y-4">
+              {selectedValItem && (
+                <div className="rounded-xl border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 text-xs space-y-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold">Automatic Validation:</span>
+                    <Badge className={selectedValItem.static_valid ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-red-50 text-red-700 border-red-200'}>
+                      {selectedValItem.static_valid ? 'Static Valid' : 'Static Invalid'}
+                    </Badge>
+                    <Badge className={selectedValItem.logic_valid ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-red-50 text-red-700 border-red-200'}>
+                      {selectedValItem.logic_valid ? 'Logic Valid' : 'Logic Invalid'}
+                    </Badge>
+                    <Badge className={selectedValItem.offline_simulation_passed ? 'bg-blue-50 text-blue-700 border-blue-200' : 'bg-amber-50 text-amber-700 border-amber-200'}>
+                      {selectedValItem.offline_simulation_passed ? 'Offline Simulation Passed' : 'Offline Sim Failed'}
+                    </Badge>
+                    <Badge className="bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-200">
+                      {selectedValItem.validation_status}
+                    </Badge>
+                  </div>
+                  {(selectedValItem.defects || []).length > 0 && (
+                    <ul className="space-y-1 text-[11px] text-amber-900 dark:text-amber-200">
+                      {(selectedValItem.defects || []).map((d: any, idx: number) => (
+                        <li key={idx}>
+                          <span className="font-mono font-semibold">{d.code}{d.line ? ` (L${d.line})` : ''}:</span> {d.message}
+                          {d.recommendation ? <span className="text-muted"> — {d.recommendation}</span> : null}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
               {/* Explicit Blocker & Semantic Info */}
               {(selectedSemantic?.blocked || selectedIssues.length > 0 || !selected.syntax_valid) && (
                 <div className="rounded-xl border border-amber-300 bg-amber-50/70 dark:border-amber-800 dark:bg-amber-950/30 p-3.5 text-xs space-y-1.5">

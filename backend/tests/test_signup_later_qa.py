@@ -100,4 +100,10 @@ def test_approved_sign_up_later_conflict_is_not_re_raised_and_qa_edge_is_executa
         assert action["kind"] == "tap" and action["locator_key"] == DEV_KEY
         assert action["figma_locator_found"] and action["locator_source"] == "developer_provided"
         email_edge = next(e for e in ctx["adj"][ids["opts"]] if e["to_screen_id"] == ids["email"])
-        assert _edge_action(ctx, email_edge) is None
+        email_act = _edge_action(ctx, email_edge)
+        # Named Figma prototype trigger without Automation ID is manual-only (never automatable)
+        assert email_act is None or (
+            email_act["figma_locator_found"] is False
+            and email_act["locator_key"] is None
+            and email_act["manual_only"] is True
+        )

@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -802,6 +803,132 @@ def reconcile_automation_ids_with_workbook(
     annotated_expected = sum(1 for r in screen_rows if r["expected_count"] > 0)
     annotated_fetched = sum(1 for r in screen_rows if r["fetched_count"] > 0)
 
+    # Evidence-supported component-equivalence proposals (e.g., MS_07C -> ON_06C) and unannotated gap diagnostics.
+    # Never marked as figma_authoritative; developer confirmation remains mandatory.
+    from app.models import Element
+
+    elements_by_sid: dict[int, list[Element]] = defaultdict(list)
+    for el in db.scalars(select(Element).where(Element.project_id == project_id)).all():
+        if el.screen_id is not None:
+            elements_by_sid[int(el.screen_id)].append(el)
+
+    def _norm_title_tokens(txt: str | None) -> set[str]:
+        s = re.sub(r"^[A-Z]{2,5}_\d{1,3}[A-Z]?[_\s-]+", "", (txt or "").strip())
+        s = re.sub(r"\([^)]*\)", " ", s)
+        noise = {"sense", "modified", "copy", "new", "final", "screen", "page", "state"}
+        return {t for t in re.findall(r"[a-z0-9]+", s.lower()) if t not in noise and (len(t) > 1 or t.isdigit())}
+
+    proposed_mappings: list[dict[str, Any]] = []
+    gap_diagnostics: list[dict[str, Any]] = []
+
+    unannotated_screens = [s for s in screens if not fetched_by_screen_id.get(s.id)]
+    for row in screen_rows:
+        if row["status"] == "screen_missing_in_figma" and row["missing_ids"]:
+            src_tokens = _norm_title_tokens(row["screen_name"])
+            best_sc: Screen | None = None
+            best_score = 0
+            for cand in unannotated_screens:
+                cand_tokens = _norm_title_tokens(cand.name)
+                overlap = len(src_tokens & cand_tokens)
+                if overlap >= 2 and overlap > best_score:
+                    best_score = overlap
+                    best_sc = cand
+            if best_sc is not None:
+                cand_els = elements_by_sid.get(best_sc.id, [])
+                for m in row["missing_ids"]:
+                    m_toks = _norm_title_tokens(m.get("element_name") or m.get("automation_id"))
+                    matched_el = None
+                    best_el_score = 0
+                    for el in cand_els:
+                        el_toks = _norm_title_tokens(f"{el.name or ''} {el.expected_copy or ''}")
+                        sc_el = len(m_toks & el_toks)
+                        if sc_el > best_el_score:
+                            best_el_score = sc_el
+                            matched_el = el
+                    proposed_mappings.append(
+                        {
+                            "source_excel_screen": row["screen_name"],
+                            "target_screen_id": best_sc.id,
+                            "target_screen_code": best_sc.screen_code,
+                            "target_screen_name": best_sc.name,
+                            "target_screen_node_id": best_sc.figma_node_id,
+                            "proposed_automation_id": m["automation_id"],
+                            "excel_element_name": m.get("element_name") or "",
+                            "matched_figma_element_node_id": matched_el.figma_component_node if matched_el else None,
+                            "matched_figma_element_name": (matched_el.name if matched_el else None),
+                            "platform": platform,
+                            "provenance_status": "proposed_from_component_equivalence",
+                            "figma_authoritative": False,
+                            "developer_status": "pending_developer_confirmation",
+                            "evidence": f"Component/title equivalence ({best_score} shared tokens) between '{row['screen_name']}' and unannotated '{best_sc.name}'",
+                        }
+                    )
+
+        # Investigate missing annotations on matched screens (e.g. onboarding_link_terms / Privacy Policy trigger)
+        if row["screen_id"] is not None and row["missing_ids"]:
+            sc_els = elements_by_sid.get(int(row["screen_id"]), [])
+            for m in row["missing_ids"]:
+                aid = m["automation_id"]
+                m_toks = _norm_title_tokens(f"{m.get('element_name') or ''} {aid}")
+                cand_el = next(
+                    (
+                        el
+                        for el in sc_els
+                        if (
+                            ("terms" in aid.lower() or "privacy" in aid.lower())
+                            and any(
+                                w in f"{el.name or ''} {el.expected_copy or ''}".lower()
+                                for w in ("terms", "privacy", "disclaimer")
+                            )
+                        )
+                        or len(m_toks & _norm_title_tokens(f"{el.name or ''} {el.expected_copy or ''}")) >= 2
+                    ),
+                    None,
+                )
+                gap_diagnostics.append(
+                    {
+                        "kind": "missing_figma_annotation",
+                        "screen_id": row["screen_id"],
+                        "screen_code": row["screen_code"],
+                        "screen_name": row["screen_name"],
+                        "automation_id": aid,
+                        "candidate_figma_element_node_id": cand_el.figma_component_node if cand_el else None,
+                        "candidate_figma_element_name": cand_el.name if cand_el else None,
+                        "candidate_expected_copy": (cand_el.expected_copy or "")[:160] if cand_el else None,
+                        "platform": platform,
+                        "provenance_status": "missing_in_figma",
+                        "figma_authoritative": False,
+                        "developer_status": "pending_developer_confirmation",
+                    }
+                )
+
+        # Investigate unannotated screens with 0 Excel entries & 0 Figma annotations (e.g. ON_02G Privacy Policy)
+        if row["status"] == "unannotated_no_entries" and row["screen_id"] is not None:
+            sc_els = elements_by_sid.get(int(row["screen_id"]), [])
+            anchor_el = next(
+                (
+                    el
+                    for el in sc_els
+                    if any(w in f"{el.name or ''} {el.expected_copy or ''}".lower() for w in ("privacy", "title", "header"))
+                ),
+                sc_els[0] if sc_els else None,
+            )
+            gap_diagnostics.append(
+                {
+                    "kind": "unannotated_destination_screen",
+                    "screen_id": row["screen_id"],
+                    "screen_code": row["screen_code"],
+                    "screen_name": row["screen_name"],
+                    "screen_node_id": row["figma_node_id"],
+                    "candidate_anchor_node_id": anchor_el.figma_component_node if anchor_el else None,
+                    "candidate_anchor_name": anchor_el.name if anchor_el else None,
+                    "platform": platform,
+                    "provenance_status": "unannotated_in_figma_and_excel",
+                    "figma_authoritative": False,
+                    "developer_status": "pending_developer_id_implementation",
+                }
+            )
+
     return {
         "project_id": project_id,
         "platform": platform,
@@ -818,15 +945,19 @@ def reconcile_automation_ids_with_workbook(
             "same_screen_duplicate_count": total_same_screen_dups,
             "legitimate_reused_id_count": len(reused_ids),
             "unlinked_locator_count": len(unlinked_locators),
-            "exact_match_screens": sum(1 for r in screen_rows if r["status"] == "exact_match"),
+            "exact_match_screens": sum(r["status"] == "exact_match" for r in screen_rows),
             "discrepancy_screens": sum(
                 1 for r in screen_rows if r["status"] not in {"exact_match", "unannotated_no_entries"}
             ),
+            "proposed_mapping_count": len(proposed_mappings),
+            "gap_diagnostic_count": len(gap_diagnostics),
         },
         "flow_totals": [
             {"flow_name": fname, **counts} for fname, counts in flow_totals.items()
         ],
         "reused_ids": reused_ids,
+        "proposed_mappings": proposed_mappings,
+        "gap_diagnostics": gap_diagnostics,
         "screens": screen_rows,
     }
 

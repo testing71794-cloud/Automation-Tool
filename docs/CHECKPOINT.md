@@ -4,6 +4,18 @@
 
 [Project 7 Android developer handoff](PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md) records the three proposed locator mappings and includes a ready-to-send developer note. The eight affected cases remain blocked pending developer confirmation.
 
+## Independent Validation & Offline Simulation Fix — 2026-12-10 (Antigravity)
+
+- **Confirmed defects fixed (`0` production DB writes, `0` device runs, `0` live Figma calls):**
+  1. `backend/app/services/script_helpers_v2.py`: Added missing `NoSuchElementException`, `WebDriverException`, and `_is_fatal_webdriver_error` inside `EXTENDED_HELPERS_MODULE` so `_probe_any_anchor_visible()` never raises `NameError` at runtime or during offline simulation.
+  2. `backend/app/services/script_validator.py`: Fixed `simulate_script_offline()` (`_load_helpers_module()`) to compile and load `EXTENDED_HELPERS_MODULE` as `support.helpers` instead of passing the wrapper module `script_helpers_v2` (which previously caused `SIM_IMPORT_ERROR: cannot import name 'assert_enabled'` on all 120 scripts).
+  3. `backend/app/services/script_generator.py`: Suppressed redundant target-screen `assert_screen_loaded` emission when element assertions are already present on the target screen.
+- **Revalidation results:**
+  - **Full backend regression (`pytest backend/tests -q --tb=short`)**: **314 passed, 1 skipped, 0 failed** (`exit code 0`, `11m36s`).
+  - **Frontend build (`npx tsc --noEmit -p tsconfig.app.json; npm run build`)**: **0 errors** (`4.01s`).
+  - **Project 7 (`Test demo New Sprocket Live`) offline script validation (`script_validation_report`, `simulate=True`)**: `120` static/logic valid (`AUTO-UI-0001`, `0002`, `0003`, `0026`, `0028` all pass positive & negative mock-driver checks as `Design Ready`); `116/120` `offline_simulation_passed`; `4` stale on-disk scripts (`AUTO-UI-0045..0048`) flagged honestly with `SIM_SKIP_TOUCHED_DRIVER` because they predate the `script_generator.py` `if not is_blocked:` fix and still call `launch_app(driver)` before `pytest.skip(...)`.
+  - **DB / API / Exports / Engine**: `PRAGMA quick_check: ok`; protected engine (`executor.py`, `session.py`, `nav.py`, `devices.py`) **0 diff**; `:8000/api/health` and `:5173/` both HTTP `200`; `178` Android locators (`173 figma_extract` + `5 developer_provided`); Dashboard `120` cases / `120` scripts / `30` screens / `76` nav_flows; Readiness `overall_status=ready`; exports `export_test_cases_excel` (`200`, `120` rows), `write_scripts_zip` (`120` scripts / `126` entries / `bad_crc=None`), and `download_script_report` (`200`, `447` bytes).
+
 ## Full regression & handover verification — 2026-12-10 (Cursor)
 
 - **Backend regression**: `pytest backend/tests -q --tb=short` — **314 passed, 1 skipped, 0 failed** (0 remaining regressions).
@@ -355,3 +367,12 @@ Regenerated 120 approved Android scripts in an isolated SQLite copy and publishe
   - `GET /api/test-cases/export/excel` (`test_case_export.py`, `TestCasesPage.tsx`): added **Download Test Cases (.xlsx)** button supporting all, filtered, or selected cases, ordered by DFD sequence with `Test Data`, `Execution Steps`, `Expected Result`, `DFD Sequence`, `Sequence Source`, and `Automation Readiness`.
   - `GET /api/scripts/export/zip` (`portal_reports.py`, `ScriptsPage.tsx`): upgraded to a complete runnable Appium Python/Pytest ZIP (`android/tests/test_*.py`, `conftest.py`, `support/helpers.py`, `pytest.ini`, `requirements.txt`, `README.md`) with selected/filtered/all support; verified `pytest --collect-only` collects 120/120 tests from extracted ZIP.
 - **Validation**: `npx tsc --noEmit` (0 errors); 14/14 P7 API endpoints 200 OK; targeted pytest (`test_batch4`, `test_batch5`, `test_design_time_pipeline`) 6/6 passed; `test_tc_seq_001.py` 10/10 passed.
+
+## 2026-12-10 Excel Developer Locator Reconciliation (2026-12-10T22:32:49+05:30)
+- Added generic project-scoped Excel reconciliation service `backend/app/services/excel_locator_reconcile.py` + `POST /api/locators/reconcile-excel` (`routes.py`, `permissions.py`) + unit test `backend/tests/test_excel_locator_reconcile.py`.
+- Reconciled Project 7 against `Sprocket_Automation_IDs (2).xlsm` (178 mappings, 56 unique IDs, 29 screens):
+  - **173** existing `figma_authoritative` locators matched and preserved untouched (including all 7 on `ON_02F_Sign Up - Show Password`).
+  - **5** missing locators inserted as `developer_provided` (never marked `figma_authoritative`): 4 on `ON_06C_Onboarding Step 2 (Sense)` via alias resolution from `MS_07C_Onboarding Step 2 Modified` (`onboarding_step_2_title`, `onboarding_step_2_description`, `onboarding_progress_indicator`, `onboarding_swipe_hint`) and 1 on `ON_06E_Onboarding Step 4 (Sense)` (`onboarding_link_terms`).
+  - **0** conflicting, **0** unresolved; post-reconciliation re-validation: **178/178 matched**.
+- `ON_02G_Privacy Policy` (`AUTO-UI-0045`–`0048`) has 0 IDs in Excel and remains **Pending Developer ID Implementation** (no IDs invented).
+- Regenerated 112 affected Android scripts; all **120** cases remain `approved`; `pytest --collect-only` collected **120/120 tests** (`112` Design Ready / Pending Runtime Validation, `4` Ready for Execution via `developer_provided` on `ON_06C`, `4` Pending Developer ID Implementation on `ON_02G`).

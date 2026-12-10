@@ -1407,12 +1407,19 @@ export const api = {
   },
   updateScript: (id: number, content: string) =>
     request(`/api/scripts/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) }),
-  scriptValidation: (params: { platform?: string; ids?: number[] } = {}) => {
+  scriptValidation: (params: { platform?: string; ids?: number[]; simulate?: boolean } = {}) => {
     const q = new URLSearchParams()
     if (params.platform) q.set('platform', params.platform)
     if (params.ids?.length) q.set('ids', params.ids.join(','))
+    if (params.simulate !== undefined) q.set('simulate', String(params.simulate))
     return request<any>(`/api/scripts/validation?${q}`)
   },
+  fixRevalidateScripts: (body: { platform?: string; script_ids?: number[]; force_overwrite_manual?: boolean }) =>
+    request<any>('/api/scripts/fix-revalidate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
   importLocators: (items: any[]) =>
     request<{ inserted: number; skipped_existing: string[]; errors: string[] }>('/api/locators/import', {
       method: 'POST',

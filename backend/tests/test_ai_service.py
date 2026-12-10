@@ -444,7 +444,7 @@ def test_ai_buttons_disabled_message_when_not_configured():
     client = _client()
     r = client.post(f"/api/ai/analyse?project_id={pid}", json={"action": "explain_issue", "title": "x", "details": "y"}).json()
     assert r["resolved_by"] == "manual_qa" and r["ai"]["status"] == "not_configured"
-    assert r["availability"]["available"] is False and "Cursor API key" in r["availability"]["reason"]
+    assert r["availability"]["available"] is False and "Gemini API key" in r["availability"]["reason"]
 
 
 def _questions(pid: int, n: int) -> list[int]:

@@ -100,9 +100,14 @@ def script_issues(db: Session, script: GeneratedScript) -> tuple[str, list[str]]
 
 
 def script_validation_report(
-    db: Session, project_id: int, platform: str | None = None, script_ids: list[int] | None = None
+    db: Session,
+    project_id: int,
+    platform: str | None = None,
+    script_ids: list[int] | None = None,
+    *,
+    simulate: bool = True,
 ) -> dict[str, Any]:
-    from app.services.script_generator import _hash_text, _script_metadata, _validate_syntax
+    from app.services.script_validator import validate_script_full
 
     query = select(GeneratedScript).where(GeneratedScript.project_id == project_id)
     if platform:
@@ -111,40 +116,53 @@ def script_validation_report(
         query = query.where(GeneratedScript.id.in_(script_ids))
     items: list[dict[str, Any]] = []
     counts: dict[str, int] = {s.value: 0 for s in ScriptReadinessStatus}
+    val_summary = {
+        "static_valid": 0,
+        "logic_valid": 0,
+        "offline_simulation_passed": 0,
+        "design_ready": 0,
+        "pending_developer_id": 0,
+        "pending_runtime_validation": 0,
+        "runtime_verified": 0,
+        "validation_failed": 0,
+    }
     for row in db.scalars(query.order_by(GeneratedScript.case_id)).all():
         readiness, issues = script_issues(db, row)
-        try:
-            content = Path(row.file_path).read_text(encoding="utf-8")
-            syntax_valid, syntax_message = _validate_syntax(content)
-            if _hash_text(content) != row.content_hash or _script_metadata(row).get("manual_edit"):
-                issues.append("Manual edits detected. Review the changed logic and correct syntax in the editor.")
-            for check in _script_metadata(row).get("manual_checks") or []:
-                issues.append(f"Manual verification: {check}")
-        except (OSError, UnicodeError):
-            syntax_valid, syntax_message = False, "Script file could not be read as UTF-8"
-        if not syntax_valid:
-            detail = f"Syntax invalid: {syntax_message}"
-            if detail not in issues:
-                issues.append(detail)
-        counts[readiness] = counts.get(readiness, 0) + 1
-        items.append(
-            {
-                "script_id": row.id,
-                "case_id": row.case_id,
-                "platform": row.platform,
-                "syntax_valid": syntax_valid,
-                "syntax_message": syntax_message,
-                "readiness_status": readiness,
-                "issues": issues,
-            }
+        item = validate_script_full(
+            db,
+            row,
+            readiness_status=readiness,
+            static_issues=issues,
+            simulate=simulate,
         )
+        eff_readiness = item["readiness_status"]
+        counts[eff_readiness] = counts.get(eff_readiness, 0) + 1
+        if item["static_valid"]:
+            val_summary["static_valid"] += 1
+        if item["logic_valid"]:
+            val_summary["logic_valid"] += 1
+        if item["offline_simulation_passed"]:
+            val_summary["offline_simulation_passed"] += 1
+        vs = item["validation_status"]
+        if vs == "Design Ready":
+            val_summary["design_ready"] += 1
+        elif vs == "Pending Developer ID Implementation":
+            val_summary["pending_developer_id"] += 1
+        elif vs == "Runtime Verified":
+            val_summary["runtime_verified"] += 1
+        elif vs == "Validation Failed":
+            val_summary["validation_failed"] += 1
+        if item["pending_runtime_validation"]:
+            val_summary["pending_runtime_validation"] += 1
+        items.append(item)
     return {
         "project_id": project_id,
         "total": len(items),
         "by_readiness": counts,
+        "validation_summary": val_summary,
         "with_issues": sum(1 for i in items if i["issues"]),
         "items": items,
-        "source": "sqlite:generated_scripts,locators,execution_results",
+        "source": "sqlite:generated_scripts,locators,execution_results,offline_validator",
     }
 
 

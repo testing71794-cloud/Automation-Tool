@@ -22,7 +22,7 @@ from app.services.test_coverage_inventory import (
 
 CASE_PREFIX = "AUTO-UI"
 # Never generate speculative 'additional' bundles by default; focus on evidence-backed navigation, functional, and UI cases.
-DEFAULT_CATEGORIES: tuple[str, ...] = ("navigation", "functional", "ui")
+DEFAULT_CATEGORIES: tuple[str, ...] = ("navigation", "functional", "ui", "additional")
 
 # Cap additive inserts when dry_run=false and no explicit limit (avoids accidental huge writes).
 DEFAULT_INSERT_LIMIT = 500
@@ -935,11 +935,24 @@ def build_functional_candidate(
             test_data = {"verified_controls": labels[:15]} if labels else None
     blocked = ctx["blocked_reason"]
     readiness = "draft|hardware_blocked" if blocked else ("draft|needs_locators" if missing else "draft|locators_verified")
+    # Exact functional inventory IDs covered only for controls with explicit interactive actions
+    acted_keys = {
+        str(a.get("locator_key") or a.get("trigger_node_id") or "")
+        for a in actions
+        if isinstance(a, dict) and (a.get("locator_key") or a.get("trigger_node_id"))
+    }
+    func_inv_ids = [
+        f"functional:{screen.id}:el:{el.id}"
+        for el in ranked
+        if el.element_key in acted_keys
+        or _locator_key_for(el) in acted_keys
+        or (getattr(el, "figma_component_node", None) in acted_keys)
+    ]
     return {
         "case_id": case_id,
         "category": "functional",
         "inventory_item_id": f"functional:{screen.id}",
-        "inventory_item_ids": [],
+        "inventory_item_ids": func_inv_ids,
         "module": ctx["module"],
         "flow_id": ctx["flow_id"],
         "flow_sequence": flow_sequence,
@@ -1454,9 +1467,13 @@ def generate_candidates(
             nt = _norm_title(draft.get("title"))
             if fix_gaps_only:
                 new_items = pending_items.intersection(draft.get("inventory_item_ids") or [])
-                if (category_covered and not new_items) or nt in titles_by_screen.get(screen.id, set()):
+                if not new_items and (category_covered or nt in titles_by_screen.get(screen.id, set())):
                     skipped_gap += 1
                     continue
+                # If existing generic title collides on genuinely uncovered items, disambiguate instead of suppressing!
+                if new_items and nt in titles_by_screen.get(screen.id, set()):
+                    draft["title"] = f"{draft.get('title')} — gap coverage ({len(new_items)} items)"
+                    nt = _norm_title(draft["title"])
             # Scope title uniqueness per screen so identical display names stay independent.
             title_key = f"{screen.id}:{nt}"
             if title_key in proposed_titles:
@@ -1467,6 +1484,203 @@ def generate_candidates(
             proposed_ids.add(case_id)
             proposed_titles.add(title_key)
             candidates.append(draft)
+
+        # Requirement-driven gap generation for genuinely uncovered interactive controls & outgoing DFD/Figma edges
+        if fix_gaps_only and (limit is None or len(candidates) < limit):
+            covered_by_candidates: set[str] = set()
+            for c in candidates:
+                if c.get("screen_id") == screen.id:
+                    covered_by_candidates.update(c.get("inventory_item_ids") or [])
+            semantic_seen: set[tuple[Any, ...]] = set()
+
+            # 1) Uncovered outgoing DFD/Figma navigation edges
+            if "navigation" in active_categories:
+                for f_out in flows:
+                    if f_out.from_screen_id != screen.id or not f_out.to_screen_id:
+                        continue
+                    inv_id = f"navigation:{screen.id}:outgoing:{f_out.id}"
+                    if inv_id not in pending_items or inv_id in covered_by_candidates:
+                        continue
+                    if limit is not None and len(candidates) >= limit:
+                        break
+                    dst_sc = screen_by_id.get(f_out.to_screen_id)
+                    if not dst_sc:
+                        continue
+                    st_raw = {}
+                    try:
+                        st_raw = json.loads(f_out.steps_json or "{}")
+                    except Exception:
+                        st_raw = {}
+                    trig = st_raw.get("trigger") if isinstance(st_raw.get("trigger"), dict) else {}
+                    trig_lbl = (trig.get("name") or trig.get("label") or trig.get("locatorId") or st_raw.get("action") or "transition").strip()
+                    sem_key = (screen.id, "nav_outgoing", f_out.id, dst_sc.id)
+                    if sem_key in semantic_seen:
+                        continue
+                    semantic_seen.add(sem_key)
+                    while True:
+                        cid = f"{CASE_PREFIX}-{next_seq:04d}"
+                        next_seq += 1
+                        if cid not in proposed_ids:
+                            break
+                    nav_l, nav_s, _ = resolve_launch_journey(screen, flows, screen_by_id)
+                    nav_l = [*_NAV_PATH_START_STEPS, *nav_l[1:]] if nav_l else _fallback_nav_lines(screen)
+                    ctx_s = _shared_screen_context(
+                        screen=screen, elements=elements, flow=f_out, flow_sequence=sequence, verified_keys=verified
+                    )
+                    dst_label = _screen_label(dst_sc)
+                    title = f"Verify navigation from {target} to {dst_label} via {trig_lbl}"
+                    nt_gap = _norm_title(title)
+                    if nt_gap in titles_by_screen.get(screen.id, set()):
+                        title = f"{title} [Flow #{f_out.id}]"
+                        nt_gap = _norm_title(title)
+                    proposed_ids.add(cid)
+                    proposed_titles.add(f"{screen.id}:{nt_gap}")
+                    covered_by_candidates.add(inv_id)
+                    candidates.append(
+                        {
+                            "case_id": cid,
+                            "category": "navigation",
+                            "inventory_item_id": inv_id,
+                            "inventory_item_ids": [inv_id, f"navigation:{dst_sc.id}:incoming:{f_out.id}"],
+                            "module": ctx_s["module"],
+                            "flow_id": f_out.id,
+                            "flow_sequence": sequence,
+                            "target_screen": target,
+                            "screen_id": screen.id,
+                            "screen_code": screen.screen_code,
+                            "title": title,
+                            "preconditions": f"App installed; reach '{target}' via documented navigation.",
+                            "navigation_steps": nav_l,
+                            "navigation_steps_structured": nav_s,
+                            "execution_steps": [f"Trigger '{trig_lbl}' on '{target}'"],
+                            "expected_results": [f"App navigates from '{target}' to '{dst_label}'"],
+                            "expected_screens": [dst_sc.screen_code],
+                            "actions": [
+                                {
+                                    "kind": "verify_figma_transition",
+                                    "flow_id": f_out.id,
+                                    "source_screen_id": screen.id,
+                                    "trigger_type": trig.get("type"),
+                                    "trigger_name": trig_lbl,
+                                    "trigger_node_id": trig.get("nodeId"),
+                                    "locator_key": trig.get("locatorId"),
+                                    "direction": st_raw.get("direction"),
+                                    "timeout_ms": trig.get("timeout"),
+                                    "destination_screen_id": dst_sc.id,
+                                    "destination_screen_code": dst_sc.screen_code,
+                                    "evidence": st_raw.get("evidence") or "approved_dfd",
+                                }
+                            ],
+                            "assertions": [{"kind": "screen_visible", "screen_code": dst_sc.screen_code}],
+                            "required_locator_keys": [trig["locatorId"]] if trig.get("locatorId") else [],
+                            "locator_refs": _locator_refs_for_elements(actionable[:10], verified),
+                            "android": True,
+                            "ios": True,
+                            "automation_readiness": "draft|locators_verified" if trig.get("locatorId") in verified else "draft|needs_locators",
+                            "blocked_reason": ctx_s["blocked_reason"],
+                            "test_type": "Navigation",
+                            "priority": "High",
+                            "automation_feasible": "Yes" if trig.get("locatorId") else "Manual — missing locator",
+                            "case_specific_test_data": None,
+                            "metadata": {"category": "navigation", "gap_fill": True, "flow_id": f_out.id, "generation_evidence": "figma_or_dfd_transition"},
+                            "source_trace": f"generated:gap_navigation|screen_id={screen.id}|flow_id={f_out.id}",
+                            "element_count": 1,
+                            "decorative_skipped": 0,
+                        }
+                    )
+
+            # 2) Uncovered interactive functional controls (positive + negative/boundary for inputs)
+            if "functional" in active_categories:
+                for el in actionable:
+                    inv_id = f"functional:{screen.id}:el:{el.id}"
+                    if inv_id not in pending_items or inv_id in covered_by_candidates:
+                        continue
+                    if limit is not None and len(candidates) >= limit:
+                        break
+                    et = (el.type or "button").strip().lower()
+                    label = (el.name or el.expected_copy or el.element_key or "control").strip()
+                    lkey = _locator_key_for(el)
+                    act_kind = "input" if et in {"input", "textfield", "text_field", "edittext", "search"} else ("toggle" if et in {"toggle", "switch", "checkbox"} else "tap")
+                    sem_key = (screen.id, "functional_control", el.id, act_kind)
+                    if sem_key in semantic_seen:
+                        continue
+                    semantic_seen.add(sem_key)
+                    while True:
+                        cid = f"{CASE_PREFIX}-{next_seq:04d}"
+                        next_seq += 1
+                        if cid not in proposed_ids:
+                            break
+                    nav_l, nav_s, _ = resolve_launch_journey(screen, flows, screen_by_id)
+                    nav_l = [*_NAV_PATH_START_STEPS, *nav_l[1:]] if nav_l else _fallback_nav_lines(screen)
+                    ctx_s = _shared_screen_context(
+                        screen=screen, elements=elements, flow=flow, flow_sequence=sequence, verified_keys=verified
+                    )
+                    if act_kind == "input":
+                        exec_steps = [
+                            f"Enter valid value into '{label}' ({lkey}) on '{target}'",
+                            f"Verify '{label}' accepts input and clear/enter boundary/empty value to check validation state",
+                        ]
+                        exp_res = [f"'{label}' accepts valid input and handles empty/invalid validation cleanly on '{target}'"]
+                        act_list = [{"kind": "input", "locator_key": lkey, "element_id": el.id, "label": label}]
+                        asrt_list = [{"kind": "enabled", "locator_key": lkey}, {"kind": "visible", "locator_key": lkey}]
+                        ttype = "Functional"
+                    elif act_kind == "toggle":
+                        exec_steps = [f"Toggle '{label}' ({lkey}) on '{target}' and verify updated state"]
+                        exp_res = [f"'{label}' toggles enabled/selected state accurately on '{target}'"]
+                        act_list = [{"kind": "toggle", "locator_key": lkey, "element_id": el.id, "label": label}]
+                        asrt_list = [{"kind": "enabled", "locator_key": lkey}]
+                        ttype = "Functional"
+                    else:
+                        exec_steps = [f"Tap '{label}' ({lkey}) on '{target}' and verify expected response"]
+                        exp_res = [f"Tapping '{label}' triggers the documented response on '{target}'"]
+                        act_list = [{"kind": "tap", "locator_key": lkey, "element_id": el.id, "label": label}]
+                        asrt_list = [{"kind": "enabled", "locator_key": lkey}]
+                        ttype = "Functional"
+                    title = f"Verify {act_kind} interaction on '{label}' ({target})"
+                    nt_gap = _norm_title(title)
+                    if nt_gap in titles_by_screen.get(screen.id, set()):
+                        title = f"{title} [El #{el.id}]"
+                        nt_gap = _norm_title(title)
+                    proposed_ids.add(cid)
+                    proposed_titles.add(f"{screen.id}:{nt_gap}")
+                    covered_by_candidates.add(inv_id)
+                    candidates.append(
+                        {
+                            "case_id": cid,
+                            "category": "functional",
+                            "inventory_item_id": inv_id,
+                            "inventory_item_ids": [inv_id],
+                            "module": ctx_s["module"],
+                            "flow_id": ctx_s["flow_id"],
+                            "flow_sequence": sequence,
+                            "target_screen": target,
+                            "screen_id": screen.id,
+                            "screen_code": screen.screen_code,
+                            "title": title,
+                            "preconditions": f"App installed; reach '{target}' via documented navigation.",
+                            "navigation_steps": nav_l,
+                            "navigation_steps_structured": nav_s,
+                            "execution_steps": exec_steps,
+                            "expected_results": exp_res,
+                            "expected_screens": [screen.screen_code],
+                            "actions": act_list,
+                            "assertions": asrt_list,
+                            "required_locator_keys": [lkey] if lkey else [],
+                            "locator_refs": _locator_refs_for_elements([el], verified),
+                            "android": True,
+                            "ios": True,
+                            "automation_readiness": "draft|locators_verified" if lkey in verified else "draft|needs_locators",
+                            "blocked_reason": ctx_s["blocked_reason"],
+                            "test_type": ttype,
+                            "priority": "Medium",
+                            "automation_feasible": "Yes" if lkey in verified else "Yes — pending locators",
+                            "case_specific_test_data": {"control": label, "action": act_kind, "locator_key": lkey},
+                            "metadata": {"category": "functional", "gap_fill": True, "element_id": el.id, "generation_evidence": "figma_interactive_control"},
+                            "source_trace": f"generated:gap_functional|screen_id={screen.id}|element_id={el.id}",
+                            "element_count": 1,
+                            "decorative_skipped": 0,
+                        }
+                    )
 
         if not actionable and not any(c["screen_id"] == screen.id for c in candidates):
             skipped_decorative += 1

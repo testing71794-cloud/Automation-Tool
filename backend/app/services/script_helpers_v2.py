@@ -12,7 +12,12 @@ import time
 from typing import Any
 
 from appium.webdriver.common.appiumby import AppiumBy
-from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import (
+    NoSuchElementException,
+    StaleElementReferenceException,
+    TimeoutException,
+    WebDriverException,
+)
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -113,8 +118,9 @@ def assert_android_editable(driver, strategy: str, value: str, timeout: float = 
 def assert_text_contains(driver, strategy: str, value: str, expected: str, timeout: float = 20, label: str = ""):
     el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
     actual = (el.text or el.get_attribute("contentDescription") or el.get_attribute("name") or "").strip()
-    assert expected and expected in actual, (
-        f"Text mismatch for {label or value}: expected '{expected}', actual '{actual}'"
+    expected_clean = (expected or "").strip()
+    assert expected_clean and actual and expected_clean in actual, (
+        f"Text mismatch for {label or value}: expected '{expected_clean}', actual '{actual}'"
     )
     return actual
 
@@ -201,11 +207,106 @@ def press_back(driver):
     time.sleep(0.3)
 
 
-def assert_screen_loaded(driver, anchors: list[tuple[str, str, str]], timeout: float = 20, label: str = ""):
+def _capture_transient_evidence(driver, label: str) -> dict[str, Any]:
+    """Capture immediate lightweight evidence (timestamp + screenshot if supported) for transient screens."""
+    entry: dict[str, Any] = {"label": label or "transient", "captured_at": time.monotonic(), "screenshot": None}
+    artifact_dir = os.getenv("MAP_ARTIFACT_DIR")
+    if artifact_dir:
+        try:
+            safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (label or "transient"))[:48]
+            out_path = os.path.join(artifact_dir, f"transient_{safe}_{int(time.time() * 1000)}.png")
+            save_fn = getattr(driver, "save_screenshot", None)
+            if callable(save_fn) and save_fn(out_path):
+                entry["screenshot"] = out_path
+        except Exception:
+            pass
+    elif callable(getattr(driver, "get_screenshot_as_png", None)):
+        try:
+            png = driver.get_screenshot_as_png()
+            entry["screenshot_bytes"] = len(png) if png else 0
+        except Exception:
+            pass
+    try:
+        log = getattr(driver, "_map_transient_evidence", None)
+        if not isinstance(log, list):
+            log = []
+            setattr(driver, "_map_transient_evidence", log)
+        log.append(entry)
+    except Exception:
+        pass
+    return entry
+
+
+def _is_fatal_webdriver_error(exc: Exception) -> bool:
+    txt = str(exc or "").lower()
+    return any(
+        tok in txt
+        for tok in (
+            "invalid session id",
+            "instrumentation process is not running",
+            "cannot be proxied to uiautomator2",
+            "socket hang up",
+            "connection refused",
+        )
+    )
+
+
+def _probe_any_anchor_visible(driver, anchors: list[tuple[str, str, str]]) -> bool:
+    """Fast non-blocking check whether any supplied anchor is currently visible."""
+    seen: set[tuple[str, str]] = set()
+    for strategy, value, _key in anchors[:3]:
+        pair = (strategy, value)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        for cand_strategy in _candidate_strategies(driver, strategy, value):
+            locator = by(cand_strategy, value)
+            try:
+                finder = getattr(driver, "find_elements", None)
+                if callable(finder):
+                    elems = finder(*locator)
+                    for el in elems or []:
+                        if getattr(el, "is_displayed", lambda: True)():
+                            return True
+                else:
+                    el = driver.find_element(*locator)
+                    if el is not None and getattr(el, "is_displayed", lambda: True)():
+                        return True
+            except (NoSuchElementException, StaleElementReferenceException):
+                continue
+            except WebDriverException as exc:
+                if _is_fatal_webdriver_error(exc):
+                    raise
+                continue
+    return False
+
+
+def assert_screen_loaded(
+    driver,
+    anchors: list[tuple[str, str, str]],
+    timeout: float = 20,
+    label: str = "",
+    *,
+    is_transient: bool = False,
+    observation_window_s: float | None = None,
+):
     if not anchors:
         raise AssertionError(f"No screen anchors supplied for {label or 'screen'}")
-    for strategy, value, key in anchors[:3]:
-        assert_visible(driver, strategy, value, timeout=timeout, label=key)
+    eff_timeout = float(timeout)
+    if is_transient or observation_window_s is not None:
+        eff_timeout = min(eff_timeout, max(1.0, float(observation_window_s or 6.0)), 8.0)
+    deduped: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for strategy, value, key in anchors:
+        pair = (strategy, value)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        deduped.append((strategy, value, key))
+    for strategy, value, key in deduped[:3]:
+        assert_visible(driver, strategy, value, timeout=eff_timeout, label=key)
+    if is_transient:
+        _capture_transient_evidence(driver, label or "transient_screen")
 
 
 def assert_no_unintended_navigation(
@@ -248,11 +349,72 @@ def configure_android_locator_settings(driver):
         pass
 
 
-def wait_for_auto_transition(driver, timeout_s: float = 2.0, *, tolerance_s: float = 1.0):
-    """Wait for an automatic DFD/Figma AFTER_TIMEOUT transition (e.g. 5s splash screen)
-    with requirement-based tolerance, rather than hardcoded per-app sleeps."""
-    wait_total = max(0.2, min(float(timeout_s or 2.0) + max(0.0, float(tolerance_s)), 30.0))
-    time.sleep(wait_total)
+def wait_for_auto_transition(
+    driver,
+    timeout_s: float = 2.0,
+    *,
+    tolerance_s: float = 1.0,
+    source_anchors: list[tuple[str, str, str]] | None = None,
+    destination_anchors: list[tuple[str, str, str]] | None = None,
+    min_duration_s: float | None = None,
+    max_duration_s: float | None = None,
+    label: str = "",
+    poll_interval_s: float = 0.15,
+) -> dict[str, Any]:
+    """Wait for an automatic DFD/Figma AFTER_TIMEOUT transition (e.g. 5s splash screen).
+
+    When source/destination anchors are provided, polls for source disappearance and
+    destination appearance within a bounded observation window and verifies elapsed time.
+    """
+    start_ts = time.monotonic()
+    src_list = [tuple(a) for a in (source_anchors or [])]
+    dst_list = [tuple(a) for a in (destination_anchors or [])]
+    _capture_transient_evidence(driver, f"{label or 'auto_transition'}_start")
+
+    if not src_list and not dst_list:
+        wait_total = max(0.2, min(float(timeout_s or 2.0) + max(0.0, float(tolerance_s)), 10.0))
+        time.sleep(wait_total)
+        elapsed = round(time.monotonic() - start_ts, 3)
+        return {
+            "transitioned": True,
+            "elapsed_s": elapsed,
+            "source_disappeared": None,
+            "destination_appeared": None,
+        }
+
+    eff_max = (
+        max(0.5, float(max_duration_s))
+        if max_duration_s is not None
+        else max(1.0, min(float(timeout_s or 5.0) + max(0.0, float(tolerance_s)), 15.0))
+    )
+    deadline = start_ts + eff_max
+    src_gone = not src_list
+    dst_visible = not dst_list
+    while True:
+        src_gone = (not src_list) or (not _probe_any_anchor_visible(driver, src_list))
+        dst_visible = (not dst_list) or _probe_any_anchor_visible(driver, dst_list)
+        if src_gone and dst_visible:
+            elapsed = round(time.monotonic() - start_ts, 3)
+            _capture_transient_evidence(driver, f"{label or 'auto_transition'}_done")
+            if min_duration_s is not None and elapsed + max(0.0, float(tolerance_s)) < float(min_duration_s):
+                raise AssertionError(
+                    f"Auto-transition '{label or 'transient'}' completed too early ({elapsed}s < {min_duration_s}s)"
+                )
+            return {
+                "transitioned": True,
+                "elapsed_s": elapsed,
+                "source_disappeared": src_gone,
+                "destination_appeared": dst_visible,
+            }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            elapsed = round(time.monotonic() - start_ts, 3)
+            _capture_transient_evidence(driver, f"{label or 'auto_transition'}_timeout")
+            raise AssertionError(
+                f"Auto-transition '{label or 'transient'}' did not complete within {eff_max}s "
+                f"(elapsed={elapsed}s, source_disappeared={src_gone}, destination_appeared={dst_visible})"
+            )
+        time.sleep(min(max(0.05, float(poll_interval_s)), remaining))
 
 
 def launch_app(driver):
@@ -359,10 +521,20 @@ def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state
             launch_app(driver)
         elif kind == "verify_screen":
             anchors = [tuple(a) for a in step.get("anchors") or []]
-            if not anchors and step.get("is_transient"):
-                wait_for_auto_transition(driver, timeout_s=1.0, tolerance_s=0.0)
+            is_trans = bool(step.get("is_transient"))
+            obs_win = step.get("observation_window_s")
+            if not anchors and is_trans:
+                _capture_transient_evidence(driver, step.get("screen_name", "transient"))
+                wait_for_auto_transition(driver, timeout_s=min(float(obs_win or 1.0), 1.0), tolerance_s=0.0)
             else:
-                assert_screen_loaded(driver, anchors, label=step.get("screen_name", ""))
+                assert_screen_loaded(
+                    driver,
+                    anchors,
+                    timeout=float(obs_win) if (is_trans and obs_win) else (6.0 if is_trans else 20.0),
+                    label=step.get("screen_name", ""),
+                    is_transient=is_trans,
+                    observation_window_s=float(obs_win) if obs_win is not None else None,
+                )
         elif kind == "tap":
             tap(driver, step["strategy"], step["value"], label=step.get("locator_key", ""))
         elif kind == "input":
@@ -371,12 +543,22 @@ def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state
             swipe_direction(driver, direction=step["direction"])
         elif kind == "auto":
             t_ms = step.get("timeout_ms")
-            wait_s = (
-                (float(t_ms) / 1000.0)
-                if isinstance(t_ms, (int, float)) and t_ms > 100
-                else (float(t_ms) if isinstance(t_ms, (int, float)) and t_ms > 0 else 1.5)
+            exp_s = step.get("expected_duration_s")
+            if isinstance(exp_s, (int, float)) and exp_s > 0:
+                wait_s = float(exp_s)
+            elif isinstance(t_ms, (int, float)) and t_ms > 0:
+                wait_s = (float(t_ms) / 1000.0) if t_ms > 100 else float(t_ms)
+            else:
+                wait_s = 5.0
+            wait_for_auto_transition(
+                driver,
+                timeout_s=wait_s,
+                tolerance_s=1.5,
+                source_anchors=step.get("source_anchors"),
+                destination_anchors=step.get("destination_anchors"),
+                max_duration_s=step.get("observation_window_s"),
+                label=step.get("text", "auto_transition"),
             )
-            wait_for_auto_transition(driver, timeout_s=wait_s, tolerance_s=0.5)
         elif kind == "back":
             press_back(driver)
         else:

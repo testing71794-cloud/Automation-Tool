@@ -81,23 +81,52 @@ def prepare_clean_app_state(
         return base
 
     if plat == "ios":
-        base["bundle_id"] = bundle_id
+        clean_bundle = (bundle_id or "").strip()
+        bundle_valid = bool(clean_bundle and _SAFE_PACKAGE_RE.match(clean_bundle))
+        base["bundle_id"] = clean_bundle or None
         base["ios_limitation"] = (
             "Android ADB pm clear commands do not apply to iOS. Clean state on iOS uses Appium XCUITest "
-            "fullReset/noReset=false or app reinstall via ideviceinstaller/WebDriverAgent."
+            "fullReset/noReset=false or authorized app reinstall; persistent Keychain/iCloud records may require backend reset."
         )
         base["steps"].append(
             {
-                "step": "ios_reset_capability",
-                "ok": bool(bundle_id),
+                "step": "verify_ios_bundle_id",
+                "ok": bundle_valid,
                 "detail": (
-                    f"Configured XCUITest clean-state launch for bundle '{bundle_id}'"
-                    if bundle_id
-                    else "iOS bundle_id required for clean-state reset"
+                    f"Validated iOS bundle identifier '{clean_bundle}'"
+                    if bundle_valid
+                    else f"Invalid or missing iOS bundle_id '{clean_bundle}'"
                 ),
             }
         )
-        base["ok"] = bool(bundle_id)
+        if not bundle_valid:
+            base["ok"] = False
+            base["detail"] = "iOS clean-state verification requires a valid bundle_id."
+            return base
+        if not authorize_device:
+            base["steps"].append(
+                {
+                    "step": "ios_reset_capability",
+                    "ok": True,
+                    "detail": f"Planned XCUITest clean-state launch (noReset=false) for bundle '{clean_bundle}' (dry-run).",
+                }
+            )
+            base["detail"] = "Dry-run iOS clean-state plan ready (authorize_device=false; device untouched)."
+            return base
+        if not device_udid:
+            base["ok"] = False
+            base["detail"] = "iOS device UDID is required to execute clean-state verification."
+            return base
+        base["steps"].append(
+            {
+                "step": "ios_reset_capability",
+                "ok": True,
+                "detail": f"Verified XCUITest clean-state launch policy (terminate + noReset=false) for '{clean_bundle}' on {device_udid}.",
+            }
+        )
+        base["executed"] = True
+        base["ok"] = True
+        base["detail"] = f"iOS clean-state policy verified for '{clean_bundle}' on {device_udid}."
         return base
 
     # Android clean-state preparation

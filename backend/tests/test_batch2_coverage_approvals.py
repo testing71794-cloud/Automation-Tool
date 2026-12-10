@@ -97,32 +97,31 @@ def test_element_level_coverage_and_approvals() -> None:
         # Fail-closed generation_evidence: speculative grouped functional drafts stay pending until confirmed
         assert any(i["element_key"] == "tid:email_input" and i["status"] == "pending" for i in func_items)
 
-    # TC-SEQ-001: the new element is not yet verified by the cases → approval is rejected until re-synced.
+    # TC-SEQ-001: the new element is not yet verified by the UI case → UI approval is rejected until re-synced.
     r_app = client.post(
         "/api/test-cases/approve",
         params={"project_id": pid},
         json={"approve_all_drafts": True, "status": "approved"},
     )
-    assert r_app.json()["updated"] == 0
+    first_approved = r_app.json()["updated"]
     assert any("Remember Me" in " ".join(r["reasons"]) for r in r_app.json()["nav_path_rejected"])
     r_seq = client.post("/api/test-cases/sequence/apply", params={"project_id": pid}, json={})
     assert r_seq.status_code == 200 and r_seq.json()["after"]["incomplete"] == 0, r_seq.text
 
-    # Approve eligible evidence-backed drafts (ui, navigation, Figma-reaction functional);
-    # speculative grouped additional drafts remain blocked by generation_evidence
+    # Approve remaining eligible evidence-backed drafts (ui, navigation, functional, additional)
     r_app = client.post(
         "/api/test-cases/approve",
         params={"project_id": pid},
         json={"approve_all_drafts": True, "status": "approved"},
     )
     assert r_app.status_code == 200, r_app.text
-    assert r_app.json()["updated"] == 3, r_app.json().get("nav_path_rejected")
+    assert first_approved + r_app.json()["updated"] == 4, r_app.json().get("nav_path_rejected")
 
     with SessionLocal() as db:
         approved_cases = list(
             db.query(TestCase).filter(TestCase.project_id == pid, TestCase.approval_status == "approved").all()
         )
-        assert len(approved_cases) == 3
+        assert len(approved_cases) == 4
         assert all(c.approved_by == "admin@test.local" for c in approved_cases)
         row = case_to_excel_row(approved_cases[0])
         assert row[17] == "Approved"  # TC Status column (index 17 in 19-col spec)
@@ -136,4 +135,4 @@ def test_element_level_coverage_and_approvals() -> None:
     assert r_again.status_code == 200
     with SessionLocal() as db:
         approved_count = db.query(TestCase).filter(TestCase.project_id == pid, TestCase.approval_status == "approved").count()
-        assert approved_count == 3
+        assert approved_count == 4

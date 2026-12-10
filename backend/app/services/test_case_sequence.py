@@ -103,10 +103,21 @@ def build_sequence_context(db: Session, project_id: int, *, platform: str = "and
     ctx["dfd_seq_by_edge"] = dfd_seq_by_edge
     ctx["dfd_seq_by_pair"] = dfd_seq_by_pair
     ui_screens: set[int] = set()
+    ui_screens_complete: set[int] = set()
     for tc in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all():
         if tc.screen_id is not None and (tc.approval_status or "") != "rejected" and case_rank(tc) == 0:
             ui_screens.add(tc.screen_id)
+            exp = element_manifest(ctx, tc.screen_id)
+            if (tc.approval_status or "").lower() == "approved" or not exp:
+                ui_screens_complete.add(tc.screen_id)
+            else:
+                td = _loads(tc.test_data, {})
+                have = td.get("tc_seq_element_verification") if isinstance(td.get("tc_seq_element_verification"), list) else []
+                have_ids = {m.get("element_id") for m in have if isinstance(m, dict)}
+                if all(m["element_id"] in have_ids for m in exp):
+                    ui_screens_complete.add(tc.screen_id)
     ctx["ui_case_screens"] = ui_screens
+    ctx["ui_case_screens_complete"] = ui_screens_complete
     ctx["sequence"] = resolve_sequence(ctx)
     return ctx
 
@@ -455,7 +466,7 @@ def validate_sequence_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any
     result["element_total"] = len(expected)
     result["elements_blocked_for_automation"] = sum(1 for m in expected if m["automation"] not in AUTOMATABLE)
     is_ui_case = case_rank(case) == 0
-    has_suite_ui_case = sid in (ctx.get("ui_case_screens") or set())
+    has_suite_ui_case = sid in (ctx.get("ui_case_screens_complete") or set())
     require_full_elements = is_ui_case or not has_suite_ui_case
     result["element_coverage_scope"] = "per_case_full_screen" if require_full_elements else "suite_level_ui_case"
     if expected and require_full_elements:

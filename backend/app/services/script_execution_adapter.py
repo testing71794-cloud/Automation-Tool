@@ -687,8 +687,20 @@ def _default_pytest_runner(
                 if not clean["ok"] or not clean["executed"]:
                     raise RuntimeError(clean.get("detail") or "Android pre-session clean state could not be verified")
                 env["MAP_PRE_SESSION_CLEAN_STATE"] = "1"
+            else:
+                env["MAP_REUSE_VERIFIED_STATE"] = "1"
         else:
             cmd.append(f"--wda-local-port={slot.port}")
+            if not preserve_state:
+                clean = prepare_clean_app_state(
+                    platform="ios", device_udid=device_udid, bundle_id=bundle_id, authorize_device=True,
+                )
+                (junit_path.parent / "clean-state.json").write_text(json.dumps(clean, indent=2), encoding="utf-8")
+                if not clean["ok"] or not clean["executed"]:
+                    raise RuntimeError(clean.get("detail") or "iOS pre-session clean state could not be verified")
+                env["MAP_PRE_SESSION_CLEAN_STATE"] = "1"
+            else:
+                env["MAP_REUSE_VERIFIED_STATE"] = "1"
         proc = subprocess.run(
             cmd,
             cwd=str(script_path.parent.parent),
@@ -854,6 +866,7 @@ def start_script_adapter_execution(
         eff_bundle,
         runner or partial(_default_pytest_runner, preserve_state=strategy == "preserve_state"),
         runner is None,
+        strategy,
     )
     if run_async:
         t = threading.Thread(
@@ -888,14 +901,19 @@ def _execute_adapter_run(
     bundle_id: str | None,
     runner: Callable[..., tuple[int, str, str]],
     collect_device_artifacts: bool = False,
+    reset_strategy: str = "clean_run_start",
     *,
     external_db: Session | None = None,
 ) -> None:
+    import inspect
+
+    from app.services.clean_state_lifecycle import prepare_clean_app_state
     from app.services.execution_recovery import (
         CAT_LOCATOR_NOT_FOUND,
         CAT_NAVIGATION_FAILURE,
         classify_execution_failure,
         collect_independent_adb_artifacts,
+        run_with_automatic_recovery,
     )
 
     own_session = external_db is None
@@ -956,6 +974,18 @@ def _execute_adapter_run(
                 error_infra=error_infra,
             )
 
+            # Inspect whether the supplied runner accepts `preserve_state` kwarg
+            try:
+                _runner_sig = inspect.signature(runner)
+                _runner_accepts_preserve = "preserve_state" in _runner_sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _runner_sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                _runner_accepts_preserve = False
+
+            last_screen_id: int | None = None
+            last_case_passed = False
+
             for item in plan["executable"]:
                 db.refresh(execution)
                 if execution.cancel_requested:
@@ -969,51 +999,144 @@ def _execute_adapter_run(
                 r = results_by_case.get(cid)
                 if not r:
                     continue
+                tc = db.scalar(
+                    select(TestCase).where(
+                        TestCase.project_id == execution.project_id, TestCase.case_id == cid
+                    )
+                )
                 r.started_at = _utcnow()
                 case_dir = run_dir / cid
                 case_dir.mkdir(parents=True, exist_ok=True)
                 junit_path = case_dir / "junit.xml"
-                t0 = time.monotonic()
-                rc = None
-                diagnostics: dict[str, Any] = {}
-                try:
-                    junit_path.unlink(missing_ok=True)
-                    rc, stdout, stderr = runner(
-                        Path(item["file_path"]),
-                        junit_path,
-                        platform=execution.platform,
-                        appium_url=appium_url,
-                        device_udid=execution.device_udid,
-                        app_package=app_package,
-                        app_activity=app_activity,
-                        app_build_path=app_build_path,
-                        bundle_id=bundle_id,
+
+                # Retain verified state within compatible dependent journeys; reset independent/state-changing scenarios
+                case_type_l = ((tc.test_type if tc else "") or "").lower()
+                is_non_state_changing = case_type_l in {"ui verification", "screen verification", "ui"}
+                can_retain_journey_state = bool(
+                    reset_strategy == "preserve_state"
+                    or (
+                        reset_strategy == "clean_per_journey"
+                        and last_case_passed
+                        and tc is not None
+                        and tc.screen_id is not None
+                        and tc.screen_id == last_screen_id
+                        and is_non_state_changing
                     )
-                    (case_dir / "pytest.log").write_text(
-                        f"EXIT={rc}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n",
-                        encoding="utf-8",
-                    )
-                    status, fkind, msg, j_dur = _parse_junit_case(junit_path)
-                    if rc != 0 and status == "passed":
-                        status, fkind, msg = "error", "infra", f"Pytest exited with code {rc} despite passing JUnit entries"
-                    dur = j_dur or round(time.monotonic() - t0, 3)
-                except Exception as exc:  # noqa: BLE001
-                    status, fkind, msg, dur = "error", "infra", str(exc)[:2000], round(time.monotonic() - t0, 3)
-                if status in {"failed", "error"}:
-                    classification = classify_execution_failure(msg, rc)
-                    category = classification["category"]
-                    if classification["is_infrastructure_failure"]:
-                        status, fkind = "error", category
-                    elif status == "failed" and category in {CAT_LOCATOR_NOT_FOUND, CAT_NAVIGATION_FAILURE}:
-                        fkind = category
+                )
+
+                def _exec_attempt(attempt_idx: int) -> dict[str, Any]:
+                    t0 = time.monotonic()
+                    use_preserve = can_retain_journey_state and attempt_idx == 0
+                    rc_local: int | None = None
+                    try:
+                        junit_path.unlink(missing_ok=True)
+                        run_kwargs: dict[str, Any] = {
+                            "platform": execution.platform,
+                            "appium_url": appium_url,
+                            "device_udid": execution.device_udid,
+                            "app_package": app_package,
+                            "app_activity": app_activity,
+                            "app_build_path": app_build_path,
+                            "bundle_id": bundle_id,
+                        }
+                        if _runner_accepts_preserve and runner is _default_pytest_runner:
+                            run_kwargs["preserve_state"] = use_preserve
+                        elif _runner_accepts_preserve and use_preserve:
+                            run_kwargs["preserve_state"] = True
+                        rc_local, stdout, stderr = runner(Path(item["file_path"]), junit_path, **run_kwargs)
+                        (case_dir / f"pytest_attempt_{attempt_idx}.log").write_text(
+                            f"EXIT={rc_local}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n",
+                            encoding="utf-8",
+                        )
+                        (case_dir / "pytest.log").write_text(
+                            f"EXIT={rc_local}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n",
+                            encoding="utf-8",
+                        )
+                        st_l, fk_l, msg_l, j_dur = _parse_junit_case(junit_path)
+                        if rc_local != 0 and st_l == "passed":
+                            st_l, fk_l, msg_l = (
+                                "error",
+                                "infra",
+                                f"Pytest exited with code {rc_local} despite passing JUnit entries",
+                            )
+                        dur_l = j_dur or round(time.monotonic() - t0, 3)
+                    except Exception as exc:  # noqa: BLE001
+                        st_l, fk_l, msg_l, dur_l = "error", "infra", str(exc)[:2000], round(time.monotonic() - t0, 3)
+                    return {
+                        "status": st_l,
+                        "failure_kind": fk_l,
+                        "error": msg_l,
+                        "exit_code": rc_local,
+                        "duration_s": dur_l,
+                    }
+
+                def _capture_attempt_artifacts(attempt_idx: int, attempt_res: dict[str, Any]) -> dict[str, Any]:
                     if collect_device_artifacts and execution.platform == "android" and execution.device_udid:
                         try:
-                            diagnostics = collect_independent_adb_artifacts(
-                                udid=execution.device_udid, artifact_dir=case_dir, case_id=f"case-{r.id}",
+                            return collect_independent_adb_artifacts(
+                                udid=execution.device_udid,
+                                artifact_dir=case_dir,
+                                case_id=f"case-{r.id}-a{attempt_idx}",
+                                failure_category=(attempt_res.get("failure_kind") or "error"),
                             )
                         except OSError as exc:
-                            diagnostics = {"errors": [str(exc)]}
-                        r.screenshot_path = diagnostics.get("screenshot_path")
+                            return {"errors": [str(exc)]}
+                    return {}
+
+                def _recover_attempt(next_attempt: int) -> bool:
+                    _append_log(run_id, f"[RECOVERY] {cid}: attempting bounded clean-state recovery #{next_attempt}")
+                    if collect_device_artifacts and execution.device_udid:
+                        try:
+                            clean_r = prepare_clean_app_state(
+                                platform=execution.platform,
+                                device_udid=execution.device_udid,
+                                app_package=app_package,
+                                bundle_id=bundle_id,
+                                authorize_device=True,
+                            )
+                            return bool(clean_r.get("ok"))
+                        except Exception:
+                            return False
+                    return True
+
+                recovery = run_with_automatic_recovery(
+                    execute_fn=_exec_attempt,
+                    capture_artifacts_fn=_capture_attempt_artifacts,
+                    recover_device_fn=_recover_attempt,
+                    case_title=(tc.title if tc else cid) or cid,
+                    case_steps=(tc.steps if tc else "") or "",
+                    max_recovery_attempts=2,
+                )
+                last_attempt = recovery["attempts"][-1]
+                dur = round(sum(float(a.get("duration_s") or 0.0) for a in recovery["attempts"]), 3)
+                diagnostics = (recovery.get("artifacts") or [{}])[-1] if recovery.get("artifacts") else {}
+                if isinstance(diagnostics, dict) and diagnostics.get("screenshot_path"):
+                    r.screenshot_path = diagnostics.get("screenshot_path")
+
+                final_res = recovery["final_result"]
+                if final_res == "passed":
+                    status = "passed"
+                    fkind = None
+                    msg = last_attempt.get("error") or ""
+                elif final_res == "blocked_non_idempotent":
+                    status = "blocked"
+                    fkind = "non_idempotent_retry_blocked"
+                    msg = recovery.get("replay_safety_reason") or last_attempt.get("error") or "Blocked non-idempotent retry"
+                elif final_res == "error_infra":
+                    status = "error"
+                    fkind = recovery.get("failure_category") or "recovery_exhausted"
+                    msg = last_attempt.get("error") or "Infrastructure recovery exhausted"
+                else:
+                    raw_st = (last_attempt.get("status") or "failed").lower()
+                    if raw_st == "skipped":
+                        status = "skipped"
+                        fkind = last_attempt.get("failure_kind")
+                        msg = last_attempt.get("error") or ""
+                    else:
+                        status = "failed"
+                        cat = recovery.get("failure_category")
+                        fkind = cat if cat in {CAT_LOCATOR_NOT_FOUND, CAT_NAVIGATION_FAILURE} else (last_attempt.get("failure_kind") or cat)
+                        msg = last_attempt.get("error") or ""
 
                 r.status = status
                 r.failure_kind = fkind
@@ -1028,17 +1151,15 @@ def _execute_adapter_run(
                             "status": status,
                             "duration_s": dur,
                             "detail": msg,
+                            "recovery_attempts": recovery.get("recovery_attempts", 0),
+                            "failure_category": recovery.get("failure_category"),
                             "diagnostics": diagnostics,
                         }
                     ],
                     ensure_ascii=False,
                 )
-                # Update TestCase status on DB
-                tc = db.scalar(
-                    select(TestCase).where(
-                        TestCase.project_id == execution.project_id, TestCase.case_id == cid
-                    )
-                )
+                last_case_passed = status == "passed"
+                last_screen_id = tc.screen_id if (tc is not None and status == "passed") else None
                 if tc:
                     if execution.platform == "android":
                         tc.android_status = status
@@ -1364,17 +1485,29 @@ def start_unified_execution(
     if changed_cfg:
         db.commit()
 
-    # Dispatch simultaneous per-device execution runs
+    # Dispatch simultaneous per-device execution runs (supports matrix or sharded parallel worker partitioning)
+    from app.services.appium_session_manager import partition_cases_for_parallel_workers
+
     dispatch_targets: list[str | None] = list(target_devices) if target_devices else [None]
+    eff_parallel_mode = "sharded" if (len(target_devices) > 1 and str(reset_strategy or "").lower() == "sharded") else "matrix"
+    clean_udids = [d for d in dispatch_targets if d]
+    partitions = (
+        partition_cases_for_parallel_workers(handoff["eligible_case_ids"], clean_udids, mode=eff_parallel_mode)
+        if clean_udids
+        else {}
+    )
     batch_id = f"batch-{uuid.uuid4().hex[:10]}" if len(dispatch_targets) > 1 else None
     runs: list[dict[str, Any]] = []
     for tgt in dispatch_targets:
         dev_appium = (appium_urls_by_device or {}).get(tgt or "") or eff_appium
+        device_cases = partitions.get(tgt, handoff["eligible_case_ids"]) if tgt else handoff["eligible_case_ids"]
+        if not device_cases:
+            continue
         started_run = start_script_adapter_execution(
             db,
             project_id=project_id,
             platform=platform,
-            case_ids=handoff["eligible_case_ids"],
+            case_ids=device_cases,
             device_udid=tgt,
             appium_url=dev_appium,
             app_package=eff_package,
@@ -1395,6 +1528,7 @@ def start_unified_execution(
                 "device_udid": tgt,
                 "appium_url": dev_appium,
                 "status": started_run["status"],
+                "assigned_cases": len(device_cases),
             }
         )
 

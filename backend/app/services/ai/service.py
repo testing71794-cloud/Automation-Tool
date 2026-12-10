@@ -142,12 +142,13 @@ def _sanitize(msg: str, secrets: Iterable[str]) -> str:
 
 
 def _providers(db: Session) -> tuple[CursorProvider, GeminiProvider | None, list[str]]:
-    cursor_key, _ = config_store.provider_key(db, "cursor")
+    """Enforce Gemini-only live portal AI routing (never invoke Cursor SDK during live runtime)."""
     gemini_key, gemini_src = config_store.provider_key(db, "gemini")
     cfg = config_store.get_config(db)
-    cursor = CursorProvider(cursor_key, timeout_s=settings.cursor_timeout_s)
+    # Cursor provider disabled in live factory so the portal runs strictly Gemini-only
+    cursor = CursorProvider(None, timeout_s=settings.cursor_timeout_s)
     gemini = GeminiProvider(gemini_key, key_source=gemini_src) if cfg["gemini_fallback_enabled"] and gemini_key else None
-    return cursor, gemini, [k for k in (cursor_key, gemini_key) if k]
+    return cursor, gemini, [k for k in (gemini_key,) if k]
 
 
 # Test hook: replace provider construction (mock Cursor / Gemini) without touching real SDKs.

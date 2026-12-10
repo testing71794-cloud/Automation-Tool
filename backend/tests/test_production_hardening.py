@@ -84,12 +84,18 @@ def test_stale_worker_not_reported_as_available():
 
 
 def test_connectivity_uses_single_snapshot(monkeypatch):
-    monkeypatch.setattr(unified_connectivity,"device_connectivity_summary",lambda **kw:{
-        "adb":{"available":True},"android":{"devices":[{"udid":"X","status":"connected","platform":"android"}]},
-        "ios":{},"appium":{"android":{"reachable":False,"detail":"unreachable"}}
-    })
-    monkeypatch.setattr(unified_connectivity,"list_android_devices",lambda **kw: (_ for _ in ()).throw(AssertionError("duplicate ADB enumeration")))
-    monkeypatch.setattr(unified_connectivity,"list_workers",lambda db: [])
-    result=unified_connectivity.get_unified_connectivity(None)
+    from types import SimpleNamespace
+    calls = {"list_android": 0}
+    def _single_list(**kw):
+        calls["list_android"] += 1
+        assert calls["list_android"] == 1, "duplicate ADB enumeration"
+        return [SimpleNamespace(udid="X", status="connected", platform="android", name="Pixel", model="Pixel", os_version="14", locked_by=None, app_installed=True)]
+    monkeypatch.setattr(unified_connectivity, "adb_available", lambda: True)
+    monkeypatch.setattr(unified_connectivity, "_devices_run", lambda cmd: SimpleNamespace(stdout="Android Debug Bridge version 1.0.41"))
+    monkeypatch.setattr(unified_connectivity, "_probe_appium_fast", lambda url, timeout=2.0: {"reachable": False, "ready": False, "detail": "unreachable"})
+    monkeypatch.setattr(unified_connectivity, "list_android_devices", _single_list)
+    monkeypatch.setattr(unified_connectivity, "list_workers", lambda db: [])
+    result = unified_connectivity.get_unified_connectivity(None)
+    assert calls["list_android"] == 1
     assert result["device_counts"]["connected"] == 1
     assert result["execution_mode"]["local_ready"] is False

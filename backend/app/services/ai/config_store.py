@@ -127,8 +127,10 @@ def public_config(db: Session) -> dict[str, Any]:
     gemini_key, gemini_src = provider_key(db, "gemini")
     return {
         **cfg,
+        "active_provider": "gemini",
+        "gemini_only": True,
         "module_labels": AI_MODULES,
-        "cursor": {"configured": bool(cursor_key), "key_masked": mask_secret(cursor_key), "key_source": cursor_src},
+        "cursor": {"configured": bool(cursor_key), "key_masked": mask_secret(cursor_key), "key_source": cursor_src, "deprecated": True},
         "gemini": {
             "configured": bool(gemini_key),
             "key_masked": mask_secret(gemini_key),
@@ -140,7 +142,7 @@ def public_config(db: Session) -> dict[str, Any]:
 
 
 def module_availability(db: Session, module: str) -> dict[str, Any]:
-    """Whether contextual AI buttons for a module should be enabled, with a clear reason."""
+    """Whether contextual AI buttons for a module should be enabled, with a clear reason (Gemini-only runtime)."""
     cfg = get_config(db)
     cursor_ok = bool(provider_key(db, "cursor")[0])
     gemini_ok = cfg["gemini_fallback_enabled"] and bool(provider_key(db, "gemini")[0])
@@ -150,11 +152,18 @@ def module_availability(db: Session, module: str) -> dict[str, Any]:
         return {"module": module, "available": False, "reason": "AI is disabled in Settings → AI Configuration"}
     if not cfg["modules"].get(module, True):
         return {"module": module, "available": False, "reason": f"AI is disabled for '{AI_MODULES[module]}'"}
-    if not cursor_ok and not gemini_ok:
-        return {"module": module, "available": False,
-                "reason": "No AI provider configured — configure a Gemini API key in Settings → AI Configuration (Cursor integration is optional)."}
-    return {"module": module, "available": True, "reason": None,
-            "providers": [p for p, ok in (("cursor", cursor_ok), ("gemini", gemini_ok)) if ok]}
+    if not gemini_ok and not cursor_ok:
+        return {
+            "module": module,
+            "available": False,
+            "reason": "No AI provider configured — configure a Gemini API key in Settings → AI Configuration.",
+        }
+    return {
+        "module": module,
+        "available": True,
+        "reason": None,
+        "providers": [p for p, ok in (("gemini", gemini_ok), ("cursor", cursor_ok)) if ok],
+    }
 
 
 PROCESSING_PRIORITY = [
@@ -162,7 +171,6 @@ PROCESSING_PRIORITY = [
     {"rank": 2, "source": "approved_kb", "label": "Approved knowledge base rules"},
     {"rank": 3, "source": "figma_dfd", "label": "Figma + approved DFD"},
     {"rank": 4, "source": "previous_qa", "label": "Previous approved QA answers"},
-    {"rank": 5, "source": "cursor_ai", "label": "Cursor AI (primary)"},
-    {"rank": 6, "source": "gemini_ai", "label": "Gemini (optional fallback)"},
-    {"rank": 7, "source": "manual_qa", "label": "Manual QA clarification"},
+    {"rank": 5, "source": "gemini_ai", "label": "Gemini AI (portal runtime provider)"},
+    {"rank": 6, "source": "manual_qa", "label": "Manual QA clarification"},
 ]
