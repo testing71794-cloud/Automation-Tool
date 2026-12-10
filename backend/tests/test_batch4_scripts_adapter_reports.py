@@ -1,18 +1,20 @@
 """Batch 4 tests: Semantic Appium script generation, blocked steps, execution adapter & rich reports."""
 from __future__ import annotations
 
+import ast
 import json
+import runpy
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from app.database import Base, SessionLocal, engine, init_db
 from app.main import create_app
-from app.models import Execution, Locator, QAClarification, Screen, TestCase as TestCaseRow
+from app.models import Element, Execution, Locator, QAClarification, Screen, TestCase as TestCaseRow
 from app.services.navigation_completeness import LAUNCH_SCREEN_QUESTION_KEY
 from app.services.projects import create_project
 from app.services.script_execution_adapter import retry_failed_execution, start_script_adapter_execution
-from app.services.script_generator import generate_script_for_case, read_script_content
+from app.services.script_generator import _legacy_assertion_bindings, generate_script_for_case, read_script_content, update_script_content
 from app.services.script_readiness import ScriptReadinessStatus, compute_script_readiness
 from tests.conftest import login_test_client
 
@@ -21,6 +23,29 @@ def setup_module() -> None:
     assert "portal_test.db" in str(engine.url), "Tests must never run against data/portal.db"
     Base.metadata.drop_all(bind=engine)
     init_db()
+
+
+def test_legacy_locator_bindings_require_unique_figma_evidence():
+    elements = [
+        Element(name="Form Field", element_key=key, figma_component_node=node)
+        for key, node in [("email", "2:1"), ("password", "2:2")]
+    ]
+    locators = [
+        Locator(element_key=element.element_key, value=element.element_key, strategy="ID",
+                figma_element_node_id=element.figma_component_node, source="figma_extract",
+                provenance_status="figma_authoritative")
+        for element in elements
+    ]
+    checks = [{"kind": "editable", "figma_element_label": "form_field"}] * 2
+    bound, issues = _legacy_assertion_bindings(checks, elements, locators, None)
+    assert [v[0].value for v in bound.values()] == ["email", "password"]
+    assert not issues
+    bound, issues = _legacy_assertion_bindings(checks[:1], elements, locators, None)
+    assert not bound and issues[0][0]
+    assert "email (2:1)" in issues[0][1] and "password (2:2)" in issues[0][1]
+    locators[1].provenance_status = "stale_figma_changed"
+    bound, issues = _legacy_assertion_bindings(checks, elements, locators, None)
+    assert list(bound) == [0] and issues[1] == (False, "Form Field (Figma node 2:2)")
 
 
 def _confirm_launch_screen(db, pid: int, screen_id: int) -> None:
@@ -65,7 +90,7 @@ def _fake_junit_runner_factory(outcomes: dict[str, str]):
     return _runner
 
 
-def test_semantic_script_generation_and_blocked_detection() -> None:
+def test_semantic_script_generation_and_blocked_detection(monkeypatch) -> None:
     with SessionLocal() as db:
         project = create_project(db, name="Batch4 Scripts", activate=True)
         pid = project.id
@@ -170,12 +195,42 @@ def test_semantic_script_generation_and_blocked_detection() -> None:
         assert "assert_enabled(driver, 'ACCESSIBILITY_ID', 'tid:login_btn'" in code_ok
         assert "onboarding_title_txt" not in code_ok
         assert compute_script_readiness(db, s_ok) == ScriptReadinessStatus.READY_FOR_EXECUTION
+        from unittest.mock import Mock
+
+        import pytest
+
+        monkeypatch.syspath_prepend(str(Path(s_ok.file_path).parent.parent))
+        module = runpy.run_path(s_ok.file_path)
+        helpers = module["run_navigation_path"].__globals__
+        driver = Mock(capabilities={"platformName": "Android", "appPackage": "com.example.test"})
+        visible_element = Mock()
+        monkeypatch.setitem(helpers, "wait_visible", Mock(return_value=visible_element))
+        monkeypatch.setenv("MAP_PRE_SESSION_CLEAN_STATE", "1")
+        # Use a real driver attribute so the generated helper can verify reset-state consumption.
+        driver._map_pre_clean_consumed = False
+        module["test_auto_ui_0001"](driver)
+        visible_element.send_keys.assert_called_once_with("qa@example.com")
+        visible_element.click.assert_called_once()
+        visible_element.is_enabled.return_value = False
+        with pytest.raises(AssertionError, match="not enabled"):
+            module["test_auto_ui_0001"](driver)
+        manually_edited = code_ok + "\n# QA-maintained note\n"
+        update_script_content(db, s_ok, manually_edited)
+        assert read_script_content(generate_script_for_case(db, tc_ok, platform="android")) == manually_edited
+        current_path = Path(s_ok.file_path)
+        revisions = current_path.parent.parent / ".revisions" / current_path.stem
+        assert any(path.read_text(encoding="utf-8") == code_ok for path in revisions.glob("*.py"))
 
         s_blk = generate_script_for_case(db, tc_blocked, platform="android")
         sem_blk = json.loads(s_blk.semantic_json or "{}")
         assert sem_blk["blocked"] is True
         assert len(sem_blk["unsupported_steps"]) >= 1
         assert compute_script_readiness(db, s_blk) == ScriptReadinessStatus.BLOCKED
+        blocked_module = ast.parse(read_script_content(s_blk))
+        blocked_test = next(node for node in blocked_module.body if isinstance(node, ast.FunctionDef))
+        assert blocked_test.args.args == []
+        with pytest.raises(pytest.skip.Exception, match="Blocked"):
+            runpy.run_path(s_blk.file_path)[blocked_test.name]()
 
 
 def test_execution_adapter_auth_gate_apk_upload_run_reports_and_retry() -> None:

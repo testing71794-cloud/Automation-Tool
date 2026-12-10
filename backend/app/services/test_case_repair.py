@@ -115,26 +115,35 @@ def _transition_spec(
     is_dst_error = bool(dst_evidence and dst_evidence.get("is_error_screen"))
     is_valid_login = (
         "logged in" in dst_name.lower()
-        or "valid" in cond.lower()
+        or bool(re.search(r"\bvalid\b", cond, flags=re.IGNORECASE))
         or flow_td.get("credentials_state") == "valid"
     )
 
     exec_steps: list[str] = []
     expected: list[str] = []
     case_td: dict[str, Any] = {}
+    clarification_reason = None
 
     if ttype == "AFTER_TIMEOUT":
         title = f"Verify automatic transition from {src_name} to {dst_name}"
         test_type = "Functional"
-        exec_steps.append(f"Observe '{src_name}' after clean app launch and wait for the automatic splash transition")
+        exec_steps.append(f"Observe '{src_name}' and wait for its documented automatic transition")
         expected.append(f"'{src_name}' is displayed initially and transitions automatically to '{dst_name}'")
-    elif ttype == "DRAG" or (direction in {"LEFT", "RIGHT", "UP", "DOWN"} and "swipe" in label.lower()):
-        dir_word = direction.lower() if direction else "left"
-        title = f"Verify swipe {dir_word} from {src_name} to {dst_name}"
+    elif ttype in {"DRAG", "ON_DRAG", "SWIPE", "ON_SWIPE"} or "swipe" in label.lower():
+        explicit_direction = re.search(r"\bswipe\s+(left|right|up|down)\b", label, re.IGNORECASE)
+        dir_word = direction.lower() if direction in {"LEFT", "RIGHT", "UP", "DOWN"} else None
+        dir_word = dir_word or (explicit_direction.group(1).lower() if explicit_direction else None)
+        direction = dir_word or ""
+        title = f"Verify swipe from {src_name} to {dst_name}"
         test_type = "Functional"
-        exec_steps.append(f"On '{src_name}', perform a swipe {dir_word} gesture ({label})")
+        if dir_word:
+            title = f"Verify swipe {dir_word} from {src_name} to {dst_name}"
+            exec_steps.append(f"On '{src_name}', perform a swipe {dir_word} gesture ({label})")
+            case_td["gesture"] = f"swipe_{dir_word}"
+        else:
+            clarification_reason = f"Confirm the swipe direction from '{src_name}' to '{dst_name}'"
+            exec_steps.append(f"BLOCKED — {clarification_reason}")
         expected.append(f"App navigates smoothly from '{src_name}' to '{dst_name}'")
-        case_td["gesture"] = f"swipe_{dir_word}"
     elif is_dst_error:
         title = f"Verify negative validation from {src_name} to {dst_name}"
         test_type = "Negative"
@@ -194,6 +203,7 @@ def _transition_spec(
             "connection_kind": "explicit",
         },
         "target_screen_code": tr.get("to_screen_code"),
+        "clarification_reason": clarification_reason,
     }
 
 
@@ -311,8 +321,12 @@ def _apply_spec_to_case(
         td = {}
     meta = dict(td.get("metadata") or {}) if isinstance(td.get("metadata"), dict) else {}
     meta["generation_evidence"] = spec["action_meta"].get("evidence") or "figma_screen_elements"
-    meta["clarification_required"] = False
-    meta.pop("clarification_reason", None)
+    clarification_reason = spec.get("clarification_reason")
+    meta["clarification_required"] = bool(clarification_reason)
+    if clarification_reason:
+        meta["clarification_reason"] = clarification_reason
+    else:
+        meta.pop("clarification_reason", None)
     meta.pop("proposed_actions_for_review", None)
     meta["repaired_from_legacy_speculative"] = True
     if parent_case_id:
@@ -320,7 +334,7 @@ def _apply_spec_to_case(
     meta["category"] = "functional" if spec["test_type"] != "Screen Verification" else "functional"
 
     td["metadata"] = meta
-    td["clarification_required"] = False
+    td["clarification_required"] = bool(clarification_reason)
     td["actions"] = [spec["action_meta"]]
     td["case_specific_test_data"] = spec.get("case_specific_test_data")
     td["automation_feasible"] = (
@@ -336,7 +350,7 @@ def _apply_spec_to_case(
     tc.steps = "\n".join(f"{i}. {s}" for i, s in enumerate(spec["execution_steps"], 1))
     tc.expected_result = "\n".join(f"{i}. {e}" for i, e in enumerate(spec["expected_results"], 1))
     tc.test_data = json.dumps(td, ensure_ascii=False)
-    tc.automation_readiness = "draft|needs_locators"
+    tc.automation_readiness = "draft|blocked_by_qa" if clarification_reason else "draft|needs_locators"
     if tc.approval_status == "rejected":
         tc.approval_status = "draft"
 

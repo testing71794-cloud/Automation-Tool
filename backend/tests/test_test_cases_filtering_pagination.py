@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import uuid
+from io import BytesIO
 
-from app.api.routes import list_locators, list_test_cases
+from openpyxl import load_workbook
+
+from app.api.routes import export_test_cases_excel, list_locators, list_test_cases
 from app.database import Base, SessionLocal, engine, init_db
 from app.models import GeneratedScript, Locator, Project, QAClarification, Screen, TestCase
 from app.services.navigation_completeness import LAUNCH_SCREEN_QUESTION_KEY
@@ -128,6 +131,18 @@ def test_test_cases_summary_filters_pagination_and_isolation() -> None:
         all_ids = [r["case_id"] for r in (*p1["items"], *p2["items"], *p3["items"])]
         assert len(set(all_ids)) == 60
         assert all_ids[0] == "TC-FLT-001" and all_ids[-1] == "TC-FLT-060"
+        export = export_test_cases_excel(
+            case_ids=None, figma_flow="02 – Sign Up", approval_status="approved",
+            automation_eligible=True, project=p, db=db,
+        )
+        sheet = load_workbook(BytesIO(export.body), read_only=True).active
+        exported_ids = [row[0] for row in sheet.iter_rows(min_row=2, values_only=True)]
+        matching = list_test_cases(
+            figma_flow="02 – Sign Up", approval_status="approved", automation_eligible=True,
+            page=1, page_size=50, project=p, db=db,
+        )
+        assert len(exported_ids) > 25
+        assert exported_ids == [row["case_id"] for row in matching["items"]]
 
         # Project-wide summary never reflects sibling project and lists Figma flows in flow_order
         assert p1["summary"]["total"] == 60

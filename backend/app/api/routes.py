@@ -4,10 +4,11 @@ import asyncio
 import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -218,7 +219,7 @@ from app.services.script_execution_adapter import (
     start_script_adapter_execution,
     start_unified_execution,
 )
-from app.services.test_case_export import MASTER_SPEC_EXCEL_COLUMNS, write_test_cases_workbook
+from app.services.test_case_export import MASTER_SPEC_EXCEL_COLUMNS, test_case_list_query, write_test_cases_workbook
 from app.services.test_generator import approve_test_cases, generate_test_cases
 from app.automation.session import SessionRequest, session_manager
 from app.auth.deps import enforce_route_auth, get_current_user
@@ -818,19 +819,31 @@ def get_script_report(
 
 @router.get("/reports/scripts/download")
 def download_script_report(
-    platform: str | None = None, project: Project = Depends(current_project), db: Session = Depends(get_db)
-) -> FileResponse:
-    report = script_validation_report(db, project.id, platform=platform)
+    platform: str | None = None,
+    ids: str | None = Query(None, description="Comma-separated script ids"),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> Response:
+    import csv
+    import io
+
+    script_ids = _parse_ids(ids)
+    if ids is not None and not script_ids:
+        raise HTTPException(400, "Select at least one script")
+    report = script_validation_report(db, project.id, platform=platform, script_ids=script_ids or None)
     rows = [
-        [i["script_id"], i["case_id"], i["platform"], i["syntax_valid"], i["readiness_status"], " | ".join(i["issues"])]
+        [i["script_id"], i["case_id"], i["platform"], i["syntax_valid"], i["syntax_message"], i["readiness_status"], " | ".join(i["issues"])]
         for i in report["items"]
     ]
-    out = write_csv(
-        DATA_DIR / "artifacts" / f"script_validation_p{project.id}.csv",
-        ["script_id", "case_id", "platform", "syntax_valid", "readiness_status", "issues"],
-        rows,
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["script_id", "case_id", "platform", "syntax_valid", "syntax_message", "readiness_status", "issues"])
+    writer.writerows(rows)
+    return Response(
+        output.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{project.slug}-script-validation.csv"'},
     )
-    return FileResponse(out, filename=f"{project.slug}-script-validation.csv")
 
 
 @router.get("/test-cases", response_model=dict[str, Any])
@@ -897,44 +910,11 @@ def list_test_cases(
     figma_flows = [name for name, _ in sorted(figma_flow_order.items(), key=lambda kv: (kv[1], kv[0]))]
     script_metrics = get_script_metrics_summary(db, project.id)
 
-    query = select(TestCase).where(TestCase.project_id == project.id)
-    if sequence_status == "unsequenced":
-        query = query.where(TestCase.sequence_status.is_(None))
-    elif sequence_status:
-        query = query.where(TestCase.sequence_status == sequence_status)
-    if approval_status:
-        ap_norm = approval_status.strip().lower()
-        if ap_norm == "draft":
-            query = query.where(or_(TestCase.approval_status == "draft", TestCase.approval_status.is_(None)))
-        else:
-            query = query.where(TestCase.approval_status == ap_norm)
-    if figma_flow:
-        matching_screen_ids = [sid for sid, sc in screens_by_id.items() if sc.flow_name == figma_flow]
-        if matching_screen_ids:
-            query = query.where(TestCase.screen_id.in_(matching_screen_ids))
-        else:
-            query = query.where(TestCase.id == -1)
-    if q:
-        like = f"%{q}%"
-        query = query.where(
-            or_(
-                TestCase.case_id.ilike(like),
-                TestCase.title.ilike(like),
-                TestCase.module.ilike(like),
-                TestCase.scenario.ilike(like),
-            )
-        )
-    if module:
-        query = query.where(TestCase.module == module)
-    if test_type:
-        query = query.where(TestCase.test_type == test_type)
-    if priority:
-        query = query.where(TestCase.priority == priority)
-    if has_script is not None:
-        query = query.where(TestCase.has_script.is_(has_script))
-    if status:
-        col = TestCase.android_status if platform == "android" else TestCase.ios_status
-        query = query.where(col == status)
+    query = test_case_list_query(
+        project.id, q=q, module=module, figma_flow=figma_flow, approval_status=approval_status,
+        status=status, platform=platform, test_type=test_type, priority=priority,
+        has_script=has_script, sequence_status=sequence_status,
+    )
 
     if automation_eligible is not None:
         filtered_all = [
@@ -996,28 +976,39 @@ def export_test_cases_excel(
     category: str | None = None,
     approval_status: str | None = None,
     automation_readiness: str | None = None,
+    automation_eligible: bool | None = None,
+    sequence_status: str | None = None,
+    figma_flow: str | None = None,
+    has_script: bool | None = None,
+    status: str | None = None,
+    platform: str = "android",
     q: str | None = None,
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     """Download suite as Excel (.xlsx) with test data, steps, expected results and DFD sequence."""
-    parsed_ids = [c.strip() for c in (case_ids or "").split(",") if c.strip()] or None
-    out = DATA_DIR / "artifacts" / f"test_cases_p{project.id}.xlsx"
-    write_test_cases_workbook(
-        db,
-        project.id,
-        out,
-        case_ids=parsed_ids,
-        module=module,
-        category=category,
-        approval_status=approval_status,
-        automation_readiness=automation_readiness,
-        q=q,
+    parsed_ids = [c.strip() for c in case_ids.split(",") if c.strip()] if case_ids is not None else None
+    query = test_case_list_query(
+        project.id, q=q, module=module, figma_flow=figma_flow, approval_status=approval_status,
+        status=status, platform=platform, test_type=category, has_script=has_script,
+        sequence_status=sequence_status,
     )
-    return FileResponse(
-        out,
-        filename=f"{project.slug}-test-cases.xlsx",
+    with TemporaryDirectory(prefix="portal-cases-") as temp:
+        out = Path(temp) / "test-cases.xlsx"
+        write_test_cases_workbook(
+            db,
+            project.id,
+            out,
+            case_ids=parsed_ids,
+            automation_readiness=automation_readiness,
+            automation_eligible=automation_eligible,
+            query=query,
+        )
+        content = out.read_bytes()
+    return Response(
+        content,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{project.slug}-test-cases.xlsx"'},
     )
 
 
@@ -1975,18 +1966,26 @@ def scripts_zip(
     ids: str | None = Query(None, description="Comma-separated script ids; omit for all"),
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
-) -> FileResponse:
+) -> Response:
     query = select(GeneratedScript).where(GeneratedScript.project_id == project.id)
     if platform:
         query = query.where(GeneratedScript.platform == platform)
     id_list = _parse_ids(ids)
+    if ids is not None and not id_list:
+        raise HTTPException(400, "Select at least one script")
     if id_list:
         query = query.where(GeneratedScript.id.in_(id_list))
     rows = list(db.scalars(query).all())
-    out, added = write_scripts_zip(rows, DATA_DIR / "artifacts" / f"scripts_p{project.id}.zip")
-    if not added:
-        raise HTTPException(404, "No script files found for export")
-    return FileResponse(out, filename=f"{project.slug}-scripts.zip", media_type="application/zip")
+    with TemporaryDirectory(prefix="portal-scripts-") as temp:
+        out, added = write_scripts_zip(rows, Path(temp) / "scripts.zip")
+        if not added:
+            raise HTTPException(404, "No script files found for export")
+        content = out.read_bytes()
+    return Response(
+        content,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{project.slug}-scripts.zip"'},
+    )
 
 
 @router.get("/scripts/{script_id}", response_model=ScriptOut)

@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any
 
 from openpyxl import Workbook
-from sqlalchemy import select
+from sqlalchemy import Select, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import TestCase
+from app.models import Screen, TestCase
 
 # Exact column order per MASTER_SPECIFICATION.md section 10.
 MASTER_SPEC_EXCEL_COLUMNS: tuple[str, ...] = (
@@ -134,6 +134,62 @@ def test_case_to_excel_row(tc: TestCase, *, include_sequence: bool = False) -> l
     return row
 
 
+def test_case_list_query(
+    project_id: int,
+    *,
+    q: str | None = None,
+    module: str | None = None,
+    figma_flow: str | None = None,
+    approval_status: str | None = None,
+    status: str | None = None,
+    platform: str = "android",
+    test_type: str | None = None,
+    priority: str | None = None,
+    has_script: bool | None = None,
+    sequence_status: str | None = None,
+) -> Select:
+    query = select(TestCase).where(TestCase.project_id == project_id)
+    if sequence_status == "unsequenced":
+        query = query.where(TestCase.sequence_status.is_(None))
+    elif sequence_status:
+        query = query.where(TestCase.sequence_status == sequence_status)
+    if approval_status:
+        ap_norm = approval_status.strip().lower()
+        if ap_norm == "draft":
+            query = query.where(or_(TestCase.approval_status == "draft", TestCase.approval_status.is_(None)))
+        else:
+            query = query.where(TestCase.approval_status == ap_norm)
+    if figma_flow:
+        matching_screens = select(Screen.id).where(
+            Screen.project_id == project_id,
+            Screen.removed_at.is_(None),
+            Screen.flow_name == figma_flow,
+        )
+        query = query.where(TestCase.screen_id.in_(matching_screens))
+    if q:
+        like = f"%{q}%"
+        query = query.where(
+            or_(
+                TestCase.case_id.ilike(like),
+                TestCase.title.ilike(like),
+                TestCase.module.ilike(like),
+                TestCase.scenario.ilike(like),
+            )
+        )
+    if module:
+        query = query.where(TestCase.module == module)
+    if test_type:
+        query = query.where(TestCase.test_type == test_type)
+    if priority:
+        query = query.where(TestCase.priority == priority)
+    if has_script is not None:
+        query = query.where(TestCase.has_script.is_(has_script))
+    if status:
+        col = TestCase.android_status if platform == "android" else TestCase.ios_status
+        query = query.where(col == status)
+    return query
+
+
 def write_test_cases_workbook(
     db: Session,
     project_id: int,
@@ -145,12 +201,13 @@ def write_test_cases_workbook(
     approval_status: str | None = None,
     automation_readiness: str | None = None,
     q: str | None = None,
+    query: Select | None = None,
+    automation_eligible: bool | None = None,
 ) -> str:
-    stmt = select(TestCase).where(TestCase.project_id == project_id)
-    if case_ids:
-        cleaned = [c.strip() for c in case_ids if c and c.strip()]
-        if cleaned:
-            stmt = stmt.where(TestCase.case_id.in_(cleaned))
+    stmt = query if query is not None else select(TestCase).where(TestCase.project_id == project_id)
+    stmt = stmt.where(TestCase.project_id == project_id)
+    if case_ids is not None:
+        stmt = stmt.where(TestCase.case_id.in_([c.strip() for c in case_ids if c and c.strip()]))
     if module:
         stmt = stmt.where(TestCase.module == module)
     if category:
@@ -170,7 +227,7 @@ def write_test_cases_workbook(
             )
         ).all()
     )
-    if q and q.strip():
+    if query is None and q and q.strip():
         needle = q.strip().lower()
         rows = [
             tc
@@ -181,6 +238,10 @@ def write_test_cases_workbook(
             or needle in (tc.figma_reference or "").lower()
             or needle in (tc.steps or "").lower()
         ]
+    if automation_eligible is not None:
+        from app.services.script_generator import is_case_manual_only
+
+        rows = [row for row in rows if (not is_case_manual_only(row)) == automation_eligible]
     wb = Workbook()
     ws = wb.active
     ws.title = "Test Cases"

@@ -116,6 +116,7 @@ def test_offline_design_time_script_generation_and_separate_readiness_metrics() 
         # Elements with exact developer Figma IDs (notice Privacy Policy has NO developer ID!)
         db.add_all(
             [
+                Element(project_id=pid, screen_id=s_splash.id, element_key="auth_splash_screen", name="auth_splash_screen", type="screen", figma_component_node="2:6"),
                 Element(project_id=pid, screen_id=s_ob1.id, element_key="auth_onboarding_screen", name="auth_onboarding_screen", type="screen", figma_component_node="2:1"),
                 Element(project_id=pid, screen_id=s_ob2.id, element_key="auth_onboarding_screen", name="auth_onboarding_screen", type="screen", figma_component_node="2:2"),
                 Element(project_id=pid, screen_id=s_ob2.id, element_key="auth_onboarding_btn_get_started", name="auth_onboarding_btn_get_started", type="button", expected_copy="Get Started!", figma_component_node="2:3"),

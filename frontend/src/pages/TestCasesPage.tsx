@@ -643,16 +643,16 @@ export function TestCasesPage() {
               if (selected.size > 0) {
                 qp.set('case_ids', [...selected].join(','))
               } else {
-                if (filters.module) qp.set('module', filters.module)
-                if (filters.approval_status) qp.set('approval_status', filters.approval_status)
-                if (filters.q) qp.set('q', filters.q)
+                for (const [key, value] of Object.entries(filters)) {
+                  if (typeof value === 'string' && value) qp.set(key, value)
+                }
               }
               const qs = qp.toString()
               const href = withProject(`/api/test-cases/export/excel${qs ? `?${qs}` : ''}`)
               const label =
                 selected.size > 0
                   ? `Download Selected (${selected.size}) .xlsx`
-                  : filters.module || filters.approval_status || filters.q
+                  : qs
                     ? 'Download Filtered .xlsx'
                     : 'Download Test Cases (.xlsx)'
               return (

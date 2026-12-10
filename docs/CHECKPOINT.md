@@ -1,5 +1,45 @@
 # Checkpoint
 
+[Cursor resume handoff](../CURSOR.md) summarizes the latest Project 7 verification, developer blockers, and resume steps.
+
+[Project 7 Android developer handoff](PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md) records the three proposed locator mappings and includes a ready-to-send developer note. The eight affected cases remain blocked pending developer confirmation.
+
+## Project 7 editable-field approval — 2026-12-10
+
+The user approved checking Full Name, Email, and Password on AUTO-UI-0032, 0036, 0040, 0044, 0092, 0096, 0100 and 0104. Portal records QA-1419 through QA-1426 and their versioned KB entries were verified in SQLite. The generator consumes each case's approved node list only for its recorded platform, screen and Figma version. The existing case definitions and portal script files were preserved.
+
+The separate regenerated Project 7 Android ZIP contains 120 scripts. All compiled and collected with strict markers. The eight newly approved cases passed mock Android input checks and rejected 24 independently injected non-editable fields without writing form data. The eight missing-ID cases (AUTO-UI-0009 through 0012 and AUTO-UI-0045 through 0048) skipped before requesting a driver. The other 112 are design-ready and pending physical-device validation. No Appium or live Figma call was made.
+
+## Project 7 locator reconciliation — 2026-12-10
+
+Recovered 17 of 33 skipped Android scripts using same-screen Figma node provenance and existing authoritative locator values. Legacy labels now map through imported elements, and interchangeable repeated checks resolve only when they cover the entire matching field group. Legacy rows with a null removal flag remain eligible. Matched error messages use their exact design copy. Existing approved cases, scripts and production SQLite data were preserved.
+
+The regenerated bundle has 104 design-ready cases, eight pending developer IDs (AUTO-UI-0009 through 0012 for ON_06C and AUTO-UI-0045 through 0048 for ON_02G / its ON_06E trigger) and eight pending QA (AUTO-UI-0032, 0036, 0040, 0044, 0092, 0096, 0100, 0104). QA must name the two editable fields or approve checking all three. The accepted choices have existing Android locators with exact node provenance in the report.
+
+Offline evidence: 120 compiled and collected with strict markers; all 16 blocked cases skipped without a driver; the 17 recovered scripts passed mock-driver positive checks and rejected injected disabled-control failures. Twelve targeted backend tests and the focused locator-binding recheck passed. TypeScript and the frontend build passed. Physical runtime verification remains pending.
+
+## Project 7 Android script package — 2026-12-10
+
+Regenerated 120 approved Android scripts in an isolated SQLite copy and published a separate ZIP and case-level validation JSON. Existing portal script records and source files were preserved. All 120 compiled and collected with strict Pytest markers. All 33 cases with missing or unresolved mandatory Automation ID mappings skipped without requesting the Appium driver. The other 87 are design-ready and still require device validation. Optional visual assertions that could not be mapped uniquely appear as manual checks in the report.
+
+- Blocked tests no longer request or call the Appium driver. Incomplete navigation, missing mandatory assertion targets and transitions without destination anchors are explicitly blocked.
+- Assertions resolve missing target keys only from unique exact copy or Figma element label on the current screen. Validation-state checks leave field values intact. Unspecified swipes and structured inputs lack an executable fallback.
+- An offline regression exercises generated app launch, input, tap and a deliberately failing enabled check on a mock driver. Locator retries propagate WebDriver transport and session exceptions. The protected execution engine has no diff.
+- All 15 targeted backend tests passed across script generation, design readiness, NAV-PATH-001 and execution handoff. TypeScript and the frontend production build passed. No physical device, live Figma or AI calls were made.
+
+## Codex continuation checkpoint — 2026-12-10
+
+**Status: partial, development validation only.** Existing cases, approvals, projects and execution history were inspected with read-only queries. No physical device, live Figma, or AI requests were issued. The protected execution engine has no diff.
+
+- **Coverage.** Functional verification requires an explicit interaction. Quoted locator text and category-level additional coverage claims no longer count as exact evidence. Navigation claims come from the resolved path instead of all incident edges. Gap-only generation evaluates pending inventory and skips existing titles. Unknown swipe directions in repaired drafts remain pending QA.
+- **Scripts.** Compile verifies executable Python syntax, including errors that AST parsing alone accepts. Blank or partial error text no longer passes a contains assertion. Destination checks use destination-screen anchors. Validation recompiles the current on-disk file. Saves and regeneration archive prior contents, and regeneration preserves scripts identified as manually edited. Existing project script files were audited without regeneration.
+- **Execution.** For future authorized adapter runs, Android resets the specified package on the selected device before the pytest/Appium subprocess and records the result. The adapter reserves a process-wide device slot and port for each subprocess. JUnit failures across multiple entries are checked, stale XML is removed, and a nonzero pytest exit cannot pass. Android failures can capture ADB diagnostics independently of the session. The current adapter executes independent pytest processes per case and does not retain verified journey state across them. Automatic crash replay and iOS clean-state verification remain open.
+- **Downloads.** Test case XLSX and list share filter predicates. ZIP packages include dependent locator modules and document current CLI settings. Selected and filtered scripts can be exported as ZIP or validation CSV. Export responses use request-local data.
+- **Read-only project audit.** Six projects, 1,398 cases, 283 approved cases, 460 script records, three execution records and 993 KB records. SQLite quick check returned ok. Project 7 has an approved case for all 30 screens. Exact inventory coverage is 88/188 navigation items, 0/124 functional controls, and 173/343 UI elements. No linked requirement items were available in that inventory. Its 120 existing Android scripts compile, with 112 design-ready and eight pending developer IDs. Zero were runtime verified.
+- **Export evidence.** Project 7's full Android ZIP collected 120 tests offline. Full and two-case Excel and ZIP artifacts passed archive integrity checks. An in-process API with fixture auth and SQLite read-only mode returned 120 approved records across pages, 120 static checks, two selected CSV and ZIP entries, and 120 filtered Excel records.
+- **Regression status.** The full run reported eight failures. Targeted follow-ups verified fixes for three. Five still lack a verified fix. The detailed results are in `docs/VALIDATION_RESULTS.md`.
+- **Open.** Requirement-driven functional and alternative path generation, comprehensive suite semantic validation and offline simulation, full regression reconciliation, Gemini-only runtime provider configuration, and authenticated browser validation remain incomplete. Project 7's splash duration still requires approved evidence. No additional cases or duplicate removals were written to the production DB.
+
 **Verified:** 2026-12-10 (QA Clarification Automatic Evidence Reconciliation, DFD Decision-Node Bridging & Project 7 `Test demo New Sprocket Live` Validation Complete — Zero AI Tokens, Zero Devices Launched, Protected Engine Untouched)
 
 ## Summary of State

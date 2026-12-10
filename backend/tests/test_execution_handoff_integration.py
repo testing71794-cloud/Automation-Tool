@@ -138,7 +138,8 @@ def _seed_project_with_cases(db, *, name: str, app_package: str | None = None, b
                     {
                         "kind": "verify_figma_transition",
                         "trigger_type": "AFTER_TIMEOUT",
-                        "target_screen": "ON_06B · Welcome to Sprocket Sense",
+                        "destination_screen_id": s_ob1.id,
+                        "destination_screen_code": s_ob1.screen_code,
                     }
                 ]
             }

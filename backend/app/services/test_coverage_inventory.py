@@ -309,7 +309,12 @@ def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) ->
             if explicit_single:
                 covered.add(str(explicit_single))
             for iid in explicit_ids:
-                covered.add(str(iid))
+                item_id = str(iid)
+                if ":el:" in item_id and item_id.startswith("functional:"):
+                    continue
+                if item_id.startswith("navigation:") and any(part in item_id for part in (":incoming:", ":outgoing:")):
+                    continue
+                covered.add(item_id)
             cat = _category_from_case(row)
             if cat:
                 covered.add(f"{cat}:{sid}")
@@ -327,7 +332,7 @@ def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) ->
         if loc.element_key and not loc.screen_removed
     }
     # Structured evidence from the current generator format (APPROVED, NAV-PATH-resolved cases only):
-    # locator_refs -> element UI coverage; quoted locator in steps -> functional (interaction) coverage;
+    # explicit actions -> functional (interaction) coverage;
     # navigation_path -> verified journey screens and exact transition (flow) coverage.
     for row in rows:
         if (row.approval_status or "").lower() != "approved" or row.screen_id is None:
@@ -339,12 +344,13 @@ def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) ->
         if isinstance(meta, dict) and meta.get("nav_path_status") not in (None, "resolved", "complete"):
             continue
         sid = row.screen_id
-        steps_txt = row.steps or ""
         nav_steps = [s for s in (td.get("navigation_path") or []) if isinstance(s, dict)]
+        case_actions = [s for s in (td.get("actions") or []) if isinstance(s, dict)]
+        screen_actions = [s for s in nav_steps if s.get("from_screen_id") == sid]
         actioned = {
             str(s["locator_key"])
-            for s in nav_steps
-            if s.get("kind") in {"tap", "input", "toggle"} and s.get("locator_key")
+            for s in [*screen_actions, *case_actions]
+            if s.get("kind") in {"tap", "input", "type", "toggle", "select"} and s.get("locator_key")
         }
         for ref in td.get("locator_refs") or []:
             eid = ref.get("element_id") if isinstance(ref, dict) else None
@@ -355,7 +361,7 @@ def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) ->
                 continue  # no Figma Automation ID: listed as blocked for automation, never counted as covered
             covered.add(f"ui:{sid}:el:{eid}")
             key = str(ref.get("locator_key") or "")
-            if key and (key in actioned or f"'{key}'" in steps_txt or ekey in actioned):
+            if key in actioned or ekey in actioned:
                 covered.add(f"functional:{sid}:el:{eid}")
         for ver in td.get("tc_seq_element_verification") or []:
             if (
@@ -575,22 +581,18 @@ def build_coverage_inventory(
                     "screen_code": screen.screen_code,
                     "category": "additional",
                     "kind": kind,
-                    "status": "covered" if f"additional:{screen.id}" in already_covered else "pending",
+                    "status": "pending",
                     "blocked": blocked,
                 }
             )
 
-    # Mark covered items from existing cases (strict element/path match; legacy fallback only for non-structured imports)
+    # Mark covered items using exact inventory IDs.
     for item in items:
         iid = item["item_id"]
-        legacy_key = f"legacy:{item['category']}:{item['screen_id']}"
         if item.get("blocked") or item.get("clarification_required"):
             item["status"] = "pending"
         elif iid in already_covered:
             item["status"] = "covered"
-        elif item.get("status") == "covered":
-            # A category-level legacy claim is not exact item-level evidence.
-            item["status"] = "pending"
 
     metrics: dict[str, dict[str, Any]] = {}
     for cat in CATEGORIES:

@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from appium.webdriver.common.appiumby import AppiumBy
-from selenium.common.exceptions import StaleElementReferenceException, TimeoutException, WebDriverException
+from selenium.common.exceptions import StaleElementReferenceException, TimeoutException
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -66,13 +66,6 @@ def _find_with_recovery(driver, strategy: str, value: str, *, timeout: float = 2
                 return WebDriverWait(driver, per_timeout).until(condition(by(strat, value)))
             except (TimeoutException, StaleElementReferenceException) as exc:
                 last_exc = exc
-            except WebDriverException as exc:
-                last_exc = exc
-                if attempt == 0:
-                    time.sleep(0.4)
-                    configure_android_locator_settings(driver)
-                    break
-                raise
     raise TimeoutException(
         f"Runtime locator validation failed for exact Figma ID {value!r} (tried {', '.join(strategies)})"
     ) from last_exc
@@ -108,10 +101,19 @@ def assert_enabled(driver, strategy: str, value: str, timeout: float = 20, label
     return el
 
 
+def assert_android_editable(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
+    el = assert_enabled(driver, strategy, value, timeout=timeout, label=label)
+    input_type = str(el.get_attribute("input-type") or "").strip()
+    assert input_type.isdecimal() and int(input_type) > 0, (
+        f"Editable text input not exposed: {label or value} (input-type={input_type!r})"
+    )
+    return el
+
+
 def assert_text_contains(driver, strategy: str, value: str, expected: str, timeout: float = 20, label: str = ""):
     el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
     actual = (el.text or el.get_attribute("contentDescription") or el.get_attribute("name") or "").strip()
-    assert expected in actual or actual in expected, (
+    assert expected and expected in actual, (
         f"Text mismatch for {label or value}: expected '{expected}', actual '{actual}'"
     )
     return actual
@@ -259,17 +261,13 @@ def launch_app(driver):
     caps = driver.capabilities or {}
     package = caps.get("appPackage") or caps.get("bundleId")
     activity = caps.get("appActivity")
-    if package:
-        if str(caps.get("platformName") or "").lower() == "android" and activity:
-            try:
-                driver.start_activity(package, activity)
-                return
-            except Exception:
-                pass
-        try:
-            driver.activate_app(package)
-        except Exception:
-            pass
+    if not package:
+        raise AssertionError("NAV-PATH-001: launch requires appPackage/bundleId capability")
+    start_activity = getattr(driver, "start_activity", None)
+    if str(caps.get("platformName") or "").lower() == "android" and activity and callable(start_activity):
+        start_activity(package, activity)
+    else:
+        driver.activate_app(package)
 
 
 def cold_launch_android(driver, app_package: str, app_activity: str | None = None):
@@ -293,21 +291,14 @@ def clean_state_init(driver):
     package = caps.get("appPackage") or caps.get("bundleId")
     if not package:
         raise AssertionError("NAV-PATH-001: clean-state init requires appPackage/bundleId capability")
-    if os.getenv("MAP_PRE_SESSION_CLEAN_STATE") == "1" and not getattr(driver, "_map_pre_clean_consumed", False):
-        try:
-            setattr(driver, "_map_pre_clean_consumed", True)
-        except Exception:
-            pass
+    if os.getenv("MAP_PRESERVE_APP_STATE") == "1":
         return
-    try:
-        driver.terminate_app(package)
-    except Exception:
-        pass
+    if os.getenv("MAP_PRE_SESSION_CLEAN_STATE") == "1" and not getattr(driver, "_map_pre_clean_consumed", False):
+        setattr(driver, "_map_pre_clean_consumed", True)
+        return
+    driver.terminate_app(package)
     if str(caps.get("platformName") or "").lower() == "android":
-        try:
-            driver.execute_script("mobile: clearApp", {"appId": package})
-        except Exception:
-            pass
+        driver.execute_script("mobile: clearApp", {"appId": package})
 
 
 def _default_test_value_for_field(locator_key: str) -> str:

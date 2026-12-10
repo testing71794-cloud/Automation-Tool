@@ -221,7 +221,8 @@ def resolve_sequence(ctx: dict[str, Any]) -> dict[str, Any]:
         # application sequence. Order them deterministically for test execution without raising a
         # bogus branch-order QA clarification: Figma canvas reading order first, then deterministic
         # branch classification (recovery/negative/error before logged-in/success) + screen_code.
-        if all(_edge_source(edges[k]) in {SOURCE_FIGMA, SOURCE_QA, SOURCE_DFD} for k in kids):
+        order_question = ctx["clarifs_by_key"].get(f"{ORDER_QUESTION_PREFIX}{parent}")
+        if order_question is None and all(_edge_source(edges[k]) in {SOURCE_FIGMA, SOURCE_QA, SOURCE_DFD} for k in kids):
             canvas_keys: dict[int, tuple[int, float, int]] = {}
             all_bounded = True
             for k in kids:

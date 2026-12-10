@@ -27,6 +27,70 @@ from app.services.execution_recovery import (
     redact_capabilities,
     run_with_automatic_recovery,
 )
+from app.services.script_execution_adapter import _default_pytest_runner, _parse_junit_case
+from app.services.script_generator import _validate_syntax
+from app.services.script_helpers_v2 import EXTENDED_HELPERS_MODULE
+
+
+def test_junit_reports_failure_after_a_passing_parameter(tmp_path):
+    report = tmp_path / "junit.xml"
+    report.write_text(
+        '<testsuite><testcase time="1"/><testcase time="2">'
+        '<failure message="wrong outcome"/></testcase></testsuite>',
+        encoding="utf-8",
+    )
+    assert _parse_junit_case(report) == ("failed", "assertion", "wrong outcome", 3.0)
+
+
+def test_static_validation_rejects_uncompilable_control_flow():
+    valid, message = _validate_syntax("return 1")
+    assert not valid
+    assert "line 1" in message
+
+
+def test_android_adapter_resets_before_pytest_and_blocks_failed_reset(monkeypatch, tmp_path):
+    from app.services import clean_state_lifecycle
+    from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER
+
+    events = []
+    clean_ok = True
+
+    def reset(**kwargs):
+        assert kwargs["device_udid"] == "test-device"
+        assert kwargs["app_package"] == "com.example.test"
+        events.append("reset")
+        return {"ok": clean_ok, "executed": True, "detail": "Reset result"}
+
+    def run(cmd, **kwargs):
+        events.append("pytest")
+        assert kwargs["env"]["MAP_PRE_SESSION_CLEAN_STATE"] == "1"
+        assert any(arg.startswith("--system-port=") for arg in cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(clean_state_lifecycle, "prepare_clean_app_state", reset)
+    monkeypatch.setattr(subprocess, "run", run)
+    args = {
+        "platform": "android", "appium_url": "http://localhost:4723", "device_udid": "test-device",
+        "app_package": "com.example.test", "app_activity": None, "app_build_path": None, "bundle_id": None,
+    }
+    _default_pytest_runner(tmp_path / "tests" / "test_example.py", tmp_path / "junit.xml", **args)
+    assert events == ["reset", "pytest"]
+    clean_ok = False
+    with pytest.raises(RuntimeError, match="Reset result"):
+        _default_pytest_runner(tmp_path / "tests" / "test_example.py", tmp_path / "junit.xml", **args)
+    assert events == ["reset", "pytest", "reset"]
+    assert all(slot["udid"] != "test-device" for slot in GLOBAL_SLOT_MANAGER.list_active_slots())
+
+
+@pytest.mark.parametrize("actual", ["", "Invalid"])
+def test_generated_text_assertion_rejects_missing_or_partial_text(actual):
+    from unittest.mock import Mock
+
+    namespace = {}
+    exec(EXTENDED_HELPERS_MODULE, namespace)
+    namespace["assert_visible"] = Mock(return_value=Mock(text=actual, get_attribute=Mock(return_value=None)))
+    with pytest.raises(AssertionError, match="Text mismatch"):
+        namespace["assert_text_contains"](None, "ID", "message", "Invalid email")
 
 
 def test_parallel_worker_udid_exclusivity_and_unique_ports():

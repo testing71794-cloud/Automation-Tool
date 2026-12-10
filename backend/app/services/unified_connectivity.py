@@ -300,6 +300,7 @@ def get_unified_connectivity(
         "android": {
             "connected_count": len([d for d in android_payload if d["status"] == "connected"]),
             "devices": android_payload,
+            "usb_note": "After USB disconnect or reconnect, use Refresh Devices to update the ADB list.",
         },
         "ios": {
             "host_ready": ios_host_ready,

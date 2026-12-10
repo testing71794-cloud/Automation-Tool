@@ -102,6 +102,8 @@ def script_issues(db: Session, script: GeneratedScript) -> tuple[str, list[str]]
 def script_validation_report(
     db: Session, project_id: int, platform: str | None = None, script_ids: list[int] | None = None
 ) -> dict[str, Any]:
+    from app.services.script_generator import _hash_text, _script_metadata, _validate_syntax
+
     query = select(GeneratedScript).where(GeneratedScript.project_id == project_id)
     if platform:
         query = query.where(GeneratedScript.platform == platform)
@@ -111,13 +113,27 @@ def script_validation_report(
     counts: dict[str, int] = {s.value: 0 for s in ScriptReadinessStatus}
     for row in db.scalars(query.order_by(GeneratedScript.case_id)).all():
         readiness, issues = script_issues(db, row)
+        try:
+            content = Path(row.file_path).read_text(encoding="utf-8")
+            syntax_valid, syntax_message = _validate_syntax(content)
+            if _hash_text(content) != row.content_hash or _script_metadata(row).get("manual_edit"):
+                issues.append("Manual edits detected. Review the changed logic and correct syntax in the editor.")
+            for check in _script_metadata(row).get("manual_checks") or []:
+                issues.append(f"Manual verification: {check}")
+        except (OSError, UnicodeError):
+            syntax_valid, syntax_message = False, "Script file could not be read as UTF-8"
+        if not syntax_valid:
+            detail = f"Syntax invalid: {syntax_message}"
+            if detail not in issues:
+                issues.append(detail)
         counts[readiness] = counts.get(readiness, 0) + 1
         items.append(
             {
                 "script_id": row.id,
                 "case_id": row.case_id,
                 "platform": row.platform,
-                "syntax_valid": row.syntax_valid,
+                "syntax_valid": syntax_valid,
+                "syntax_message": syntax_message,
                 "readiness_status": readiness,
                 "issues": issues,
             }
@@ -161,15 +177,22 @@ pip install -r requirements.txt
 
 ## Run Tests
 
-Start your Appium 2 server (`appium --port 4723`) with a connected device, set the target environment variables, and run pytest from the platform folder (for example `android/` or `ios/`):
+Check test discovery from the exported platform folder with `python -m pytest --collect-only`.
+Before an authorized device run, start Appium with the platform driver installed and
+run the command for the corresponding exported folder:
 
 ```bash
 cd android
-set APPIUM_URL=http://127.0.0.1:4723
-set DEVICE_UDID=<your-device-udid>
-set APP_PACKAGE=<your-app-package>
-pytest -v
+python -m pytest -v --platform android --appium-url http://127.0.0.1:4723 --udid YOUR_DEVICE_UDID --app-package YOUR_APP_PACKAGE
 ```
+
+```bash
+cd ios
+python -m pytest -v --platform ios --appium-url http://127.0.0.1:4723 --udid YOUR_DEVICE_UDID --bundle-id YOUR_BUNDLE_ID
+```
+
+The environment variable equivalents are `MAP_PLATFORM`, `MAP_APPIUM_URL`,
+`MAP_UDID`, `MAP_APP_PACKAGE`, and `MAP_BUNDLE_ID`.
 """
 
 
@@ -208,6 +231,9 @@ def write_scripts_zip(scripts: list[GeneratedScript], dest: Path) -> tuple[Path,
             if support_dir.is_dir():
                 for sup in sorted(support_dir.glob("*.py")):
                     _add_file(sup, f"{plat}/support/{sup.name}")
+            # Page-object scripts import the locator bundle named after their test module.
+            for name in ("__init__.py", path.name):
+                _add_file(plat_root / "locators" / name, f"{plat}/locators/{name}")
 
         if added > 0:
             zf.writestr("requirements.txt", _ZIP_REQUIREMENTS_TXT)
@@ -215,6 +241,18 @@ def write_scripts_zip(scripts: list[GeneratedScript], dest: Path) -> tuple[Path,
             for plat in sorted(platforms_seen):
                 zf.writestr(
                     f"{plat}/pytest.ini",
-                    "[pytest]\ntestpaths = tests\npythonpath = .\n",
+                    "[pytest]\ntestpaths = tests\npythonpath = .\n"
+                    "markers =\n"
+                    "    e2e: end-to-end journey\n"
+                    "    navigation: navigation behavior\n"
+                    "    additional: additional coverage\n"
+                    "    negative: negative behavior\n"
+                    "    screen_verification: screen elements and expected state\n"
+                    "    permission: app permissions\n"
+                    "    recovery: recovery behavior\n"
+                    "    boundary: boundary values\n"
+                    "    hardware: hardware-dependent behavior\n"
+                    "    regression: regression coverage\n"
+                    "    functional: functional behavior\n",
                 )
     return dest, added

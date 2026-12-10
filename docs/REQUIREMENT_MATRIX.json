@@ -296,8 +296,20 @@
       "test": "backend/tests/test_nav_path_001.py, test_design_time_pipeline.py, test_phases_2_to_6_parallel_workers.py (pass); test_tc_seq_001.py, test_batch2_coverage_approvals.py, test_dfd_kb_ai_qa.py, test_signup_later_qa.py, test_standalone_figma_scope_regression.py, test_answer_approve_feedback.py (open)",
       "evidence": "docs/VALIDATION_RESULTS.md (2026-12-10 P7 section); Project 7 coverage/readiness real-DB run",
       "status": "DEV-VERIFIED (OFFLINE) — LIVE VALIDATION PENDING; 10 backend tests open"
+    },
+    {
+      "spec_section": "CONTINUATION-2026-12-10",
+      "requirement": "Coverage evidence, script validation, execution adapter safety and scoped downloads",
+      "implementation": "test_coverage_inventory.py, test_generator.py, test_case_repair.py, script_generator.py, script_helpers_v2.py, script_execution_adapter.py, portal_reports.py, test_case_export.py, routes.py, ScriptsPage.tsx, TestCasesPage.tsx",
+      "test": "Targeted backend regressions, TypeScript and Vite build, read-only API fixture, exported Android pytest collection",
+      "evidence": "docs/VALIDATION_RESULTS.md",
+      "status": "PARTIAL — OFFLINE VALIDATION ONLY"
     }
   ],
+  "project_7_script_package_2026_12_10": {"project_id": 7, "approved_android_scripts": 120, "compiled": 120, "collected_strict_markers": 120, "design_ready_pending_runtime": 87, "pending_mandatory_locator_mapping": 33, "skipped_without_driver": 33, "runtime_verified": 0},
+  "project_7_locator_reconciliation_2026_12_10": {"previously_skipped": 33, "recovered": 17, "design_ready": 104, "pending_developer_ids": 8, "pending_qa_input": 8, "strict_pytest_collection": 120, "skipped_without_driver": 16, "mock_positive_and_injected_failure": 17, "runtime_verified": 0},
+  "project_7_editable_field_approval_2026_12_10": {"qa_record_ids": [1419, 1420, 1421, 1422, 1423, 1424, 1425, 1426], "design_ready": 112, "pending_developer_ids": 8, "strict_pytest_collection": 120, "skipped_without_driver": 8, "offline_mock_cases": 8, "injected_field_failures_detected": 24, "runtime_verified": 0},
+  "project_7_android_developer_handoff": {"document": "docs/PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md", "proposed_mappings": 3, "ready_to_send_note": true, "cases_pending_developer_confirmation": 8, "cursor_resume_handoff": "CURSOR.md"},
   "non_device_workflow_evidence": {
     "recorded_at": "2026-12-06",
     "tier": "API/UI + pytest + frontend build (no device, no live Figma call)",

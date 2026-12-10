@@ -238,6 +238,12 @@ export function ScriptsPage() {
     })
   }, [scripts, search, readinessFilter, moduleFilter])
 
+  const downloadParams = new URLSearchParams({ platform })
+  const downloadIds = checkedIds.size ? [...checkedIds] : filteredScripts.map((script) => script.id)
+  if (checkedIds.size || filteredScripts.length !== scripts.length) {
+    downloadParams.set('ids', downloadIds.join(','))
+  }
+
   const toggleChecked = (id: number) => {
     setCheckedIds((prev) => {
       const next = new Set(prev)
@@ -334,7 +340,11 @@ export function ScriptsPage() {
         detail = 'Compiling all approved cases and running static syntax + locator validation'
       }
       if (mode === 'invalid') {
-        const invalidIds = scripts.filter((s) => !s.syntax_valid).map((s) => s.case_id)
+        const report = await api.scriptValidation({ platform })
+        setValidation(report)
+        const invalidIds = (report.items || [])
+          .filter((item: { syntax_valid: boolean }) => !item.syntax_valid)
+          .map((item: { case_id: string }) => item.case_id)
         if (!invalidIds.length) {
           setMessage('No invalid scripts to regenerate.')
           return
@@ -344,7 +354,14 @@ export function ScriptsPage() {
       }
       setGenProgress({ label, detail })
       const rows = await api.generateScripts(body)
-      setMessage(`Generated ${rows.length} script(s) (${rows.filter((r) => r.syntax_valid).length} syntax-valid).`)
+      if (rows.length) {
+        const report = await api.scriptValidation({ ids: rows.map((row) => row.id) })
+        setValidation(report)
+        const valid = (report.items || []).filter((item: { syntax_valid: boolean }) => item.syntax_valid).length
+        setMessage(`Checked ${report.total} script(s). ${valid} passed static validation.`)
+      } else {
+        setMessage('No eligible scripts matched the generation request.')
+      }
       await load(platform)
       if (rows[0]) {
         setSelected(rows[0])
@@ -418,6 +435,7 @@ export function ScriptsPage() {
       const updated = (await api.updateScript(selected.id, content)) as any
       setSelected(updated)
       setMessage(updated.syntax_valid ? 'Saved edits — Python AST syntax valid.' : `Saved — ${updated.syntax_message}`)
+      setValidation(await api.scriptValidation({ ids: [updated.id] }))
       await load(platform)
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
@@ -460,11 +478,11 @@ export function ScriptsPage() {
             </select>
             <Button size="sm" variant="secondary" disabled={busy} onClick={validateAll}>
               <CheckCircle2 className="h-3.5 w-3.5" />
-              Validate All
+              {validation ? 'Revalidate Scripts' : 'Validate Scripts'}
             </Button>
             <Button size="sm" variant="secondary" disabled={busy} onClick={() => generate('invalid')}>
               <RefreshCw className="h-3.5 w-3.5" />
-              Regenerate Invalid
+              Fix &amp; Revalidate
             </Button>
             <Button size="sm" variant="secondary" disabled={busy} onClick={() => generate('bulk')}>
               <Sparkles className="h-3.5 w-3.5" />
@@ -541,7 +559,7 @@ export function ScriptsPage() {
           label="Pending Dev ID"
           value={counts.pendingDevId}
           hint={counts.draft > 0 ? `${counts.draft} draft · awaiting Figma IDs` : 'Awaiting developer Automation IDs'}
-          tone={counts.pendingDevId > 0 ? 'warn' : 'default'}
+          tone={counts.pendingDevId > 0 ? 'blocked' : 'default'}
           onClick={() =>
             setReadinessFilter(
               readinessFilter === 'Pending Developer ID Implementation'
@@ -566,37 +584,24 @@ export function ScriptsPage() {
         title="Targeted Script Generation & Exports"
         actions={
           <div className="flex items-center gap-2 text-xs">
-            {(() => {
-              const qp = new URLSearchParams({ platform })
-              if (checkedIds.size > 0) {
-                qp.set('ids', [...checkedIds].join(','))
-              } else if (readinessFilter || moduleFilter || search.trim()) {
-                const vis = filteredScripts.map((s) => s.id)
-                if (vis.length > 0 && vis.length < scripts.length) {
-                  qp.set('ids', vis.join(','))
-                }
-              }
-              const label =
-                checkedIds.size > 0
-                  ? `Download Selected (${checkedIds.size}) ZIP`
-                  : 'Download Scripts (.zip)'
-              return (
+            {downloadIds.length > 0 && (
+              <>
                 <a
                   className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 font-medium text-accent hover:border-accent/60"
-                  href={withProject(`/api/scripts/export/zip?${qp.toString()}`)}
+                  href={withProject(`/api/scripts/export/zip?${downloadParams}`)}
                 >
                   <Download className="h-3.5 w-3.5" />
-                  {label}
+                  {checkedIds.size ? `Download Selected (${checkedIds.size}) ZIP` : 'Download Scripts (.zip)'}
                 </a>
-              )
-            })()}
-            <a
-              className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 font-medium text-accent hover:border-accent/60"
-              href={withProject(`/api/reports/scripts/download?platform=${platform}`)}
-            >
-              <Download className="h-3.5 w-3.5" />
-              Validation CSV
-            </a>
+                <a
+                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1 font-medium text-accent hover:border-accent/60"
+                  href={withProject(`/api/reports/scripts/download?${downloadParams}`)}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Validation CSV
+                </a>
+              </>
+            )}
           </div>
         }
         bodyClassName="p-4"
@@ -833,7 +838,7 @@ export function ScriptsPage() {
           actions={
             selected && (
               <div className="flex flex-wrap items-center gap-1.5">
-                <AiActionButton key={selected.id} module="script_review" action="validate_script" label="Validate Script" body={{ script_id: selected.id }} />
+                <AiActionButton key={selected.id} module="script_review" action="validate_script" label="AI Review" body={{ script_id: selected.id }} />
                 <AiActionButton
                   key={`resolve-${selected.id}`}
                   module="assistant"
@@ -886,7 +891,7 @@ export function ScriptsPage() {
                   Execute
                 </Button>
                 <Button size="sm" variant="secondary" onClick={validateSelected}>
-                  Validate
+                  Revalidate
                 </Button>
                 <a
                   className="inline-flex h-8 items-center gap-1 rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-accent hover:border-accent/60"

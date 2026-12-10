@@ -7,6 +7,7 @@ Never launches apps or device sessions unless authorize_device=True and prefligh
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -15,6 +16,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -605,21 +607,22 @@ def _parse_junit_case(junit_path: Path) -> tuple[str, str | None, str | None, fl
         root = ET.parse(junit_path).getroot()
     except ET.ParseError as exc:
         return "error", "infra", f"Malformed JUnit XML: {exc}", 0.0
-    tc = root.find(".//testcase")
-    if tc is None:
+    cases = [root] if root.tag == "testcase" else root.findall(".//testcase")
+    if not cases:
         return "error", "infra", "No testcase entry recorded in JUnit XML", 0.0
-    duration = float(tc.attrib.get("time") or 0.0)
-    failure = tc.find("failure")
-    if failure is not None:
-        return "failed", "assertion", (failure.attrib.get("message") or failure.text or "Assertion failed")[:2000], duration
-    error = tc.find("error")
-    if error is not None:
-        return "error", "infra", (error.attrib.get("message") or error.text or "Runtime error")[:2000], duration
-    skipped = tc.find("skipped")
-    if skipped is not None:
-        msg = (skipped.attrib.get("message") or skipped.text or "Skipped")[:2000]
-        kind = "blocked" if "blocked" in msg.lower() else "skipped"
-        return kind, kind, msg, duration
+    duration = sum(float(tc.attrib.get("time") or 0.0) for tc in cases)
+    for tag, status, kind, fallback in (
+        ("error", "error", "infra", "Runtime error"),
+        ("failure", "failed", "assertion", "Assertion failed"),
+        ("skipped", "skipped", "skipped", "Skipped"),
+    ):
+        for tc in cases:
+            outcome = tc.find(tag)
+            if outcome is not None:
+                message = (outcome.attrib.get("message") or outcome.text or fallback)[:2000]
+                if tag == "skipped" and "blocked" in message.lower():
+                    return "blocked", "blocked", message, duration
+                return status, kind, message, duration
     return "passed", None, "Passed", duration
 
 
@@ -635,7 +638,13 @@ def _default_pytest_runner(
     app_build_path: str | None,
     bundle_id: str | None,
     timeout_s: int = 180,
+    preserve_state: bool = False,
 ) -> tuple[int, str, str]:
+    from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER
+    from app.services.clean_state_lifecycle import prepare_clean_app_state
+
+    if not device_udid:
+        raise ValueError("An explicit device UDID is required for execution")
     cmd = [
         sys.executable,
         "-m",
@@ -657,13 +666,39 @@ def _default_pytest_runner(
         cmd.append(f"--app-path={app_build_path}")
     if bundle_id:
         cmd.append(f"--bundle-id={bundle_id}")
-    proc = subprocess.run(
-        cmd,
-        cwd=str(script_path.parent.parent),
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
+    run_id = junit_path.parent.parent.name
+    slot = GLOBAL_SLOT_MANAGER.acquire_slot(udid=device_udid, run_id=run_id, platform=platform)
+    try:
+        env = os.environ.copy()
+        for key in ("MAP_PRE_SESSION_CLEAN_STATE", "MAP_PRESERVE_APP_STATE", "MAP_REUSE_VERIFIED_STATE"):
+            env.pop(key, None)
+        if preserve_state:
+            helpers = script_path.parent.parent / "support" / "helpers.py"
+            if not helpers.is_file() or "MAP_PRESERVE_APP_STATE" not in helpers.read_text(encoding="utf-8"):
+                raise RuntimeError("Regenerate the generated framework before using QA-authorized preserve state")
+            env["MAP_PRESERVE_APP_STATE"] = "1"
+        if platform == "android":
+            cmd.append(f"--system-port={slot.port}")
+            if not preserve_state:
+                clean = prepare_clean_app_state(
+                    platform=platform, device_udid=device_udid, app_package=app_package, authorize_device=True,
+                )
+                (junit_path.parent / "clean-state.json").write_text(json.dumps(clean, indent=2), encoding="utf-8")
+                if not clean["ok"] or not clean["executed"]:
+                    raise RuntimeError(clean.get("detail") or "Android pre-session clean state could not be verified")
+                env["MAP_PRE_SESSION_CLEAN_STATE"] = "1"
+        else:
+            cmd.append(f"--wda-local-port={slot.port}")
+        proc = subprocess.run(
+            cmd,
+            cwd=str(script_path.parent.parent),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=env,
+        )
+    finally:
+        GLOBAL_SLOT_MANAGER.release_slot(device_udid, run_id)
     return proc.returncode, proc.stdout or "", proc.stderr or ""
 
 
@@ -685,11 +720,16 @@ def start_script_adapter_execution(
     retry_of_run_id: str | None = None,
     run_async: bool = True,
     runner: Callable[..., tuple[int, str, str]] | None = None,
+    reset_strategy: str = "clean_run_start",
+    preserve_state_authorized: bool = False,
 ) -> dict[str, Any]:
     """Execute actual validated generated Appium Python scripts via compatible pytest adapter.
 
     Requires authorize_device=True (unless dry-preview) and never mutates protected engine files.
     """
+    from app.services.clean_state_lifecycle import validate_reset_strategy
+
+    strategy = validate_reset_strategy(reset_strategy, preserve_authorized=preserve_state_authorized)
     project = db.get(Project, project_id)
     if not project:
         raise LookupError(f"Project {project_id} not found")
@@ -742,7 +782,9 @@ def start_script_adapter_execution(
                 + "; ".join(c.detail for c in pf.checks if c.status == "fail")
             )
         devs = list_android_devices(app_package=eff_package) if platform == "android" else list_ios_devices_via_host(appium_url=eff_appium)
-        chosen = next((d for d in devs if d.udid == device_udid), devs[0] if devs else None)
+        chosen = next((d for d in devs if d.udid == device_udid), None) if device_udid else next(iter(devs), None)
+        if not chosen and device_udid:
+            raise ValueError(f"Requested device {device_udid} is no longer available")
         if chosen:
             device_udid = chosen.udid
             device_name = chosen.name or chosen.udid
@@ -810,7 +852,8 @@ def start_script_adapter_execution(
         app_activity,
         app_build_path,
         eff_bundle,
-        runner or _default_pytest_runner,
+        runner or partial(_default_pytest_runner, preserve_state=strategy == "preserve_state"),
+        runner is None,
     )
     if run_async:
         t = threading.Thread(
@@ -844,9 +887,17 @@ def _execute_adapter_run(
     app_build_path: str | None,
     bundle_id: str | None,
     runner: Callable[..., tuple[int, str, str]],
+    collect_device_artifacts: bool = False,
     *,
     external_db: Session | None = None,
 ) -> None:
+    from app.services.execution_recovery import (
+        CAT_LOCATOR_NOT_FOUND,
+        CAT_NAVIGATION_FAILURE,
+        classify_execution_failure,
+        collect_independent_adb_artifacts,
+    )
+
     own_session = external_db is None
     db = external_db or SessionLocal()
     started = time.monotonic()
@@ -923,7 +974,10 @@ def _execute_adapter_run(
                 case_dir.mkdir(parents=True, exist_ok=True)
                 junit_path = case_dir / "junit.xml"
                 t0 = time.monotonic()
+                rc = None
+                diagnostics: dict[str, Any] = {}
                 try:
+                    junit_path.unlink(missing_ok=True)
                     rc, stdout, stderr = runner(
                         Path(item["file_path"]),
                         junit_path,
@@ -940,9 +994,26 @@ def _execute_adapter_run(
                         encoding="utf-8",
                     )
                     status, fkind, msg, j_dur = _parse_junit_case(junit_path)
+                    if rc != 0 and status == "passed":
+                        status, fkind, msg = "error", "infra", f"Pytest exited with code {rc} despite passing JUnit entries"
                     dur = j_dur or round(time.monotonic() - t0, 3)
                 except Exception as exc:  # noqa: BLE001
                     status, fkind, msg, dur = "error", "infra", str(exc)[:2000], round(time.monotonic() - t0, 3)
+                if status in {"failed", "error"}:
+                    classification = classify_execution_failure(msg, rc)
+                    category = classification["category"]
+                    if classification["is_infrastructure_failure"]:
+                        status, fkind = "error", category
+                    elif status == "failed" and category in {CAT_LOCATOR_NOT_FOUND, CAT_NAVIGATION_FAILURE}:
+                        fkind = category
+                    if collect_device_artifacts and execution.platform == "android" and execution.device_udid:
+                        try:
+                            diagnostics = collect_independent_adb_artifacts(
+                                udid=execution.device_udid, artifact_dir=case_dir, case_id=f"case-{r.id}",
+                            )
+                        except OSError as exc:
+                            diagnostics = {"errors": [str(exc)]}
+                        r.screenshot_path = diagnostics.get("screenshot_path")
 
                 r.status = status
                 r.failure_kind = fkind
@@ -957,6 +1028,7 @@ def _execute_adapter_run(
                             "status": status,
                             "duration_s": dur,
                             "detail": msg,
+                            "diagnostics": diagnostics,
                         }
                     ],
                     ensure_ascii=False,
@@ -1313,6 +1385,8 @@ def start_unified_execution(
             authorize_device=True,
             run_async=run_async,
             runner=runner,
+            reset_strategy=strategy_info,
+            preserve_state_authorized=preserve_state_authorized,
         )
         runs.append(
             {

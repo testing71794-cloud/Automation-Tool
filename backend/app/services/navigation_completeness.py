@@ -354,14 +354,17 @@ def _edge_action(ctx: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any] | 
     direction = _swipe_direction_from_trigger(trigger, payload)
     if ttype == "AFTER_TIMEOUT" or payload.get("dfd_action") == "auto":
         return {"kind": "auto", "timeout_ms": trigger.get("timeout")}
+    if direction and edge.get("evidence") == "approved_dfd" and payload.get("dfd_action") in ("swipe", "swipe_or_tap"):
+        return {"kind": "swipe", "direction": direction}
     if ttype in _SWIPE_TRIGGER_TYPES or ttype in _SWIPE_DIR_FROM_TYPE or ttype.startswith("ON_DRAG"):
         if direction:
-            return {
-                "kind": "swipe",
-                "direction": direction,
-                "trigger_name": _clean_prototype_trigger_label(trigger.get("name") or trigger.get("label")),
-                "trigger_node_id": trigger.get("nodeId"),
-            }
+            action = {"kind": "swipe", "direction": direction}
+            label = _clean_prototype_trigger_label(trigger.get("name") or trigger.get("label"))
+            if label:
+                action["trigger_name"] = label
+            if trigger.get("nodeId"):
+                action["trigger_node_id"] = trigger["nodeId"]
+            return action
         return None
     key = edge.get("trigger_locator") or trigger.get("locatorId")
     if key:
@@ -457,8 +460,6 @@ def _edge_action(ctx: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any] | 
         dfd_action = payload.get("dfd_action")
         if dfd_action == "auto":
             return {"kind": "auto", "timeout_ms": trigger.get("timeout")}
-        if direction and dfd_action in ("swipe", "swipe_or_tap"):
-            return {"kind": "swipe", "direction": direction}
         lbl = _clean_prototype_trigger_label(trigger.get("label") or trigger.get("name") or payload.get("dfd_label"))
         if lbl:
             low_lbl = lbl.lower()

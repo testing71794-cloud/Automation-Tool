@@ -6,7 +6,6 @@ locators) are explicitly marked Blocked in semantic_json and never disguised as 
 """
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import re
@@ -16,7 +15,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import ElementCheck, GeneratedScript, Locator, Project, TestCase
+from app.models import Element, ElementCheck, GeneratedScript, Locator, Project, QAClarification, Screen, TestCase
 from app.services.framework_scaffold import ensure_framework_layout
 from app.services.projects import project_platform_dir
 from app.services.script_helpers_v2 import EXTENDED_HELPERS_MODULE
@@ -40,9 +39,23 @@ def _hash_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _archive_script_revision(path: Path, content: str) -> None:
+    revision_dir = path.parent.parent / ".revisions" / path.stem
+    revision_dir.mkdir(parents=True, exist_ok=True)
+    (revision_dir / f"{_hash_text(content)}.py").write_text(content, encoding="utf-8")
+
+
+def _script_metadata(script: GeneratedScript) -> dict:
+    try:
+        metadata = json.loads(script.semantic_json or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
 def _validate_syntax(content: str) -> tuple[bool, str]:
     try:
-        ast.parse(content)
+        compile(content, "<generated script>", "exec", dont_inherit=True)
         return True, "OK"
     except SyntaxError as exc:
         return False, f"SyntaxError: {exc.msg} at line {exc.lineno}"
@@ -281,8 +294,11 @@ def _parse_free_text_steps(case: TestCase, locators: list[Locator]) -> tuple[lis
             elif matched_loc:
                 actions.append({"kind": "tap", "locator_key": matched_loc.element_key})
         elif any(w in low for w in ("swipe", "scroll")):
-            direction = "right" if "right" in low else "left"
-            actions.append({"kind": "swipe", "direction": direction})
+            direction = re.search(r"\b(?:swipe|scroll)\s+(left|right|up|down)\b", low)
+            if direction:
+                actions.append({"kind": "swipe", "direction": direction.group(1)})
+            elif low.startswith(("swipe", "scroll")):
+                unsupported.append(line)
         elif any(w in low for w in ("toggle", "switch", "check ")):
             if matched_loc:
                 actions.append({"kind": "toggle", "locator_key": matched_loc.element_key})
@@ -407,6 +423,92 @@ def _anchors_for_screen_locs(locs: list[Locator]) -> list[tuple[str, str, str]]:
     return [(l.strategy, l.value, l.element_key) for l in pick]
 
 
+EDITABLE_APPROVAL_PREFIX = "assertion:editable-fields:"
+
+
+def _approved_editable_fields(db: Session, case: TestCase, platform: str) -> dict[str, Any]:
+    approval = db.scalar(select(QAClarification).where(
+        QAClarification.project_id == case.project_id,
+        QAClarification.question_key == f"{EDITABLE_APPROVAL_PREFIX}{case.case_id}",
+        QAClarification.status == "approved",
+        QAClarification.screen_id == case.screen_id,
+    ))
+    if approval is None:
+        return {}
+    screen = db.get(Screen, case.screen_id)
+    try:
+        metadata = json.loads(approval.answer_meta_json or "{}")
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(metadata, dict) or screen is None or (
+        metadata.get("platform") != platform
+        or metadata.get("figma_version_id") != screen.figma_version_id
+        or metadata.get("revalidation_required")
+    ):
+        return {}
+    nodes = metadata.get("editable_field_nodes")
+    if not isinstance(nodes, list) or not nodes or not all(isinstance(node, str) and node for node in nodes):
+        return {}
+    return {"clarification_id": approval.id, "nodes": list(dict.fromkeys(nodes))}
+
+
+def _legacy_assertion_bindings(assertions, elements, screen_locators, validation_copy):
+    """Bind legacy layer labels through Figma nodes on the case's own screen."""
+    from app.services.developer_locators import is_usable_developer_locator
+    from app.services.device_capture import SOURCE as DEVICE_SOURCE, device_locator_issue
+    from app.services.figma_locator_sync import FIGMA_PROVENANCE_SOURCES
+
+    groups = {}
+    for index, assertion in enumerate(assertions):
+        if not isinstance(assertion, dict) or assertion.get("locator_key") or assertion.get("element_key"):
+            continue
+        node = assertion.get("figma_element_node_id")
+        label = _normalize_btn_text(assertion.get("figma_element_label"))
+        if label and assertion.get("kind") in {"enabled", "editable", "error_visible"}:
+            groups.setdefault((assertion["kind"], label, node), []).append(index)
+
+    by_node = {}
+    for locator in screen_locators:
+        if not locator.figma_element_node_id or locator.screen_removed:
+            continue
+        if locator.source in FIGMA_PROVENANCE_SOURCES and locator.provenance_status == "figma_authoritative":
+            priority = 0
+        elif is_usable_developer_locator(locator):
+            priority = 1
+        elif locator.source == DEVICE_SOURCE and device_locator_issue(locator) is None:
+            priority = 2
+        else:
+            continue
+        by_node.setdefault(locator.figma_element_node_id, {}).setdefault(priority, []).append(locator)
+    bindings, issues = {}, {}
+    for (kind, label, node), indices in groups.items():
+        matches = [el for el in elements if _normalize_btn_text(el.name) == label]
+        if node:
+            matches = [el for el in matches if el.figma_component_node == node and el.type == "input"]
+        if kind == "error_visible" and validation_copy:
+            matches = [el for el in matches if el.expected_copy == validation_copy]
+        all_fields = kind == "editable" and len(indices) == len(matches)
+        if not matches or (len(matches) != 1 and not all_fields):
+            options = ", ".join(f"{el.element_key} ({el.figma_component_node})" for el in matches)
+            reason = f"QA must identify the {kind} target for '{label}'"
+            if options:
+                reason += f": {options}"
+            issues.update({index: (True, reason) for index in indices})
+            continue
+        for offset, index in enumerate(indices):
+            el = matches[offset] if all_fields else matches[0]
+            priorities = by_node.get(el.figma_component_node, {})
+            candidates = priorities[min(priorities)] if priorities else []
+            selectors = {(row.strategy, row.value) for row in candidates}
+            if len(selectors) == 1:
+                bindings[index] = (candidates[0], el)
+            elif selectors:
+                issues[index] = (True, f"QA must resolve conflicting selectors for '{el.name}' ({el.figma_component_node})")
+            else:
+                issues[index] = (False, f"{el.name} (Figma node {el.figma_component_node})")
+    return bindings, issues
+
+
 def _compile_semantic_script(
     case: TestCase,
     locators: list[Locator],
@@ -417,6 +519,8 @@ def _compile_semantic_script(
     nav_gate: dict[str, Any] | None = None,
     seq_gate: dict[str, Any] | None = None,
     screen_locs_by_id: dict[int, list[Locator]] | None = None,
+    screen_elements: list[Element] | None = None,
+    editable_approval: dict[str, Any] | None = None,
     flow_src_by_id: dict[int, int] | None = None,
     platform: str = "android",
 ) -> tuple[str, dict[str, Any]]:
@@ -429,11 +533,30 @@ def _compile_semantic_script(
     nav_struct = list(structured.get("navigation_steps_structured") or [])
     raw_actions = list(structured.get("actions") or [])
     raw_assertions = list(structured.get("assertions") or [])
+    if editable_approval:
+        is_legacy_field = lambda assertion: (
+            isinstance(assertion, dict) and assertion.get("kind") == "editable"
+            and assertion.get("figma_element_label") == "form_field"
+            and not assertion.get("locator_key") and not assertion.get("element_key")
+        )
+        if any(is_legacy_field(item) for item in raw_assertions):
+            raw_assertions = [item for item in raw_assertions if not is_legacy_field(item)] + [
+                {"kind": "editable", "figma_element_label": "form_field", "figma_element_node_id": node}
+                for node in editable_approval["nodes"]
+            ]
+    transition_destinations = {
+        action["destination_screen_code"]: action["destination_screen_id"]
+        for action in raw_actions
+        if isinstance(action, dict) and action.get("kind") == "verify_figma_transition"
+        and action.get("destination_screen_code") and action.get("destination_screen_id")
+    }
     required_keys = list(structured.get("required_locator_keys") or [])
 
     unsupported_steps: list[str] = []
     missing_locators: list[str] = []
     blocked_reasons: list[str] = []
+    manual_checks: list[str] = []
+    locator_reconciliation: list[dict[str, Any]] = []
 
     nav_status = (nav_gate or {}).get("status")
     nav_path: list[dict[str, Any]] = []
@@ -452,6 +575,8 @@ def _compile_semantic_script(
                 )
     elif nav_status == "blocked_by_qa":
         blocked_reasons.append(f"NAV-PATH-001: {(nav_gate or {}).get('reasons', ['navigation blocked'])[0]}")
+    elif nav_status == "incomplete":
+        blocked_reasons.append("NAV-PATH-001: complete the documented launch path before execution")
     seq_status = (seq_gate or {}).get("status")
     seq_elements = list(((seq_gate or {}).get("validation") or {}).get("element_verification") or [])
     if seq_gate is not None and seq_status != "complete":
@@ -507,7 +632,10 @@ def _compile_semantic_script(
             action_count += 1
             continue
         if akind == "swipe":
-            direction = str(act.get("direction") or "left")
+            direction = str(act.get("direction") or "").strip().lower()
+            if direction not in {"left", "right", "up", "down"}:
+                unsupported_steps.append("Swipe action has no documented direction")
+                continue
             body_lines.append(f"    swipe_direction(driver, direction={direction!r})")
             action_count += 1
             continue
@@ -518,9 +646,15 @@ def _compile_semantic_script(
             dst_sid = act.get("destination_screen_id")
             dst_code = str(act.get("destination_screen_code") or f"screen_{dst_sid or 'target'}")
             dst_anchors = _anchors_for_screen_locs(screen_locs_map.get(dst_sid, [])) if dst_sid is not None else []
+            if not dst_anchors:
+                blocked_reasons.append(f"No Figma anchor locator to verify transition destination '{dst_code}'")
             if tr_type == "AFTER_TIMEOUT":
                 body_lines.append(f"    # Figma automatic transition ({tr_name or 'splash'} -> {dst_code})")
-                body_lines.append("    wait_for_auto_transition(driver, timeout_s=2.0)")
+                timeout_ms = act.get("timeout_ms")
+                wait_s = 2.0
+                if isinstance(timeout_ms, (int, float)) and timeout_ms > 0:
+                    wait_s = float(timeout_ms) / 1000 if timeout_ms > 100 else float(timeout_ms)
+                body_lines.append(f"    wait_for_auto_transition(driver, timeout_s={wait_s!r})")
                 action_count += 1
                 if dst_anchors:
                     body_lines.append(f"    assert_screen_loaded(driver, {dst_anchors!r}, label={dst_code!r})")
@@ -528,15 +662,13 @@ def _compile_semantic_script(
                 continue
             # Detect swipe gesture transitions from trigger_type, direction, or swipe trigger name
             inferred_dir = direction if direction in {"left", "right", "up", "down"} else ""
-            if not inferred_dir and (tr_type in {"DRAG", "ON_DRAG", "SWIPE", "ON_SWIPE"} or "swipe" in tr_name.lower()):
-                if "right" in tr_name.lower():
-                    inferred_dir = "right"
-                elif "left" in tr_name.lower() or "next" in tr_name.lower() or "continue" in tr_name.lower():
-                    inferred_dir = "left"
-                elif "up" in tr_name.lower():
-                    inferred_dir = "up"
-                elif "down" in tr_name.lower():
-                    inferred_dir = "down"
+            is_gesture = tr_type in {"DRAG", "ON_DRAG", "SWIPE", "ON_SWIPE"} or "swipe" in tr_name.lower()
+            if not inferred_dir and is_gesture:
+                match = re.search(r"\bswipe\s+(left|right|up|down)\b", tr_name, re.IGNORECASE)
+                if not match:
+                    unsupported_steps.append(f"Missing documented swipe direction for transition to '{dst_code}'")
+                    continue
+                inferred_dir = match.group(1).lower()
             if inferred_dir:
                 body_lines.append(f"    # Figma swipe transition ({tr_name or inferred_dir} -> {dst_code})")
                 body_lines.append(f"    swipe_direction(driver, direction={inferred_dir!r})")
@@ -550,7 +682,7 @@ def _compile_semantic_script(
             src_sid = (flow_src_by_id or {}).get(int(fid)) if fid is not None and str(fid).isdigit() else None
             cand_locs = (
                 screen_locs_map.get(src_sid, [])
-                if src_sid is not None and screen_locs_map.get(src_sid)
+                if src_sid is not None
                 else (own_screen_locs or locators)
             )
             loc = _match_trigger_locator(
@@ -595,17 +727,10 @@ def _compile_semantic_script(
             anchors = _anchors_for_screen_locs(target_locs)
             if field_locs:
                 for fl in field_locs:
-                    sample_val = (fl.observed_content or "").strip()
-                    if sample_val and sample_val.lower() not in {"email", "password", "full name"} and "*" not in sample_val:
-                        body_lines.append(
-                            f"    enter_text(driver, {fl.strategy!r}, {fl.value!r}, {sample_val!r}, label={fl.element_key!r})"
-                        )
-                        action_count += 1
-                    else:
-                        body_lines.append(
-                            f"    assert_visible(driver, {fl.strategy!r}, {fl.value!r}, label={fl.element_key!r})"
-                        )
-                        assertion_count += 1
+                    body_lines.append(
+                        f"    assert_visible(driver, {fl.strategy!r}, {fl.value!r}, label={fl.element_key!r})"
+                    )
+                    assertion_count += 1
             if submit_locs:
                 sl = submit_locs[0]
                 body_lines.append(f"    assert_visible(driver, {sl.strategy!r}, {sl.value!r}, label={sl.element_key!r})")
@@ -632,7 +757,10 @@ def _compile_semantic_script(
             )
             action_count += 1
         elif akind == "type":
-            sample = str(act.get("sample") if act.get("sample") is not None else "test@example.com")
+            if act.get("sample") is None:
+                unsupported_steps.append(f"Missing approved input value for '{lkey}'")
+                continue
+            sample = str(act["sample"])
             body_lines.append(
                 f"    enter_text(driver, {loc.strategy!r}, {loc.value!r}, {sample!r}, label={loc.element_key!r})"
             )
@@ -652,7 +780,12 @@ def _compile_semantic_script(
             unsupported_steps.append(f"Unsupported action kind '{akind}' on '{lkey}'")
 
     # 3. Assertions phase (real Appium assertions)
-    for asrt in raw_assertions:
+    fixture_data = structured.get("case_specific_test_data") or {}
+    bindings, binding_issues = _legacy_assertion_bindings(
+        raw_assertions, screen_elements or [], own_screen_locs,
+        fixture_data.get("expected_validation_message") if isinstance(fixture_data, dict) else None,
+    )
+    for index, asrt in enumerate(raw_assertions):
         if not isinstance(asrt, dict):
             continue
         askind = str(asrt.get("kind") or "").strip().lower()
@@ -669,15 +802,15 @@ def _compile_semantic_script(
                 body_lines.append(f"    # Visual-only Figma check (no Automation ID): {vkey or 'element'}")
             continue
         if askind == "screen_visible":
-            anchors = _anchors_for_screen_locs(own_screen_locs or locators)
+            screen_code = asrt.get("screen_code")
+            destination_id = transition_destinations.get(screen_code)
+            anchors = _anchors_for_screen_locs(
+                screen_locs_map.get(destination_id, []) if destination_id is not None else (own_screen_locs or locators)
+            )
             if anchors:
                 body_lines.append(
                     f"    assert_screen_loaded(driver, {anchors!r}, label={str(asrt.get('screen_code') or case.scenario or case.case_id)!r})"
                 )
-                assertion_count += 1
-            elif "splash" in (case.title or "").lower() or (nav_path and any(st.get("is_transient") for st in nav_path)):
-                # Transient splash screen with no static Automation ID: verify launch / transition cleanly
-                body_lines.append("    wait_for_auto_transition(driver, timeout_s=1.5)")
                 assertion_count += 1
             else:
                 missing_locators.append(str(asrt.get("screen_code") or "screen_anchor"))
@@ -697,11 +830,37 @@ def _compile_semantic_script(
             continue
         lkey = str(asrt.get("locator_key") or asrt.get("element_key") or "").strip()
         loc = _resolve_locator(by_key, lkey)
-        if not loc:
-            if lkey:
-                missing_locators.append(lkey)
+        if index in bindings:
+            loc, element = bindings[index]
+            locator_reconciliation.append({
+                "assertion_index": index, "kind": askind, "figma_node": element.figma_component_node,
+                "locator_key": loc.element_key, "strategy": loc.strategy, "value": loc.value,
+            })
+            if askind == "error_visible" and element.expected_copy:
+                askind = "text_equals"
+                asrt = {**asrt, "expected_copy": element.expected_copy}
+        elif index in binding_issues:
+            qa, reason = binding_issues[index]
+            (blocked_reasons if qa else missing_locators).append(reason)
             continue
-        if askind in {"visible", "error_visible", "validation_message"}:
+        elif not lkey:
+            expected_copy = asrt.get("expected_copy")
+            label = asrt.get("figma_element_label")
+            matching = [
+                candidate for candidate in own_screen_locs
+                if (expected_copy and candidate.observed_content == expected_copy)
+                or (not expected_copy and label and candidate.figma_element_name == label)
+            ]
+            if len(matching) == 1:
+                loc = matching[0]
+        if not loc:
+            target = lkey or asrt.get("expected_copy") or asrt.get("figma_element_label") or f"{askind or 'assertion'} target"
+            if asrt.get("method") == "appium_or_manual":
+                manual_checks.append(f"{askind}: {target}")
+            else:
+                missing_locators.append(target)
+            continue
+        if askind in {"visible", "error_visible"}:
             body_lines.append(
                 f"    assert_visible(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
             )
@@ -712,20 +871,20 @@ def _compile_semantic_script(
             )
             assertion_count += 1
         elif askind in {"enabled", "editable"}:
+            check = "assert_android_editable" if platform == "android" and asrt.get("figma_element_node_id") and askind == "editable" else "assert_enabled"
             body_lines.append(
-                f"    assert_enabled(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
+                f"    {check}(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
             )
             assertion_count += 1
-        elif askind in {"text", "text_contains"}:
+        elif askind in {"text", "text_contains", "validation_message"}:
             expected_copy = str(asrt.get("expected_copy") or loc.observed_content or "").strip()
             if expected_copy:
                 body_lines.append(
                     f"    assert_text_contains(driver, {loc.strategy!r}, {loc.value!r}, {expected_copy!r}, label={loc.element_key!r})"
                 )
             else:
-                body_lines.append(
-                    f"    assert_visible(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
-                )
+                unsupported_steps.append(f"Missing expected text for '{loc.element_key}'")
+                continue
             assertion_count += 1
         elif askind == "text_equals":
             expected_copy = str(asrt.get("expected_copy") or loc.observed_content or "").strip()
@@ -783,6 +942,8 @@ def _compile_semantic_script(
         blocked_reasons.append("No repository locators available for this case")
     if unsupported_steps:
         blocked_reasons.append(f"{len(unsupported_steps)} unsupported/manual step(s): {unsupported_steps[0]}")
+    if missing_locators:
+        blocked_reasons.append(f"Required Automation ID missing or unresolved: {', '.join(missing_locators)}")
     if kind in {"functional", "negative", "boundary", "navigation"} and action_count == 0 and assertion_count == 0 and not nav_path:
         blocked_reasons.append("No executable Appium actions or assertions could be compiled from steps")
 
@@ -811,6 +972,8 @@ def _compile_semantic_script(
         "    wait_for_auto_transition,\n"
         ")"
     )
+    if editable_approval and platform == "android":
+        helper_imports += "\nfrom support.helpers import assert_android_editable"
     if use_page_object_layout and locators:
         helper_imports += f"\nfrom locators.test_{_safe_name(case.case_id)} import LOCATORS"
 
@@ -860,13 +1023,12 @@ def _compile_semantic_script(
         "",
         "",
         f"@pytest.mark.{kind}",
-        f"def test_{_safe_name(case.case_id)}(driver):",
+        f"def test_{_safe_name(case.case_id)}({'driver' if not is_blocked else ''}):",
     ]
     if uses_bare_android_id and not is_blocked:
         lines.append("    configure_android_locator_settings(driver)")
-    lines.append(
-        "    run_navigation_path(driver, NAV_PATH)" if nav_path and not is_blocked else "    launch_app(driver)"
-    )
+    if not is_blocked:
+        lines.append("    run_navigation_path(driver, NAV_PATH)" if nav_path else "    launch_app(driver)")
 
     if is_blocked:
         reason = "; ".join(blocked_reasons)
@@ -880,6 +1042,8 @@ def _compile_semantic_script(
                 lines.append(f"    # {bl.strip()}")
     else:
         lines.extend(body_lines)
+        for check in manual_checks:
+            lines.extend(_comment_block("Manual verification", check))
         if checks:
             lines.append(f"    # Documented element checks: {len(checks)}")
             for check in checks[:30]:
@@ -896,6 +1060,9 @@ def _compile_semantic_script(
         "assertion_count": assertion_count,
         "locator_count": len(locators),
         "missing_locators": missing_locators,
+        "manual_checks": manual_checks,
+        "locator_reconciliation": locator_reconciliation,
+        "editable_field_approval": editable_approval,
         "unsupported_steps": unsupported_steps,
         "blocked": is_blocked,
         "blocked_reasons": blocked_reasons,
@@ -1031,6 +1198,25 @@ def generate_script_for_case(
     project = db.get(Project, case.project_id)
     assert project is not None
     platform_root = project_platform_dir(project, platform)
+    # Deduplicate strictly per (project_id, case_id, platform).
+    existing_rows = list(
+        db.scalars(
+            select(GeneratedScript)
+            .where(
+                GeneratedScript.project_id == project.id,
+                GeneratedScript.case_id == case.case_id,
+                GeneratedScript.platform == platform,
+            )
+            .order_by(GeneratedScript.updated_at.desc(), GeneratedScript.id.desc())
+        ).all()
+    )
+    existing = existing_rows[0] if existing_rows else None
+    if existing:
+        path = Path(existing.file_path)
+        if path.is_file():
+            current = path.read_text(encoding="utf-8")
+            if _script_metadata(existing).get("manual_edit") or _hash_text(current) != existing.content_hash:
+                return existing
     ensure_helpers(platform_root)
     locators = _locators_for_case(db, project.id, case.case_id, platform)
     if use_page_object_layout:
@@ -1076,6 +1262,11 @@ def generate_script_for_case(
         nav_gate=nav_path_status_for_case(db, project.id, case.case_id, platform=platform),
         seq_gate=sequence_status_for_case(db, project.id, case.case_id, platform=platform),
         screen_locs_by_id=screen_locs_by_id,
+        editable_approval=_approved_editable_fields(db, case, platform),
+        screen_elements=list(db.scalars(select(Element).where(
+            Element.project_id == project.id, Element.screen_id == case.screen_id,
+            Element.screen_removed.is_not(True),
+        ).order_by(Element.id))),
         flow_src_by_id=flow_src_by_id,
         platform=platform,
     )
@@ -1083,23 +1274,13 @@ def generate_script_for_case(
     out_dir = platform_root / "tests"
     out_dir.mkdir(parents=True, exist_ok=True)
     file_path = out_dir / f"test_{_safe_name(case.case_id)}.py"
+    if file_path.is_file():
+        previous = file_path.read_text(encoding="utf-8")
+        if previous != content:
+            _archive_script_revision(file_path, previous)
     file_path.write_text(content, encoding="utf-8")
     _write_conftest(platform_root)
 
-    # Deduplicate strictly per (project_id, case_id, platform) so script_kind updates
-    # never create duplicate script rows for the same case and platform.
-    existing_rows = list(
-        db.scalars(
-            select(GeneratedScript)
-            .where(
-                GeneratedScript.project_id == project.id,
-                GeneratedScript.case_id == case.case_id,
-                GeneratedScript.platform == platform,
-            )
-            .order_by(GeneratedScript.updated_at.desc(), GeneratedScript.id.desc())
-        ).all()
-    )
-    existing = existing_rows[0] if existing_rows else None
     for dup in existing_rows[1:]:
         db.delete(dup)
     content_hash = _hash_text(content)
@@ -1258,7 +1439,14 @@ def read_script_content(script: GeneratedScript) -> str:
 
 def update_script_content(db: Session, script: GeneratedScript, content: str) -> GeneratedScript:
     valid, message = _validate_syntax(content)
-    Path(script.file_path).write_text(content, encoding="utf-8")
+    path = Path(script.file_path)
+    previous = path.read_text(encoding="utf-8") if path.is_file() else None
+    if previous == content:
+        return script
+    if previous is not None:
+        _archive_script_revision(path, previous)
+    path.write_text(content, encoding="utf-8")
+    script.semantic_json = json.dumps({**_script_metadata(script), "manual_edit": True}, ensure_ascii=False)
     script.content_hash = _hash_text(content)
     script.syntax_valid = valid
     script.syntax_message = message

@@ -214,6 +214,14 @@ def _apply_nav_path_templates(db: Session, project_id: int, candidates: list[dic
             cand["navigation_path"] = info["steps"]
             cand["expected_navigation"] = [s["expected"] for s in info["steps"]]
             cand["navigation_steps_structured"] = []
+            if cand["category"] == "navigation":
+                for step in info["steps"]:
+                    flow_id = step.get("flow_id")
+                    if flow_id and step.get("from_screen_id") and step.get("to_screen_id"):
+                        cand["inventory_item_ids"].extend([
+                            f"navigation:{step['from_screen_id']}:outgoing:{flow_id}",
+                            f"navigation:{step['to_screen_id']}:incoming:{flow_id}",
+                        ])
             continue
         refs = ", ".join(f"QA-{c:04d}" for c in info["blocking_clarification_ids"])
         meta["nav_path_blocking_clarification_ids"] = info["blocking_clarification_ids"]
@@ -759,15 +767,6 @@ def build_navigation_candidate(
     actionable = ctx["actionable"]
     locator_keys = _real_figma_locator_keys(actionable[:40])
     inv_ids = [f"navigation:{screen.id}:journey"]
-    for f in flows:
-        payload = _loads(f.steps_json)
-        if isinstance(payload, dict) and payload.get("superseded_by"):
-            continue
-        if f.from_screen_id is not None and f.to_screen_id is not None:
-            if f.to_screen_id == screen.id:
-                inv_ids.append(f"navigation:{screen.id}:incoming:{f.id}")
-            if f.from_screen_id == screen.id:
-                inv_ids.append(f"navigation:{screen.id}:outgoing:{f.id}")
     return {
         "case_id": case_id,
         "category": "navigation",
@@ -872,6 +871,7 @@ def build_functional_candidate(
             raw_name = (trig.get("name") or trig.get("label") or st.get("connector_name") or "").strip()
             clean_name = re.sub(r"^prototype\s*[·:\-/]\s*", "", raw_name, flags=re.IGNORECASE).strip()
             dst_label = _screen_label(dst)
+            direction = None
             if ttype == "AFTER_TIMEOUT":
                 exec_lines.append(f"Wait for automatic transition on '{target}' (Figma after-timeout)")
                 expected.append(f"App automatically navigates from '{target}' to '{dst_label}'")
@@ -893,6 +893,10 @@ def build_functional_candidate(
                     "flow_id": f.id,
                     "trigger_type": ttype or None,
                     "trigger_name": clean_name or None,
+                    "trigger_node_id": trig.get("nodeId"),
+                    "locator_key": trig.get("locatorId"),
+                    "direction": direction,
+                    "timeout_ms": trig.get("timeout"),
                     "destination_screen_id": dst.id,
                     "destination_screen_code": dst.screen_code,
                     "evidence": st.get("evidence"),
@@ -935,7 +939,7 @@ def build_functional_candidate(
         "case_id": case_id,
         "category": "functional",
         "inventory_item_id": f"functional:{screen.id}",
-        "inventory_item_ids": [f"functional:{screen.id}:el:{el.id}" for el in ranked],
+        "inventory_item_ids": [],
         "module": ctx["module"],
         "flow_id": ctx["flow_id"],
         "flow_sequence": flow_sequence,
@@ -1099,13 +1103,6 @@ def build_additional_candidate(
         for el in actionable
         if (el.type or "").lower() == "input" or (el.element_key or "").endswith("_input")
     ]
-    submit_btns = [
-        el
-        for el in actionable
-        if (el.type or "").lower() in {"button", "link"}
-        and any(tok in (el.element_key or el.name or "").lower() for tok in ("submit", "login", "signup", "continue", "next", "save", "pay", "btn"))
-    ]
-    error_els = [el for el in elements if "error" in (el.element_key or el.name or "").lower()]
     scenarios: list[tuple[str, str, list[str], list[str]]] = [
         (
             "positive",
@@ -1182,38 +1179,11 @@ def build_additional_candidate(
     expected = [f"Additional coverage scenarios exercised for '{target}'"]
     inventory_ids = []
     kinds_hit = []
-    structured_actions: list[dict[str, Any]] = []
-    structured_assertions: list[dict[str, Any]] = [{"kind": "screen_visible", "screen_code": screen.screen_code}]
     for kind, _title, exec_extra, expected_extra in applicable:
         kinds_hit.append(kind)
         inventory_ids.append(f"additional:{screen.id}:{kind}")
         exec_lines.extend(exec_extra)
         expected.extend(expected_extra)
-        if kind == "positive":
-            for inp in inputs[:3]:
-                structured_actions.append({"kind": "type", "locator_key": _locator_key_for(inp), "sample": "valid.user@example.com"})
-            if submit_btns:
-                structured_actions.append({"kind": "tap", "locator_key": _locator_key_for(submit_btns[0])})
-                structured_assertions.append({"kind": "enabled", "locator_key": _locator_key_for(submit_btns[0])})
-        elif kind == "negative":
-            for inp in inputs[:3]:
-                structured_actions.append({"kind": "type", "locator_key": _locator_key_for(inp), "sample": ""})
-            if submit_btns:
-                structured_actions.append({"kind": "tap", "locator_key": _locator_key_for(submit_btns[0])})
-            for err in error_els[:2]:
-                structured_assertions.append({"kind": "error_visible", "locator_key": _locator_key_for(err)})
-            structured_assertions.append(
-                {
-                    "kind": "no_unintended_navigation",
-                    "screen_code": screen.screen_code,
-                    "screen_name": target,
-                    "resolution_source": "Approved Knowledge Base Rule",
-                }
-            )
-        elif kind == "boundary":
-            for inp in inputs[:2]:
-                structured_actions.append({"kind": "type", "locator_key": _locator_key_for(inp), "sample": "x" * 255, "boundary": "max_length"})
-                structured_assertions.append({"kind": "editable", "locator_key": _locator_key_for(inp)})
 
     locator_keys = _real_figma_locator_keys(actionable)
     return {
@@ -1234,8 +1204,8 @@ def build_additional_candidate(
         "execution_steps": exec_lines,
         "expected_results": expected,
         "expected_screens": [screen.screen_code],
-        "actions": structured_actions or [{"kind": "additional", "subkinds": kinds_hit}],
-        "assertions": structured_assertions,
+        "actions": [{"kind": "additional", "subkinds": kinds_hit}],
+        "assertions": [],
         "required_locator_keys": locator_keys,
         "locator_refs": _locator_refs_for_elements(actionable[:40], verified_keys),
         "android": True,
@@ -1390,6 +1360,11 @@ def generate_candidates(
     inventory = build_coverage_inventory(db, project_id, screen_ids=[s.id for s in screens] if screens else (screen_ids or []))
 
     existing_categories = covered_inventory_ids(db, project_id, {s.id for s in screens})
+    pending_items = {
+        item["item_id"]
+        for item in inventory["items"]
+        if item["status"] == "pending" and not item.get("blocked")
+    }
 
     elements_by_screen: dict[int, list[Element]] = {s.id: [] for s in screens}
     if screens:
@@ -1438,15 +1413,16 @@ def generate_candidates(
                 break
             # Always gap-fill by screen+category so Convert does not no-op on title collisions
             # across duplicate Figma display names, and does not re-insert covered categories.
-            if _category_covered(
+            category_covered = _category_covered(
                 screen,
                 cat,
                 existing_titles=titles_by_screen.get(screen.id, set()),
                 existing_categories=existing_categories,
-            ):
+            )
+            if category_covered and not fix_gaps_only:
                 skipped_gap += 1
                 continue
-            if not screen_ids:
+            if not screen_ids and not fix_gaps_only:
                 if _norm_title(target) in existing_scenarios or _norm_title(screen.screen_code) in existing_scenarios:
                     skipped_screen += 1
                     continue
@@ -1476,6 +1452,11 @@ def generate_candidates(
                 proposed_ids.discard(case_id)
                 continue
             nt = _norm_title(draft.get("title"))
+            if fix_gaps_only:
+                new_items = pending_items.intersection(draft.get("inventory_item_ids") or [])
+                if (category_covered and not new_items) or nt in titles_by_screen.get(screen.id, set()):
+                    skipped_gap += 1
+                    continue
             # Scope title uniqueness per screen so identical display names stay independent.
             title_key = f"{screen.id}:{nt}"
             if title_key in proposed_titles:

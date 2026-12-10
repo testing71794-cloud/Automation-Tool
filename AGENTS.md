@@ -74,4 +74,5 @@ Common instruction source for **Cursor** and **Antigravity** (and all scoped sub
 - Work in small, validated batches with non-overlapping file ownership when delegating to subagents.
 - Preserve existing uncommitted work and database records; never blindly reset or overwrite files.
 - Run targeted `pytest` and `frontend` (`npx tsc --noEmit` / `npm run build`) checks after each validated module.
+- Local backend command from the repo root in PowerShell is `$env:PYTHONPATH = "backend"` followed by `.venv/Scripts/python.exe -m pytest backend/tests/<module>.py -q`. The exported bundle can be checked from its platform folder with `python -m pytest --collect-only`.
 - After each validated module, update `docs/HANDOVER.md`, `docs/CHECKPOINT.md`, `docs/IMPLEMENTATION_STATUS.md`, and `docs/REQUIREMENT_MATRIX.json` with completed work, changed files, pending tasks, blockers, and validation evidence, then update/release `docs/DEV_LOCK.json`.
