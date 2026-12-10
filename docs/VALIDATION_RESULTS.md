@@ -1,5 +1,20 @@
 # Validation Results
 
+## Full Regression & Read-Only Verification — 2026-12-10 (Cursor handover)
+
+- **Full backend regression (`pytest backend/tests -q --tb=short`)**: **314 passed, 1 skipped, 0 failed** (exit code 0, 251.9s). All five previously open regression failures (`test_ai_service.py`, `test_batch2_coverage_approvals.py`, `test_production_hardening.py`, `test_signup_later_qa.py`, `test_standalone_figma_scope_regression.py`) are resolved and passing.
+- **Frontend build (`npm --prefix frontend run build` / `tsc -b && vite build`)**: **0 errors** (1.93s).
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+- **Local DB & live servers (read-only)**:
+  - `data/portal.db` `PRAGMA quick_check`: `ok` (6 projects, 1,398 cases, 283 approved, 460 scripts, 1,002 `knowledge_records`).
+  - `http://127.0.0.1:8000/api/health` → `200`; `http://127.0.0.1:5173/` → `200`.
+- **Project 7 (`Test demo New Sprocket Live`, read-only)**:
+  - 30 active screens, 120/120 approved cases, 120/120 `syntax_valid=1` Android scripts, 77 approved / 2 dismissed clarifications.
+  - Coverage (`coverage_report`): 752 inventory items — `navigation` 88/188 (46.8%), `functional` 27/124 (21.7%), `ui` 177/343 (51.6%), `element` 204/467 (43.6%), `requirement` 0/0.
+  - Script validation (`script_validation_report`): 120 total (`static_valid=120`, `logic_valid=120`; preserved DB scripts remain at 116 `Blocked`, 4 `Pending Developer ID Implementation`, `offline_simulation_passed=0` without mutating production DB).
+  - ZIP export (`write_scripts_zip` to temp archive): 120 scripts, 126 entries, `bad_crc=None`.
+- **Live-validation status**: No APK execution, Appium sessions, physical device runs, live Figma calls, or production DB writes were performed.
+
 ## Project 7 editable-field approval — 2026-12-10
 
 The user approved checking Full Name, Email, and Password on AUTO-UI-0032, 0036, 0040, 0044, 0092, 0096, 0100 and 0104. Portal records QA-1419 through QA-1426 and their versioned KB entries were verified in SQLite. The generator consumes each case's approved node list only for its recorded platform, screen and Figma version. The existing case definitions and portal script files were preserved.

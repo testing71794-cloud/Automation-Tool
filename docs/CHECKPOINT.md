@@ -4,6 +4,13 @@
 
 [Project 7 Android developer handoff](PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md) records the three proposed locator mappings and includes a ready-to-send developer note. The eight affected cases remain blocked pending developer confirmation.
 
+## Full regression & handover verification — 2026-12-10 (Cursor)
+
+- **Backend regression**: `pytest backend/tests -q --tb=short` — **314 passed, 1 skipped, 0 failed** (0 remaining regressions).
+- **Frontend build**: `tsc -b && vite build` — **0 errors** (1.93s).
+- **Protected execution engine**: **0 diff** (`executor.py`, `session.py`, `nav.py`, `devices.py`).
+- **Local DB / API / UI & Project 7 (read-only)**: `PRAGMA quick_check: ok`; backend `:8000` and frontend `:5173` both HTTP 200; Project 7 has 30 screens, 120/120 approved cases, 120/120 `syntax_valid=1` Android scripts, 120-script ZIP archive integrity OK (`bad_crc=None`), coverage `navigation 88/188`, `functional 27/124`, `ui 177/343`, `element 204/467`. No live device, Appium, Figma, or DB mutations performed.
+
 ## Project 7 editable-field approval — 2026-12-10
 
 The user approved checking Full Name, Email, and Password on AUTO-UI-0032, 0036, 0040, 0044, 0092, 0096, 0100 and 0104. Portal records QA-1419 through QA-1426 and their versioned KB entries were verified in SQLite. The generator consumes each case's approved node list only for its recorded platform, screen and Figma version. The existing case definitions and portal script files were preserved.
