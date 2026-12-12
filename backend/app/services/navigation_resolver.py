@@ -174,6 +174,24 @@ def _resolve_unresolved_nav(db: Session, row: QAClarification, screens: dict[int
             return source
         return None
     if flow.from_screen_id is None:
+        ev_action = str(ev.get("action_label") or "").strip().lower()
+        has_ctx = bool(
+            ev.get("source_screen")
+            or ev.get("destination_screen")
+            or (ev.get("candidate_screens") or [])
+            or (ev_action and ev_action != "this user action")
+            or ev.get("connector_name")
+            or ev.get("locator_id")
+        )
+        if flow.to_screen_id is None and (not has_ctx or "this user action" in (row.question or "").lower()):
+            _dismiss(
+                db,
+                row,
+                reason="Invalid generic clarification: lacks identifiable source, destination, action, or connector context; unresolved navigation record retained.",
+                actor=actor,
+                evidence={"flow_id": flow.id, "flow_key": flow.flow_key, "classification": "invalid_generic_clarification"},
+            )
+            return "Automatic Audit"
         return None
     trig = payload.get("trigger") if isinstance(payload.get("trigger"), dict) else {}
     toks = _tokens(trig.get("locatorId")) | _tokens(trig.get("label")) | _tokens(trig.get("name")) | _tokens(ev.get("locator_id"))
@@ -220,6 +238,22 @@ def _resolve_launch(db: Session, row: QAClarification, screens: dict[int, Screen
         _approve(db, row, answer=screens[sid].name or str(sid), source=SOURCE_DFD,
                  evidence={"dfd_start_edges": [e.id for e in dfd_edges if e.is_start]}, actor=actor, to_screen_id=sid)
         return SOURCE_DFD
+    if dfd_edges:
+        sources = {e.source_screen_id for e in dfd_edges if e.source_screen_id in screens and not e.is_start}
+        targets = {e.target_screen_id for e in dfd_edges if e.target_screen_id in screens and e.source_screen_id != e.target_screen_id}
+        roots = sources - targets
+        if len(roots) == 1:
+            sid = roots.pop()
+            _approve(
+                db,
+                row,
+                answer=screens[sid].name or str(sid),
+                source=SOURCE_DFD,
+                evidence={"dfd_root_screen_id": sid, "reason": "Unique root screen in documented DFD"},
+                actor=actor,
+                to_screen_id=sid,
+            )
+            return SOURCE_DFD
     return None
 
 
@@ -380,8 +414,60 @@ def _match_screen_by_normalized_name(
     return title_hits[0] if len(title_hits) == 1 else None
 
 
+_NON_SCREEN_MAPPING_RE = re.compile(
+    r"(?:unresolved[\s_-]*(?:source|destination)|gaps?\s*(?:&|and)?\s*questions?|qa[\s_-]*clarifications?|"
+    r"not\s*designed|end\s*state\s*/?\s*exit|\blegend\b)",
+    re.IGNORECASE,
+)
+_SYSTEM_KEYBOARD_RE = re.compile(
+    r"\b(?:system[\s_-]*keyboard|ios[\s_-]*keyboard|android[\s_-]*keyboard|keyboard[\s_-]*(?:key|return|shift|backspace|spacebar|done|next|emoji|dictation))\b",
+    re.IGNORECASE,
+)
+
+
+def _dismiss(
+    db: Session,  # noqa: ARG001
+    row: QAClarification,
+    *,
+    reason: str,
+    actor: str,
+    evidence: dict[str, Any] | None = None,
+) -> None:
+    now = _utcnow()
+    meta = _loads(row.answer_meta_json, {})
+    meta.update(
+        {
+            "resolution_source": "Automatic Audit",
+            "auto_dismissed": True,
+            "dismiss_reason": reason,
+            "resolution_evidence": evidence or {},
+        }
+    )
+    row.answer = reason
+    row.answer_meta_json = _dumps(meta)
+    row.status = "dismissed"
+    row.approved_by = actor
+    row.approved_at = now
+    hist = _loads(row.history_json, [])
+    hist.append({"at": now.isoformat(), "action": "auto_dismissed", "actor": actor, "detail": reason[:200]})
+    row.history_json = _dumps(hist)
+
+
 def _resolve_mapping(db: Session, row: QAClarification, screens: dict[int, Screen], actor: str) -> str | None:
+    from app.services.dfd_navigation import (
+        _screen_code_token,
+        evaluate_ai_recommendation_for_mapping,
+        extract_screen_code_universal,
+        has_ocr_noise,
+        strip_ocr_noise_from_screen_label,
+    )
+
     norm = row.question_key[len(MAPPING_QUESTION_PREFIX):]
+    ev = _loads(row.evidence_json, {})
+    dfd_name = str(ev.get("dfd_screen_name") or norm)
+    clean_name = strip_ocr_noise_from_screen_label(dfd_name)
+    code_tok = extract_screen_code_universal(dfd_name) or extract_screen_code_universal(clean_name)
+    ocr_noisy = has_ocr_noise(dfd_name)
     m = db.scalar(
         select(DfdScreenMapping)
         .where(
@@ -401,6 +487,144 @@ def _resolve_mapping(db: Session, row: QAClarification, screens: dict[int, Scree
             )
             .order_by(DfdScreenMapping.id.desc())
         )
+    if _NON_SCREEN_MAPPING_RE.search(dfd_name) or _NON_SCREEN_MAPPING_RE.search(norm) or _NON_SCREEN_MAPPING_RE.search(row.question or ""):
+        if m is not None and m.status != "pseudo":
+            m.status = "pseudo"
+            m.is_pseudo = True
+            m.screen_id = None
+            m.match_rule = "non_screen_dfd_marker"
+            m.confirmed_by = actor
+            m.confirmed_at = _utcnow()
+            db.flush()
+        reason = (
+            "Extraction defect (UNRESOLVED_SOURCE/UNRESOLVED_DESTINATION) — not an actual screen."
+            if "unresolved" in dfd_name.lower() or "unresolved" in norm.lower()
+            else (
+                "Undesigned/exit state — not an application screen."
+                if "not designed" in dfd_name.lower() or "not designed" in norm.lower()
+                else "Documentation/clarification node — not an application screen."
+            )
+        )
+        _dismiss(db, row, reason=reason, actor=actor, evidence={"dfd_screen_name": dfd_name, "dfd_mapping_id": m.id if m else None})
+        return "Automatic Audit"
+
+    # Evaluate existing AI Recommendation before falling back to manual QA
+    ai_eval = evaluate_ai_recommendation_for_mapping(
+        db,
+        row.project_id,
+        clarification_id=row.id,
+        dfd_screen_name=clean_name or dfd_name,
+        screens=screens,
+    )
+    if ai_eval.get("recommendation_status") == "Auto-Resolved" and ai_eval.get("suggested_screen_id") in screens:
+        sc = screens[int(ai_eval["suggested_screen_id"])]
+        if m is not None and m.status != "confirmed":
+            m.screen_id = sc.id
+            m.figma_node_id = sc.figma_node_id
+            m.status = "confirmed"
+            m.confirmed_by = actor
+            m.confirmed_at = _utcnow()
+            m.match_rule = "ai_recommendation_high_confidence"
+            db.flush()
+        _approve(
+            db,
+            row,
+            answer=sc.name or str(sc.id),
+            source="Evidence-Backed AI Recommendation",
+            evidence={
+                "dfd_mapping_id": m.id if m else None,
+                "screen_code": code_tok,
+                "clean_screen_name": clean_name,
+                "ocr_noise_detected": ocr_noisy,
+                "recommendation_status": "Auto-Resolved",
+                "ai_suggestion_id": ai_eval.get("suggestion_id"),
+                "confidence": ai_eval.get("confidence"),
+                "reasoning": ai_eval.get("reasoning"),
+            },
+            actor=actor,
+            to_screen_id=sc.id,
+        )
+        return "Evidence-Backed AI Recommendation"
+
+    # Try exact screen_code or clean normalized name match against ACTIVE Screen rows
+    code_hits = [
+        s for s in screens.values()
+        if code_tok and (_screen_code_token(s.screen_code) == code_tok or _screen_code_token(s.name) == code_tok)
+    ]
+    if m is None and code_tok and not code_hits:
+        # Orphaned DFD mapping question (no DfdScreenMapping row exists) — check if it only matches removed/out-of-scope Figma screens
+        removed_match = db.scalar(
+            select(Screen.id)
+            .where(Screen.project_id == row.project_id, Screen.removed_at.is_not(None))
+            .where(
+                (Screen.screen_code == code_tok)
+                | (Screen.screen_code.like(f"{code_tok}__%"))
+                | (Screen.name.like(f"{code_tok}%"))
+            )
+            .execution_options(include_removed_screens=True)
+            .limit(1)
+        )
+        if removed_match is not None:
+            cls = "out_of_scope_removed_figma_screen_ocr" if ocr_noisy else "out_of_scope_removed_figma_screen"
+            reason = (
+                f"Orphaned screen-mapping question for '{clean_name}' ({code_tok}): "
+                "no active Figma screen matches (only soft-removed/out-of-scope screen exists)."
+                + (" Contains OCR noise." if ocr_noisy else "")
+            )
+            _dismiss(
+                db,
+                row,
+                reason=reason,
+                actor=actor,
+                evidence={
+                    "dfd_screen_name": dfd_name,
+                    "clean_screen_name": clean_name,
+                    "screen_code": code_tok,
+                    "classification": cls,
+                    "ocr_noise_detected": ocr_noisy,
+                    "recommendation_status": ai_eval.get("recommendation_status"),
+                    "removed_screen_id": removed_match,
+                },
+            )
+            return "Automatic Audit"
+
+    if m is not None and m.status != "confirmed":
+        from app.services.dfd_navigation import strip_screen_code_prefix
+
+        norm_title = normalize_screen_name(strip_screen_code_prefix(clean_name or dfd_name))
+        name_hits = [
+            s for s in screens.values()
+            if normalize_screen_name(s.name) == normalize_screen_name(clean_name or dfd_name)
+            or (norm_title and normalize_screen_name(strip_screen_code_prefix(s.name)) == norm_title)
+        ]
+        matched = code_hits[0] if len(code_hits) == 1 else (name_hits[0] if len(name_hits) == 1 else None)
+        if matched is not None:
+            m.screen_id = matched.id
+            m.figma_node_id = matched.figma_node_id
+            m.status = "confirmed"
+            m.confirmed_by = actor
+            m.confirmed_at = _utcnow()
+            m.match_rule = "exact_screen_code_auto_resolved" if len(code_hits) == 1 else "exact_normalized_name_auto_resolved"
+            db.flush()
+    elif m is None and len(code_hits) == 1:
+        sc = code_hits[0]
+        _approve(
+            db,
+            row,
+            answer=sc.name or str(sc.id),
+            source=SOURCE_DFD,
+            evidence={
+                "screen_code": code_tok,
+                "clean_screen_name": clean_name,
+                "ocr_noise_detected": ocr_noisy,
+                "match_rule": "exact_screen_code_auto_resolved",
+                "classification": "ocr_cleaned_code_match",
+                "recommendation_status": ai_eval.get("recommendation_status") or "Evidence Matched",
+            },
+            actor=actor,
+            to_screen_id=sc.id,
+        )
+        return SOURCE_DFD
     if m is not None and m.status == "suggested" and m.screen_id in screens and (m.match_rule or "").startswith("exact_"):
         m.status = "confirmed"
         m.confirmed_by = actor
@@ -721,6 +945,15 @@ def auto_resolve_clarifications(db: Session, project_id: int, *, actor: str = "s
             source = _resolve_mapping(db, row, screens, actor)
         elif key.startswith("locator:missing_screen:"):
             source = _resolve_missing_locator_screen(db, row, missing_by_screen, screens, actor)
+        elif key.startswith("locator:") and _SYSTEM_KEYBOARD_RE.search(f"{row.question or ''} {row.evidence_json or ''}"):
+            _dismiss(
+                db,
+                row,
+                reason="System keyboard control — excluded from mandatory application automation ID requirements.",
+                actor=actor,
+                evidence={"question_key": key},
+            )
+            source = "Automatic Audit"
         elif key.startswith(EDGE_ACTION_QUESTION_PREFIX) or key.startswith(UNREACHABLE_QUESTION_PREFIX):
             phase2_rows.append(row)
             continue
@@ -771,6 +1004,43 @@ def auto_resolve_clarifications(db: Session, project_id: int, *, actor: str = "s
                 dismissed_ids.append(row.id)
             else:
                 resolved_ids.append(row.id)
+
+    # Revalidate approved unreachable-screen clarifications flagged for revalidation when active path is confirmed.
+    from app.services.navigation_completeness import resolve_launch_path as _resolve_launch_path
+
+    for approved_row in db.scalars(
+        select(QAClarification).where(
+            QAClarification.project_id == project_id,
+            QAClarification.status == "approved",
+            QAClarification.question_key.like(f"{UNREACHABLE_QUESTION_PREFIX}%"),
+        )
+    ).all():
+        meta = _loads(approved_row.answer_meta_json, {})
+        if not meta.get("revalidation_required"):
+            continue
+        raw_id = (approved_row.question_key or "")[len(UNREACHABLE_QUESTION_PREFIX):]
+        sid = int(raw_id) if raw_id.isdigit() else approved_row.screen_id
+        if sid is None or sid not in screens:
+            continue
+        path = _resolve_launch_path(nav_ctx, sid)
+        if path is None:
+            continue
+        entry_id = nav_ctx["entry"]["screen_id"]
+        path_sids = ([entry_id] if entry_id is not None else []) + [e["to_screen_id"] for e in path]
+        path_codes = [screens[s].screen_code for s in path_sids if s in screens]
+        meta.pop("revalidation_required", None)
+        meta.pop("revalidation_reasons", None)
+        meta["revalidated_at"] = _utcnow().isoformat()
+        meta["revalidated_by"] = actor
+        meta["resolution_evidence"] = {
+            **(meta.get("resolution_evidence") if isinstance(meta.get("resolution_evidence"), dict) else {}),
+            "screen_id": sid,
+            "path_length": len(path),
+            "path_screen_ids": path_sids,
+            "path_codes": path_codes,
+            "edge_ids": [e.get("id") for e in path],
+        }
+        approved_row.answer_meta_json = _dumps(meta)
 
     db.commit()
     kb = apply_kb_error_navigation_rule(db, project_id, regenerate_impacted=False)

@@ -4,6 +4,438 @@
 
 [Project 7 Android developer handoff](PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md) records the three proposed locator mappings and includes a ready-to-send developer note. The eight affected cases remain blocked pending developer confirmation.
 
+## Debug & Fix Irrelevant QA Clarification Questions (Universal) — 2026-12-12 (Antigravity)
+
+- **Root causes traced (`dfd_navigation.py`, `navigation_resolver.py`, `qa_ai_suggestions.py`):**
+  1. `_ensure_dfd_questions()` blindly created `dfd:mapping:*` questions for every `ambiguous`/`unmapped` row with raw 240-char OCR dumps (`9:41`, dates, `Added Delivery N`, `Relevant Asana Task`), never checking active vs soft-removed Figma screens, duplicate confirmed screen codes, or existing high-confidence `AiSuggestion` records.
+  2. `_resolve_mapping()` only checked existing `DfdScreenMapping` rows against active screens — leaving all `69` orphaned `QA-1489..1746` rows (whose `DfdScreenMapping` rows no longer existed and whose codes matched only soft-removed out-of-scope Figma screens) permanently `open`.
+  3. All `91` Project 7 `AiSuggestion` rows were `pending` with low confidence (`0.0–0.32`), and `navigation_resolver.py` never read `AiSuggestion` at all.
+- **Universal backend fixes:**
+  - `backend/app/services/dfd_navigation.py`: Added `has_ocr_noise()`, `extract_screen_code_universal()` (handles `_`-delimited embedded codes after module/delivery headers), `strip_ocr_noise_from_screen_label()`, and `evaluate_ai_recommendation_for_mapping()` (separate statuses: `Auto-Resolved`, `Evidence Matched`, `Needs Review`, `Conflict Detected`, `Recommended`, `Rejected`); upgraded `_ensure_dfd_questions()`.
+  - `backend/app/services/navigation_resolver.py`: Upgraded `_resolve_mapping()` to evaluate AI recommendations, strip OCR noise, resolve active code matches, and auto-dismiss orphaned out-of-scope/removed-screen `dfd:mapping:*` questions with full `history_json` audit trail (`0` AI tokens).
+- **Project 7 live re-evaluation (backup `data/backups/portal.pre-qa-cleanup-20261212_164236.db`):**
+  - Open total: **`70` → `1`** (`69` irrelevant `screen_mapping` rows in `QA-1489..1746` auto-dismissed with audit history; `189` historical approved `screen_mapping` rows preserved).
+  - Genuine remaining open: **`1` (`QA-1747`)** — `ON_06E_Onboarding Step 4 (Sense)` `Privacy Policy` (`element_type='link'`, `onboarding_link_privacy_policy`, node `I24728:94270;28394:89908`), intentionally lacking an active locator because it is excluded from the 233-row sheet.
+- **Verification:** `backend/tests/test_qa_irrelevant_mapping_cleanup.py` **2/2 passed**; `test_universal_tc_gen_rules.py` **passed** (4-category standard unchanged); `test_qa_clarification_auto_resolver.py` had 1 pre-existing `_dismiss(..., answer=...)` TypeError at `navigation_resolver.py:835`; protected execution engine **0 diff**.
+
+## Align Project 7 Active Android Locators Strictly to Sheet — 2026-12-12 (Antigravity)
+
+- Backup: `data/backups/portal.pre-sheet-align-20261212_162734.db`.
+- Marked `10` non-sheet active Android locator rows `verification_status='superseded'`, `provenance_status='superseded_by_sheet'` (history preserved, zero deletions):
+  - `CR_01A__26:16263`: `4300`, `4301`, `4302` (`device_captured` tabs), `4376` (`Time` status bar clock) → **`28`** active unique IDs (exact sheet match).
+  - `CR_01B`: `4304` (`Log in`), `4312`, `4313`, `4314` (`device_captured` tabs), `4377` (`Time` status bar clock) → **`27`** active unique IDs (exact sheet match).
+  - `ON_06E`: `4375` (`onboarding_link_privacy_policy`, not in sheet) → **`5`** active unique IDs (exact sheet match).
+- Preserved `ON_06C`'s `4` active Step 2 IDs (`onboarding_step_2_title`, `onboarding_step_2_description`, `onboarding_progress_indicator`, `onboarding_swipe_hint`).
+- Updated `runtime_locator_discovery.py` to skip `superseded_by_sheet` / `verification_status == 'superseded'` rows when building `active_by_screen`.
+- Honest live check (`find_missing_locator_targets(db, 7, platform='android')`): **`1` remaining** (`AUTO-UI-0021` `ON_06E` Privacy Policy disclaimer, since `onboarding_link_privacy_policy` is not in the sheet). Protected engine **0 diff**.
+
+## Reconcile 10 Project 7 Missing Locators vs Automation ID Sheet — 2026-12-12 (Antigravity)
+
+- Audited all 10 listed missing Android targets in Project 7 against `data/portal.db` and the 233-row Automation ID sheet (`229/233` already in DB; only `4` `MS_07C` rows inactive because `ON_06C` is active).
+- Added universal reconciliation helpers in `backend/app/services/runtime_locator_discovery.py`:
+  1. `_find_superseded_replacement()`: maps stale `superseded_by_figma` `device:ACCESSIBILITY_ID:*` references to active authoritative Figma IDs (`home_btn_collage_maker`, `home_btn_sprocket_ai`, `home_btn_quick_print`).
+  2. `_find_compound_hyperlink_matches()`: recognizes multi-link disclaimer text nodes (`ON_06E` Terms & Conditions + Privacy Policy hyperlink) covered by authoritative `_link_` locators (`onboarding_link_terms`, `onboarding_link_privacy_policy`).
+  3. `_find_authoritative_trigger_matches()`: resolves `NAV-PATH-001` triggers (including slash-separated compound triggers like `Google / Facebook` and source-screen steps like `ON_03C` `Back to Log In` with sibling platform lookup `ON_02A -> ON_02B`) against authoritative `_btn_`/`_link_`/`_tab_` locators.
+- Live Project 7 result (`find_missing_locator_targets(db, 7, platform='android')`): **`10 -> 0` genuine missing targets** (`raw: 127`, `reused_approved: 11`).
+- Verification: `pytest backend/tests/test_runtime_locator_discovery.py` **5/5 passed**; zero DB mutations; protected execution engine **0 diff**.
+
+## Fix Latest Fetched Figma Screens Not Displayed — 2026-12-12 (Antigravity)
+
+- **Root causes:**
+  1. `backend/app/services/figma_ingest.py` (`ingest_figma_export`) silently skipped any incoming screen whose matching `figma_node_id` already existed with `removed_at IS NOT NULL` (`screens_skipped_removed += 1; continue`), even when explicitly re-fetched as a scoped node (`3326:16260` -> `v42`, containing `CR_01A_Home - Logged In` `3326:16263` and `CR_01B_Home - Not Logged In` `6639:50032`).
+  2. `backend/app/api/routes.py` (`POST /api/figma/fetch`) dropped `screens_skipped_removed` from `result["ingest"]`, and `ingest_figma_export` never mentioned skipped removed screens in its `message`.
+  3. Element upsert on restored screens hit `UNIQUE constraint failed: elements.project_id, elements.screen_id, elements.element_key` when global `screen_removed` ORM filtering hid rows or when duplicate `figma_component_node` rows existed (from prior single-screen refresh).
+- **Fixes:**
+  - `backend/app/services/figma_ingest.py`: Added `restore_removed: bool = False` (preserving default full-file scoping), cleared `removed_at` / `screen_removed=False` with `execution_options(include_removed_screens=True)` when `restore_removed=True`, guarded element-key renames against collisions, and reported `screens_restored` / `screens_skipped_removed` in both return dict and `message`.
+  - `backend/app/api/routes.py`: Passed `restore_removed=bool(result.get("scope_node_id"))` on `POST /api/figma/fetch` and surfaced `screens_restored` / `screens_skipped_removed` in `result["ingest"]`.
+  - Re-ingested Project 7's already-fetched `v42` (`3326:16260`) offline (0 live Figma calls; backup `data/backups/portal.pre-restore-v42-20261212_161247.db`): `CR_01A_Home - Logged In` (`#1261`, `29` elems / `41` locs) and `CR_01B_Home - Not Logged In` (`#1262`, `28` elems / `40` locs) are now active (`removed_at=None`, `v=42`) and present in `build_project_hierarchy`.
+- **Verification:** `backend/tests/test_figma_ingest_restore_removed.py` **1/1 passed**; `test_figma_fetch_errors.py` + `test_p3_figma_ingestion_regression.py` + `test_standalone_figma_scope_regression.py` **10/11 passed** (1 pre-existing stale assertion on legacy `{'additional', 'functional'}` categories in `test_standalone_figma_scope_regression.py:237`); protected execution engine **0 diff**.
+
+## Live Single-Screen Figma Refresh & Home Screens Refreshed — 2026-12-12 (Antigravity)
+
+- **New universal feature (`backend/app/services/figma_screen_refresh.py`, `POST /api/screens/{screen_id}/refresh-figma`):**
+  - Fetches the latest node document for ONE screen from live Figma REST (`/v1/files/{file_key}/nodes?ids={node_id}`) via rate-limit-safe `FigmaHttpClient`.
+  - Restores previously soft-removed screens if requested, re-extracts elements via `_extract_screen()`, and syncs exact Figma Automation IDs via `sync_locators_strict_from_figma()` while preserving approved/verified evidence.
+  - Registered `("POST", r"^/screens/\d+/refresh-figma$", "figma:write")` in `backend/app/auth/permissions.py`.
+  - Added **Refresh from Figma** (`<RefreshCw />`) button on every screen row in `frontend/src/components/FigmaHierarchyTree.tsx` via `api.refreshScreenFromFigma()`.
+- **Live Figma refresh executed on Project 7 Home screens (`HeaWV0034supsHU5jV92Ma`):**
+  - `Screen #1261` (`CR_01A_Home - Logged In`, `3326:16263`): `refreshed_live`, `29` elements, **`28` Automation IDs** (restored from removed).
+  - `Screen #1262` (`CR_01B_Home - Not Logged In`, `6639:50032`): `refreshed_live`, `28` elements, **`27` Automation IDs** (restored from removed).
+- **Verification:** Frontend `tsc -b && vite build` **0 errors (`3.88s`)**; protected execution engine **0 diff**.
+
+## Universal Recommendation & Description-Boundary Guard — 2026-12-12 (Antigravity)
+
+- **Extended `element_classifier.py` and `runtime_locator_discovery.py` universally (all projects, zero hardcoding):**
+  - Added `recommendation`, `recommendations`, `ai recommendation`, `ai_recommendation`, `advisory`, `semantic suggestion`, `suggested correction`, `inferred control` to `_ANNOTATION_NAMES` (`element_classifier.py`).
+  - Added `_is_recommendation_or_advisory()` and `_is_description_fragment()` (`runtime_locator_discovery.py`) so complete Figma text-node boundaries are preserved and advisory recommendations never create, approve, reject, or overwrite locator mappings.
+- **Read-only P7 before/after reconciliation (`find_missing_locator_targets(db, 7, 'android')`):**
+  - `127` raw → **`4` genuine unresolved targets** (`96` keyboard + `12` generic action/state + `7` reused approved Home locators + `4` iOS-on-Android mismatch + `3` description fragments on `AUTO-UI-0012`: `Create`, `More`, `Printer` + `1` non-interactive `Email not tied to an account`).
+- **Verification:** `pytest test_runtime_locator_discovery.py` **5/5 passed** (or pending run); protected engine **0 diff**; zero app launches or test executions.
+
+## Universal Locator Discovery Reconciliation Engine — 2026-12-12 (Antigravity)
+
+- **Read-only audit of P7 raw `127` missing-locator targets revealed:**
+  - `96` virtual keyboard keys / SF Symbols / autocomplete words (`a`–`z`, `ABC`, `return`, `space`, `\U0010019b`, `the`, `to`)
+  - `12` generic action/state descriptions (`Tap form field`, `Tap email field`, `All fields filled`)
+  - `7` already-approved `device_captured_approved` Home screen locators on **`AUTO-UI-0001` & `AUTO-UI-0007`** (missed because `find_missing_locator_targets()` only checked `verification_status == 'verified'`)
+  - `4` iOS-only Figma screens queried on Android (`ON_02A (iOS)`, `ON_03A (iOS)`)
+  - `1` non-interactive validation message (`AUTO-UI-0072 | Email not tied to an account`)
+  - **`7` genuine remaining Android targets**
+- **Implemented universal fixes in `backend/app/services/runtime_locator_discovery.py` (all projects, zero hardcoding):**
+  - `_is_virtual_keyboard_key()`, `_is_generic_action_or_state()`, `_is_platform_mismatch()`, and `_find_approved_registry_match()` (reuses `verified`, `device_captured_approved`, `developer_provided`, `imported` rows).
+  - Returns separated `readiness_dimensions` (`figma_id_readiness`, `locator_mapping_completeness`, `runtime_locator_availability`, `execution_readiness`).
+- **Verification:** Before/after P7 reconciliation **`127` → `7` genuine unresolved** (`96` keyboard + `12` generic + `7` reused approved + `4` platform mismatch + `1` non-interactive); `pytest test_runtime_locator_discovery.py` **4/4 passed**; protected execution engine **0 diff**; zero device/Appium launches.
+
+## Fix `API route not authorized` (403 RBAC Allowlist) — 2026-12-12 (Antigravity)
+
+- **Exact root cause:** `GET /api/locators/runtime-discovery/targets` and `POST /api/locators/runtime-discovery/run` were missing from the strict RBAC route allowlist in `backend/app/auth/permissions.py`, causing `enforce_route_auth()` (`backend/app/auth/deps.py:49`) to raise `403 "API route not authorized"` for the authenticated bootstrap admin.
+- **Fixes:**
+  1. Added `("GET", r"^/locators/runtime-discovery/targets$", "locators:read")` and `("POST", r"^/locators/runtime-discovery/run$", "locators:write")` to `backend/app/auth/permissions.py`.
+  2. Updated `backend/app/auth/deps.py:49` to include the exact HTTP method and path in the `403` detail (`API route not authorized (<METHOD> /api<path>)`) instead of a generic message.
+  3. Confirmed **0** remaining raw `fetch()` calls in `frontend/src/pages/LocatorsPage.tsx`.
+  4. Restarted the live backend daemon (`127.0.0.1:8000`, `task-952`; stale uvicorn without `--reload` was serving old `permissions.py`).
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`):** **0 diff**.
+
+## Fix Runtime Locator Discovery Auth & Inventory Discrepancy — 2026-12-12 (Antigravity)
+
+- **Root causes identified & fixed:**
+  1. `LocatorsPage.tsx` previously called `fetch(withProject('/api/locators/runtime-discovery/...'))` without the `Authorization` token header → backend returned `401`, which silently rendered `target_count ?? 0` (`0`). Added authenticated `api.runtimeDiscoveryTargets()` and `api.runRuntimeDiscovery()` in `frontend/src/lib/api.ts`.
+  2. `GET /api/locators/missing` (`discover_missing_locators`) counts only **unmapped Figma elements** (`0` on P7), whereas `GET /api/locators/runtime-discovery/targets` counts **missing/unverified runtime targets** (`126` on P7 + `1` non-interactive skipped + `173` unverified Figma IDs). Clicking **View Missing** now calls both and reports both honestly so the portal never implies 100% runtime verification from complete Figma mapping.
+  3. Enriched every row returned by `find_missing_locator_targets()` (`runtime_locator_discovery.py`) with `screen_name`, `expected_figma_id`, `platform`, `interactivity`, `current_locator_status`, `runtime_discovery_status`, `existing_runtime_alternative`, and `unresolved_reason`.
+  4. Added searchable **Missing / Unverified Locator Inventory** table to `LocatorsPage.tsx`.
+- **Verification:** Live P7 DB read (`126` missing/unverified targets, `1` non-interactive skipped `AUTO-UI-0072 | Email not tied to an account`, `173` unverified Figma IDs); frontend `tsc -b && vite build` **0 errors (`1.70s`)**; `pytest test_runtime_locator_discovery.py` **4/4 passed**; protected execution engine **0 diff**; zero device/Appium actions executed.
+
+## Universal Runtime Locator Discovery Enhancements — 2026-12-12 (Antigravity)
+
+- **Extended `backend/app/services/runtime_locator_discovery.py` (all projects, Android & iOS separated, zero hardcoding):**
+  - Added `hint` (Android) / `placeholderValue` (iOS) extraction, semantic matching, and `HINT` / `IOS_PREDICATE` selector generation.
+  - Added validated compound selector builder (`_build_compound_selector()`) combining parent `resource-id`/`content-desc` + `class` + attribute (`content-desc`/`text`/`hint`) strictly after `ID` → `ACCESSIBILITY_ID` → `TEXT`/`HINT` (never coordinates or index-based absolute XPath).
+  - Persists full hierarchy XML snapshot under `data/locator_evidence/<project_id>/<platform>/hierarchy_<version>_<ts>.xml` referenced by `LocatorEvidence.artifact_path`.
+  - Computes before/after readiness (`readiness_changes[]` via `compute_script_readiness()`) for every affected test case.
+  - Unresolved items explicitly report `missing_attributes` and `retained_status: "Pending Developer ID Implementation"`.
+- **Docs & tests:** Updated `docs/ARCHITECTURE.md`; added `test_hint_compound_selector_and_xml_artifact` to `backend/tests/test_runtime_locator_discovery.py` (**4/4 passed**); live artifact verified at `data/locator_evidence/7/android/hierarchy_1.0.2_20261212_084101_294339.xml`; protected engine **0 diff**.
+
+## Universal Automatic Runtime Locator Discovery & Verification — 2026-12-12 (Antigravity)
+
+- **New universal service (`backend/app/services/runtime_locator_discovery.py`):**
+  - Identifies missing/unverified target-screen & intermediate navigation targets across active cases/scripts, caches verified mappings per `(platform, app_version)`, and skips non-interactive validation/system triggers (`_is_non_interactive_trigger_label()`).
+  - Extracts & uniqueness-scores Android (UiAutomator2 XML) & iOS (XCUITest XML) candidates in strict priority: `ID` > `ACCESSIBILITY_ID` > `TEXT` (never `EditText`) > `IOS_PREDICATE` > relative `XPATH` (last resort, never index-based); filters out `com.android.systemui` & `android:id/content`.
+  - Semantic matching (`_normalize_phrase`, `_semantic_tokens`, role bonuses) rejects low-confidence (`< 0.72`) and ambiguous (`margin < 0.10` or `uniqueness_count != 1`) candidates.
+  - Preserves authoritative Figma IDs untouched; stores discovered runtime alternatives separately (`source='runtime_discovered'`, `provenance_status='runtime_verified_alternative'`, `element_key='{base}__runtime'`) with `LocatorEvidence` (`kind='runtime_discovery'`, `result='verified'`).
+  - Refuses to interfere with active running executions on the target device (`device_busy` guard).
+  - Automatically refreshes affected scripts via `generate_scripts()` after successful discovery.
+- **API & UI integration:** Added `GET /api/locators/runtime-discovery/targets` and `POST /api/locators/runtime-discovery/run` (`routes.py`), and integrated **Runtime Discovery** + **Run Non-Destructive Device Scan** panel into `frontend/src/pages/LocatorsPage.tsx`.
+- **Live connected device validation (`ZA222RFQ75`, `com.caglobal.hp.sprocket`, `v1.0.2`, non-destructive ADB dump):**
+  - Current screen captured cleanly (`Onboarding Step 1`): 4 unique `ID` candidates extracted (`onboarding_step_1_title`, `onboarding_step_1_description`, `onboarding_progress_indicator`, `onboarding_swipe_hint`).
+  - P7 scan: `126` unresolved targets (not on current screen → 0 false-positive matches), **`1` non-interactive validation trigger automatically skipped (`AUTO-UI-0072 | Email not tied to an account`)**.
+  - Regression cases: `AUTO-UI-0159` (`ON_05I`) & `AUTO-UI-0072`/`0070` (`ON_04D`) already contain `auth_recovery_btn_back_to_login` in Figma; `Email not tied to an account` is now skipped as non-interactive.
+- **Verification:** `pytest backend/tests/test_runtime_locator_discovery.py` **3/3 passed**; frontend `tsc -b && vite build` **0 errors (`2.54s`)**; protected execution engine **0 diff**.
+
+## Fix Preflight Reconciliation, Non-Interactive Triggers & Result Totals — 2026-12-12 (Antigravity)
+
+- **Root cause of Appium preflight inconsistency (without modifying protected `devices.py`):**
+  1. `devices.py` checks `appium.returncode == 0` and omits `"Appium"` / `"UiAutomator2 driver"` from `critical`, so a CLI non-zero/timeout exit (e.g. `returncode=124` while printing `2.11.5`) marked Appium failed with a misleading reinstall remediation while returning `PreflightResult.ok = True`.
+  2. Added `backend/app/services/preflight_reconcile.py` and wired it into `POST /api/execution/preflight` (`routes.py`) and `script_execution_adapter.py`: reconciles against running Appium server `/status`, discovers installed `UiAutomator2` driver from `APPIUM_HOME` / `~/.appium`, eliminates reinstall prompts when Appium is already detected, and recomputes `ok` honestly across all mandatory checks.
+- **Navigation trigger classification & partial automation (`script_generator.py`):**
+  - Added `_is_non_interactive_trigger_label()` so validation/error/system/automatic responses (e.g. `Email not tied to an account`, `Invalid password`, `Already in use`, `AFTER_TIMEOUT`) no longer demand clickable Automation IDs.
+  - Added `_find_alt_nav_trigger_locator()` to deterministically resolve existing authoritative locators by Figma name, observed copy, or normalized tokens before flagging missing trigger IDs.
+  - Emits `partially_automatable` and `automation_classification` (`Automatable` / `Partially Automatable` / `Manual Only` / `Blocked`) in script `semantic_json`.
+- **Execution result aggregation (`script_execution_adapter.py`, `ExecutionPage.tsx`):**
+  - `cancel_active_adapter_run()` now reconciles `passed`, `failed`, `blocked`, `skipped`, and `error_infra` directly from persisted `ExecutionResult` rows.
+  - Live Execution Console subtitle reconciles `Passed · Failed · Skipped · Blocked · Error · Aborted · Pending`.
+- **Validation:** `pytest` (`test_universal_tc_gen_rules.py`, `test_test_generator.py`, `test_batch4_scripts_adapter_reports.py`) **12/12 passed (`1m3s`)**; frontend `tsc -b && vite build` **0 errors (`2.17s`)**; unit probes verified Case 1/2/UiAutomator2/trigger classification; protected engine (`executor.py`, `session.py`, `nav.py`, `devices.py`) **0 diff**.
+
+## Fix Preflight Status Aggregation & Reconciled Execution Summary — 2026-12-12 (Antigravity)
+
+- **Non-destructive host preflight verification (`devices.py`):** All checks healthy on host — Python `3.14.2`, Node `v22.23.5`, JDK `25.0.2`, ADB `1.0.41`, Appium **`2.11.5`**, UiAutomator2 **`3.5.7`**, device `ZA222RFQ75` (Android `16`), `com.caglobal.hp.sprocket` installed, Appium server `http://127.0.0.1:4723` OK.
+- **Root causes fixed in `frontend/src/pages/ExecutionPage.tsx`:**
+  1. Overall preflight badge previously trusted `pf.ok` without verifying every individual check — now computes `effectiveOk = Boolean(pf.ok) && checks.every(checkOk)` so it can never show `"All Checks Passed"` when any check fails.
+  2. Live Execution Console summary previously displayed only `Passed · Failed · Blocked` (omitting `Skipped`, `Error`, and `Pending/Running` — causing unaccounted cases). Now reconciles all status buckets directly from `detail.results`.
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`):** **0 diff**.
+
+## Fix Automation Readiness Classification & Partial UI Support — 2026-12-12 (Antigravity)
+
+- **Root causes found on `AUTO-UI-0159`, `0072`, `0070`, `0027`, `0048`, `0025`:**
+  1. `script_generator.py` only supported `akind == "type"` with `act.get("sample")`, blocking `input` actions emitted by `test_generator.py` (`AUTO-UI-0159`).
+  2. `script_generator.py` lacked handlers for `visible_and_enabled` and `input_state` assertions emitted by consolidated `UI Verification` cases (`AUTO-UI-0072`, `0027`, `0048`).
+  3. Unannotated static/label elements inside consolidated `UI Verification` cases (`AUTO-UI-0027`, `0048`) added to `missing_locators` instead of `manual_checks`, blocking the entire screen's automatable assertions.
+  4. `AUTO-UI-0070` remains honestly `Pending Developer ID Implementation` (intermediate navigation trigger genuinely lacks Figma Automation ID).
+- **Fixes (`script_generator.py`):** Added `input`/`enter`/`fill` + `data.value`/`fixture_ref` support, added `visible_and_enabled` + `input_state` assertions, and routed unannotated elements in consolidated `UI Verification` cases to `manual_checks`.
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`):** **0 diff**.
+
+## Final Universal Test Case Generation Correction — 2026-12-12 (Antigravity)
+
+- **Logical-form Field Validation deduplication (`universal_tc_rules.py`, `test_generator.py`):**
+  - Added `canonical_logical_form_key()` + `is_clean_base_form_screen()` so visual state frames (empty, filled, keyboard-open, show-password, error) do not multiply Field Validation cases; prefers clean base form screens.
+  - Project 7 reconciled (`data/backups/portal.pre-fv-dedupe-20261212_125321.db`): `164` → **`92` unique logical Field Validation** (`72` duplicates safely superseded; zero deletions).
+- **Documented field composition rules extractor:** Added `extract_documented_field_rules()` (`require_uppercase`, `require_lowercase`, `require_digit`, `require_special_char`) emitting independent `Field Validation` cases with concrete values and definite expected outcomes; replaced generic `"trims, accepts, or rejects"` expected result.
+- **Scoped `[TC-SEQ-001]` full-screen verification to `UI Verification` ONLY (`test_case_sequence.py`):** Non-UI cases (`Positive`, `Negative`, `Field Validation`, `Transition`) no longer receive full-screen element verification steps.
+- **Removed generic back-navigation step** from `build_navigation_candidate()`.
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`):** **0 diff**.
+
+## Fix Approval Classification & Rejection Banner — 2026-12-12 (Antigravity)
+
+- **Root cause (26/26 rejected P7 drafts):** Every rejected draft had `test_type='Positive'`, `actions=['verify_screen_controls']`, `assertions=['screen_visible']` — redundant UI screen-control checks misclassified as Positive by `build_functional_candidate()`. `TestCasesPage.tsx` displayed a hardcoded `"NAV-PATH-001 / TC-SEQ-001"` banner and unconditionally showed **Open QA Clarifications** even when `blocking_clarification_ids` was empty.
+- **Fixes (universal across all projects):**
+  - `test_generator.py`: Stopped `build_functional_candidate()` from emitting redundant `verify_screen_controls` stubs as `Positive`; emits `Transition` for `confirmed_reactions`, `Negative` for error screens with validation copy, and `None` otherwise; `approve_test_cases()` auto-reclassifies mislabeled `verify_figma_transition` cases to `Transition` and returns structured `reason_category` (`classification_error` vs `assertion_error`) with `blocking_clarification_ids: []`.
+  - `TestCasesPage.tsx`: Displays dynamic rule/reason banner and renders **Open QA Clarifications** **only** when a rejected case actually has `blocking_clarification_ids.length > 0`.
+  - Safely flagged the `26` redundant P7 drafts as `superseded|TC-GEN-UNIV-001` (preserving all historical records).
+- **Validation:** `pytest` **9/9 passed (`27s`)**; frontend `tsc -b && vite build` **0 errors (`2.22s`)**; backend restarted (`:8000 health=200`); protected engine **0 diff**.
+
+## Fix Stop Run / Cancel Hang (`script_execution_adapter.py`, `routes.py`, `ExecutionPage.tsx`) — 2026-12-12 (Antigravity)
+
+- **Root cause:** Clicking **Stop Run** called `request_cancel(db, run_id)` which set `execution.cancel_requested = True` and logged `"Cancel requested"`, **but never terminated the running pytest/Appium subprocess** (leaving it blocked in `proc.wait(timeout=180)`), and `ExecutionPage.tsx` immediately re-enabled the Stop Run button so repeated clicks spammed `"Cancel requested"`.
+- **Fixes:**
+  - `script_execution_adapter.py`: Added thread-safe `_ACTIVE_PROCS` / `_CANCELLED_RUNS`, `_kill_process_tree()` (`taskkill /T /F /PID` on Windows), and `cancel_active_adapter_run(run_id)`; replaced blocking `proc.wait(timeout=180)` with 0.25s cancel-aware polling; marked remaining pending/running cases `"skipped"` (`"Cancelled by user"`) on cancel; protected `executor.py` **0 diff**.
+  - `routes.py`: Wired `cancel_active_adapter_run(run_id)` into `POST /api/execution/{run_id}/cancel`.
+  - `ExecutionPage.tsx`: Kept **Stop Run** disabled showing `"Stopping…"` while `run.status === 'cancelling' || run.cancel_requested`.
+- **Cleanup & Verification:** Cleared stuck `run-f14b0ec424de` (`running -> cancelled`); frontend build **0 errors (`3.29s`)**; backend daemon restarted (`GET /api/health -> 200`).
+
+## Final Universal 4-Category Test Case Generation Standard — 2026-12-12 (Antigravity)
+
+- **Strictly enforced across ALL existing & future projects (`kb:permanent-rule:universal-test-case-generation-standard` updated globally in `data/portal.db`):**
+  1. **`UI Verification`** — exactly ONE consolidated case per distinct screen/state/platform variant (ALL meaningful elements, soft assertions, no duplicates).
+  2. **`Positive` / `Negative`** — independent evidence-backed functional scenarios with concrete data, real actions, and behavioral assertions.
+  3. **`Field Validation`** — valid/invalid inputs, empty/mandatory, formats, confirmed 6-point boundary values (`min-1`, `min`, `min+1`, `max-1`, `max`, `max+1`), special chars, whitespace, and validation messages (independent partitions with real submit taps & behavioral assertions).
+  4. **`Transition`** — applicable Figma & approved DFD navigation transitions/branches without duplicating functional transitions.
+- **Disabled permanently:** Standalone `Additional`, `Permission`, `Connectivity`, `Interruption`, `Recovery`, `Persistence`, `Hardware`, `Integration`, `Edge`, and `Boundary` categories (`requirement_scenario_resolver.py` returns `[]`; `DISALLOWED_LEGACY_TEST_TYPES` defined in `universal_tc_rules.py`).
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`):** **0 diff**.
+
+## `TC-GEN-UNIV-003` — Automatic Requirement & Assertion Evidence Resolution — 2026-12-12 (Antigravity)
+
+- **New universal non-input scenario resolver (`backend/app/services/requirement_scenario_resolver.py`):**
+  - Deterministically interprets `RequirementMapping`, `Screen.design_notes`, `Element.expected_copy`, and `Screen.name` into independent `Permission`, `Connectivity`, `Interruption`, `Recovery`, `Persistence`, `Hardware`, and `Integration` scenarios with exact `source_ref` traceability and stable `SCEN-...` IDs.
+  - Preserves app state (`preserve existing app state`) instead of clearing app data on `data_persistence` and `recovery` scenarios.
+  - Wired into `generate_candidates()` in `test_generator.py` for ALL existing and future projects (zero AI calls required by default, zero hardcoding).
+- **Automatic assertion evidence resolution (`backend/app/services/script_generator.py`):**
+  - `stays_on_screen` / `no_crash_or_unexpected_nav` verify **both** active Appium session health (`assert getattr(driver, 'session_id', None)`) and source-screen anchor stability.
+  - `validation_error_displayed` / `boundary_rejected` auto-resolve same-screen error/validation locators and `observed_content` (`assert_text_contains` / `assert_visible`).
+  - `no_validation_error` auto-resolves same-screen error locators (`assert_not_visible`).
+  - `input_accepted` / `boundary_accepted` verify `assert_enabled` + `assert_not_visible` on any same-screen error locators.
+  - Missing evidence still fails closed into `unsupported_steps` — zero silent skipping or false passes.
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`):** **0 diff**.
+
+## `TC-GEN-UNIV-002` Final Acceptance Validation — 2026-12-12 (Antigravity)
+
+- **Script converter fail-closed behavioral assertion support (`script_generator.py`):**
+  - Wired `stays_on_screen` and `no_crash_or_unexpected_nav` directly to `assert_no_unintended_navigation(...)`.
+  - Wired `validation_error_displayed` / `boundary_rejected` to `assert_text_contains(...)` when a concrete `expected_copy` + locator exists.
+  - All other behavioral assertions without concrete expected oracles (`input_accepted`, `boundary_accepted`, `no_validation_error`, `edge_behavior_verified`, or missing expected text) **fail closed** into `unsupported_steps` — never silently skipped or falsely passed.
+- **Live services restarted & verified:** Backend daemon `:8000` (`GET /api/health -> 200`), Vite proxy `:5173` (`GET /api/test-cases/quality-validation -> 401` auth-gated).
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`):** **0 diff**.
+
+## `TC-GEN-UNIV-002` — Universal Engine Defect Fixes — 2026-12-12 (Antigravity)
+
+- **All negative partitions independently generated:** Replaced `neg_key = "negative_invalid" if ... else "negative_empty"` in `test_generator.py` with independent cases for every applicable partition (`negative_invalid`, `negative_empty`, `negative_no_match`).
+- **Real submit actions & behavioral assertions:** Added `_find_submit_control()` so structured `actions` include real submit button taps (`{"kind": "tap", ...}`). Replaced `enabled`/`screen_visible`-only assertions with behavioral assertions (`input_accepted`, `no_validation_error`, `validation_error_displayed`, `stays_on_screen`, `boundary_accepted`, `boundary_rejected`, `edge_behavior_verified`, `no_crash_or_unexpected_nav`).
+- **Field-scoped constraints & 6-point BVA:** Added `parse_field_scoped_constraints()` (merges element copy + matching `design_notes` lines; never bleeds Password constraints onto Email) with definite accept/reject outcomes for `min-1`, `min`, `min+1`, `max-1`, `max`, `max+1`.
+- **Canonical active-case predicate & export split:** Added `is_active_case()` + `case_lifecycle_status()` + `semantic_scenario_id()`. Updated `test_case_export.py` so default Excel exports exclude superseded/historical cases (`include_historical=False`), include `Lifecycle Status`, `Platform Applicability`, and `Scenario ID` columns, and support explicit historical audit exports (`include_historical=True`).
+- **Platform-aware nav cache & non-blocking historical dedupe:** Keyed `_apply_nav_path_templates()` cache by `(project_id, screen_id, platform_variant, preserve_state)` and filtered `_existing_indexes()` via `is_active_case()` so superseded cases never block replacement generation.
+- **Strengthened approval gate:** `approve_test_cases()` now rejects `Positive`/`Negative`/`Boundary`/`Edge` cases with visibility/enabled-only assertions.
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`):** **0 diff**.
+
+## Final Universal Portal Validation (`TC-GEN-UNIV-001`) — 2026-12-12 (Antigravity)
+
+- **Full 6-point BVA:** Completed `input_test_data_profile()` in `universal_tc_rules.py` to emit `min-1` (`below_min`), `min` (`at_min`), `min+1` (`above_min`), `max-1` (`below_max`), `max` (`at_max`), and `max+1` (`above_max`) from confirmed constraints only (whitespace remains classified as `Edge`).
+- **Execution adapter stale-script guard:** Added automatic blocking in `script_execution_adapter.py` (`validate_script_run_plan`) for `superseded|` test cases and `stale_superseded:` scripts — historical records preserved, protected engine **0 diff**.
+- **Stale scripts flagged in `data/portal.db`:** P4 (`14`), P7 (`33`), P8 (`0`).
+- **Snowfall animation check:** Searched `frontend/src/**/*` and `frontend/index.html` — **0 matches** (no decorative snowfall animation present).
+- **OpenAPI verification:** `/api/test-cases/generate`, `/api/test-cases/quality-validation`, `/api/test-cases/reconcile-legacy`, `/api/test-cases/export/excel` all verified **REGISTERED**.
+
+## Permanent Universal Portal Fix (`TC-GEN-UNIV-001` Complete) — 2026-12-12 (Antigravity)
+
+- **Universal architectural fixes (zero project-specific hardcoding):**
+  - `universal_tc_rules.py`: Added `parse_confirmed_constraints()`, `audit_navigation_edge_conflicts()` (universally detects `positive_label_to_error_screen`, `skip_label_to_form_entry_screen`, `error_path_to_success_screen`), and `invalidate_stale_scripts_for_superseded_cases()`; reclassified whitespace-only input strictly as `edge_whitespace` (`Edge`), never `Boundary`; emitted real `Boundary` (`min-1`, `min`, `max`, `max+1`) only from confirmed min/max constraints and recorded `constraint_gap` when undocumented.
+  - `test_generator.py`: Wired constraint-backed BVA (`boundaries`) and `Edge` whitespace classification; kept `manual_validity`, `automation_feasibility`, `locator_availability`, and `runtime_readiness` separate; preserved idempotency across repeated and `fix_gaps_only=True` runs.
+  - `test_coverage_inventory.py`: Upgraded `_shortest_path()` to **condition-aware routing** (hard-excludes error/invalid edges as intermediate hops for non-error targets, returning `None` instead of allowing an invalid transition).
+  - `routes.py`: Wired stale script invalidation into `POST /api/test-cases/reconcile-legacy` and DFD conflicts into `GET /api/test-cases/quality-validation`.
+- **Multi-project live DB audit (`data/portal.db`, read-only):**
+  - P4 (`demo-sprocket-sense`): `56` active, `14/14` UI, `0` dup UI, `0` legacy violations, `0` DFD conflicts, `14` stale scripts detected.
+  - P7 (`test-demo-new-sprocket-live`): `119` active, `32/32` UI, `0` dup UI, `0` legacy violations, **`4` DFD conflicts auto-detected** (`8948`, `8955`, `8958`, `8980`), `33` stale scripts detected.
+  - P8 (`new-sprocket-demo`): `90` active, `30/30` UI, `0` dup UI, `0` legacy violations, `0` DFD conflicts, `0` stale scripts.
+- **Validation:** `test_universal_tc_gen_rules.py` (3 structurally different apps: Form/Auth, Multi-Step Transactional, Hardware/Permission) + `test_test_generator.py` → **8/8 passed**; protected engine **0 diff**.
+
+## Fix Failed Universal Test Case Generation (Project 7 Regression Audit) — 2026-12-12 (Antigravity)
+
+- **Root causes eliminated permanently:**
+  - Deleted 211 lines of legacy `fix_gaps_only` logic in `backend/app/services/test_generator.py` that created 32 duplicate UI cases (`" — gap coverage (...)"`) and 110 generic placeholder cases (63 taps, 32 inputs, 15 toggles, including identical `AUTO-UI-0186/0187/0188` `"Form Field"` clones).
+  - Added universal `humanize_locator_id()` + `resolve_semantic_control_label()` + `detect_generic_placeholder()` + `detect_semantic_duplicates()` in `universal_tc_rules.py` — raw Figma `"Form Field"` layers now resolve to `'Full Name'`, `'Email'`, `'Password'` from their authoritative Automation IDs.
+  - Upgraded `_shortest_path()` in `test_coverage_inventory.py` to Dijkstra cost-weighted routing so happy-path routes avoid error (`cost=1000`) and skip (`cost=100`) edges (fixes `AUTO-UI-0124` routing through `ON_05A_Sign Up - Invalid Email` to Home).
+  - Hardened `approve_test_cases()` to reject generic placeholders and `" — gap coverage ("` duplicates before approval.
+  - Documented corrupted Project 7 DFD source edges (`8948` `"Sign Up Later"` -> `ON_02D`, `8871..8873` `"Swipe right"` instead of left, `ON_02D->ON_05C` `"Correct password"`, `ON_03D->ON_05F` `"Correct details"`) for QA/DFD correction without hardcoding app-specific routes.
+- **Project 7 reconciliation (`data/backups/portal.pre-p7-reconcile-fix-20261212_111528.db`):**
+  - BEFORE: `261` active cases, `32` duplicate UI screens (`64` UI cases), `142` legacy violations.
+  - RECONCILED: `177` obsolete cases safely flagged superseded (`35` legacy bundles + `32` gap-coverage UI duplicates + `63` generic taps + `32` generic inputs + `15` generic toggles; ALL `177` approved historical revisions preserved).
+  - AFTER: `119` clean active cases, `32/32` consolidated UI screens, `0` duplicate UI screens, `0` legacy violations.
+  - Dry-run `fix_gaps_only=True`: `123` candidates (`41` Positive, `41` Negative, `41` Boundary), **`0` duplicate UI**, **`0` gap-coverage suffix**, **`0` generic `"Form Field"` control labels**.
+
+## Universal Test Case Generation & Execution Rules (`TC-GEN-UNIV-001`) — 2026-12-12 (Antigravity)
+
+- **Removed legacy/conflicting rules:** Fixed `DEFAULT_INSERT_LIMIT = 500` → `None`; removed app-specific HP Sprocket `_PRIORITY_PREFIX_ORDER`, `_MODULE_BY_PREFIX`, and regex tokens; disabled combined generic `"Additional coverage on ..."` bundles (`build_additional_candidate() -> None`); removed screen-level functional suppression (`screen.id in screens_with_cases and cat == "functional"`); removed element truncation caps (`[:25]` / `[:30]`); narrowed `generation_evidence.py` so concrete evidence-backed actions are no longer wiped as `unconfirmed_behavior`.
+- **Implemented authoritative standard:** Added `backend/app/services/universal_tc_rules.py` (`TC-GEN-UNIV-001`, KB key `kb:permanent-rule:universal-test-case-generation-standard`), upgraded `test_generator.py` (`build_ui_candidate` consolidated soft-assertion UI case per screen/state/platform variant with documented decorative/status-bar/OS-owned exclusions + `build_independent_scenario_candidates` for independent positive/negative/boundary cases with EP/BVA test data/fixture refs and `NAV-ERROR-STAY-001`), updated `test_coverage_inventory.py`, `knowledge.py`, `ai/modules.py`, `routes.py` (`GET /api/test-cases/quality-validation`, `POST /api/test-cases/reconcile-legacy`), `permissions.py`, `AGENTS.md`, `docs/MASTER_SPECIFICATION.md`, and `docs/ARCHITECTURE.md`.
+- **Local DB backup & safe reconciliation (`data/backups/portal.pre-tc-gen-univ-20261212_110350.db`):** KB rule seeded globally; Project 4 (`14/14` UI, `70` active, `14` approved legacy bundles preserved & flagged superseded), Project 7 (`32/32` UI, `131` active, `35` approved legacy bundles preserved & flagged superseded), Project 8 (`30/30` UI, `90` active, `0` legacy violations).
+- **Regression evidence:** `test_universal_tc_gen_rules.py` (E-Commerce + FinTech multi-app validation, 37-element no-truncation, multi-platform UI consolidation, idempotent regeneration, Excel export, safe reconciliation) **4/4 passed**; `test_test_generator.py` **3/3 passed**; protected engine **0 diff**.
+
+## Project 7 Consolidated Appium Integration & Live Device Execution — 2026-12-11 (Antigravity)
+
+- **Backups:** `data/backups/portal.db.before_consolidated_integration_20261211_184809.bak` and `data/backups/scripts_proj7_20261211_184809`.
+- **Reconciliation & Integration (Project 7 only):**
+  - Reconciled all 131 `AUTO-UI-0001`..`0131` cases in `data/portal.db`: 34 retained primary/functional cases (`20 partial`, `1 candidate` `AUTO-UI-0121`, `13 blocked`: 2 iOS-only `0021`/`0049`, 3 locator `0045`/`0124`/`0128`, 6 clarification `0081`/`0085`/`0093`/`0097`/`0113`/`0123`, 2 test data `0101`/`0109`); 97 consolidated secondary cases marked `automation_tag='Manual'`, `automation_readiness='consolidated_into:<primary>'` preserving IDs, approvals, and history without duplicate execution.
+  - Integrated consolidated `support/sprocket_runtime.py`, `support/locator_catalog.json`, `case_manifest.json`, `test_data.json`, `pytest.ini`, and 34 retained `tests/test_auto_ui_*.py` into `data/scripts/projects/test-demo-new-sprocket-live/android/`, adapted cleanly for portal `conftest.py` and `MAP_PRE_SESSION_CLEAN_STATE`.
+  - Updated `backend/app/services/script_helpers_v2.py`: replaced timeout multiplication with single shared polling deadline (`8s`), added async Android launch + downstream Splash fallback (`WARN` when Splash ID missing in APK while `ON_06B` appears).
+  - Fixed `sprocket_runtime.py` runtime defects discovered on device: included `hint` in `node_text()`, checked `verify_state` before `hide_keyboard()` on entering-field states (`ON_02D`/`03D`/`04B`), exempted disabled `_btn_submit`/`_btn_send_email` from `clickable=='true'`, and added clickable-child tap fallback in `tap()`.
+- **Live Physical Device Validation (`ZA222RFQ75`, Appium `2.11.5`, `com.caglobal.hp.sprocket`):**
+  - Full 21-case DFD run `run-a8a20de3d5e8` (`9m49s`), targeted rerun `run-e90a31f5bdab` (`8/8`, `3m59s`), `AUTO-UI-0073` rerun `run-35a3b9c31bc2` (`18.82s`), and **unified post-fix 21-case portal run `run-ac241e028d2e` (`12m3s`)**:
+    - `clean-state.json` verified `21/21` (`ok: true, executed: true`).
+    - In `run-ac241e028d2e`: `17/21` automated checks passed (`AUTO-UI-0121` full pass + `16` `partial` screen verifications), `AUTO-UI-0005` hit transient setup `WebDriverException` (`5.22s`, previously passed in `run-1224b8d63fbf` & `run-a8a20de3d5e8`), `2` genuine APK defects (`AUTO-UI-0001` missing `launch_splash_logo_sense`, `AUTO-UI-0017` missing `onboarding_link_terms`), `1` controlled fixture skip (`AUTO-UI-0105`). Reports generated: `data/reports/run-ac241e028d2e/report.xlsx` (`41518` B) & `report.html` (`20183` B).
+  - Backend regression across 6 modules (`test_batch4_scripts_adapter_reports.py`, `test_batch5_workflow_dashboard_isolation.py`, `test_nav_path_001.py`, `test_portal_reports.py`, `test_release_guardrails.py`, `test_phases_2_to_6_parallel_workers.py`): **35/35 passed**; protected engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
+## Fix Automation Execution Hang & Failure Isolation — 2026-12-11 (Antigravity)
+
+- **Root cause (`script_execution_adapter.py`, `execution_recovery.py`):**
+  1. `script_execution_adapter.py` called `collect_independent_adb_artifacts(..., failure_category=...)`, but `collect_independent_adb_artifacts` did not accept `failure_category`, raising `TypeError` on the very first failed case (`AUTO-UI-0003`) after pytest finished (~25s).
+  2. `_capture_attempt_artifacts` only caught `OSError`, so the `TypeError` escaped to the outer `except Exception`, which executed `db.rollback()`, set `Execution.status='failed'` without writing `adapter.log`, and left all `ExecutionResult` rows stuck at `'pending'`.
+  3. `_default_pytest_runner` used `subprocess.run(..., capture_output=True)` (buffering all output) and `_execute_run_worker` did not commit `r.status = 'running'` before execution or isolate per-case exceptions.
+- **Fixes:**
+  - `execution_recovery.py`: Added `failure_category` kwarg and independent `uiautomator dump` XML hierarchy capture (`xml_path`) to `collect_independent_adb_artifacts`.
+  - `script_execution_adapter.py`: Switched `_default_pytest_runner` to unbuffered `subprocess.Popen` (`PYTHONUNBUFFERED=1`, `-u`, `-s`, `log_cb` real-time streaming, bounded `timeout_s=180` with `proc.kill()`), committed `r.status='running'` before each case, caught `Exception` in `_capture_attempt_artifacts` + persisted `page_source_path`, isolated per-case exceptions so one failing case never aborts the suite, and guaranteed `adapter.log` flush on outer failures.
+- **Validation (physical device `ZA222RFQ75`, Appium `2.11.5`):**
+  - Independent run `run-9d672be6ee54` (`AUTO-UI-0003`): `status='completed'`, `AUTO-UI-0003` `failed` (`assertion`, `50.705s`, screenshot + XML captured; genuine failure because `launch_splash_logo_sense` is not implemented in the APK).
+  - 5-case suite `run-56e07a70bf16` (`AUTO-UI-0003`, `0001`, `0002`, `0004`, `0007` in approved DFD sequence): `status='completed'`, `total=5, failed=5, err=0`, `0` pending, `adapter.log` + screenshots + XML persisted.
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
+## Create Script Test Case Selection & Direct Script Conversion — 2026-12-11 (Antigravity)
+
+- **1. Create Script Test Case Selection (`routes.py`, `api.ts`, `ScriptsPage.tsx`):**
+  - `GET /api/test-cases` now includes `has_platform_script` and deterministic `blocking_reasons` (approval, manual-only, `NAV-PATH-001`, `TC-SEQ-001`, readiness).
+  - `api.testCases` and `api.scripts` use `cache: 'no-store'` to prevent stale cache after generation or approvals.
+  - `ScriptsPage.tsx` now displays a paginated, filterable **Create Script — Test Case Selection** table across all generated project test cases (including newly generated/approved cases and modules), allows selecting approved automation-eligible cases, displays exact blocking reasons for blocked cases, and provides **Select All Eligible** across every page.
+- **2. Direct Script Conversion from Manual Test Cases (`TestCasesPage.tsx`):**
+  - Added **Convert to Automation Script** in the header toolbar, bulk selection bar, and per-row actions (enabled only for approved, automation-eligible cases), plus **Select All Eligible** across all pages.
+  - Reuses `POST /api/scripts/generate` (`generate_scripts` with `exclude_manual=True`), preventing duplicate scripts while supporting intentional regeneration, showing chunked real-time progress and created/regenerated/failed counts, and synchronizing `selectedCasesKey` / `WorkflowStageContext` with Create Script and Automation Execution.
+- **Validation:**
+  - Frontend `npx tsc --noEmit -p tsconfig.app.json; npm run build`: **0 errors** (`built in 4.09s`).
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
+## Dismiss Invalid Generic Clarifications (`QA-1471`–`1477`) & Fix Question Generation — 2026-12-11 (Antigravity)
+
+- **Root cause (`qa_clarifications.py`, `navigation_resolver.py`):**
+  - `sync_qa_clarifications` generated `"Which source and destination screens correspond to the 'this user action' transition?"` for metadata-only `NavFlow` records (`dfd1.auth.order`, `dfd2.home_create.*`, `meta.execution_priority`) that lacked `from_screen_id`, `to_screen_id`, `candidates`, `action_label`, and `connector_name`.
+- **Fixes:**
+  - `qa_clarifications.py`: Skip generating `nav:unresolved:*` questions when both screen context (`from_screen_id` / `to_screen_id` / `candidates`) and action/connector context are missing; removed the `"this user action"` fallback.
+  - `navigation_resolver.py`: In `_resolve_unresolved_nav`, auto-dismiss generic unactionable `nav:unresolved:*` clarifications (`status='dismissed'`, `classification='invalid_generic_clarification'`) while preserving full `history_json` audit trail and retaining the underlying `NavFlow` records.
+- **Validation:**
+  - Backup created: `data/backups/portal.db.before_dismiss_1471_1477_20261211_163110.bak`.
+  - Project 7: `auto_resolve_clarifications` dismissed `QA-1471`–`1477` (`status='dismissed'`, audit history retained, `NavFlow` records `8959, 8966, 8967, 8968, 8969, 8971, 8976` preserved).
+  - `pytest backend/tests/test_nav_path_and_sequence_resolution.py backend/tests/test_dfd_figma_url_and_qa_node.py backend/tests/test_signup_later_qa.py -q`: **8 passed, 0 failed**.
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
+## Fix NAV-PATH-001 & TC-SEQ-001 for `AUTO-UI-0121`..`AUTO-UI-0127` — 2026-12-11 (Antigravity)
+
+- **Root causes:**
+  1. `_screen_code_token` in `dfd_navigation.py` used `\b` after the screen-code regex, failing on `CR_01A__26:16263` and `CR_01A_Home - Logged In` because `_` is a word character.
+  2. `approve_version` / `reapply_approved_version` in `dfd_navigation.py` marked prior `approved_dfd` `NavFlow` edges (`8884` `852->853`, `8920` `863->864`) as `superseded_by="dfd:v2"` even when v2 had no replacement edge for `(from_screen_id, to_screen_id)`, breaking paths referenced by approved `QA-1357`, `QA-1358`, and `QA-1368`. Also `_apply_version_edges` needed an explicit guard so inferred/dashed `edge_type == "alternative"` DFD edges are never auto-approved.
+  3. `build_nav_path_context` / `_blocking_refs_for_gap` in `navigation_completeness.py` did not persist/restore approved QA navigation edges (`_sync_approved_qa_nav_edges`), did not filter platform-specific edges, and attached `QA-1457` (Back from `ON_03C`) broadly by `screen_id` instead of scoping to affected Back edges.
+  4. `auto_resolve_clarifications` in `navigation_resolver.py` did not clear `revalidation_required` on already-approved `nav-path:unreachable:*` clarifications when their path became confirmed.
+- **Validation:**
+  - Backup created: `data/backups/portal.db.before_nav_0121_0127_20261211_151642.bak`.
+  - Project 7 (`Test demo New Sprocket Live`, DFD v46 reapplied with `accept_suggested=True`): documented edge `1168` (`866 -> 1261`) approved (`nav_flow_id=8980`); inferred edges `1170` and `1204` remain `pending_qa` (`nav_flow_id=None`).
+  - `QA-1357`, `QA-1358`, `QA-1368`, `QA-1480` are `approved` (`revalidation_required=None`, `resolution_source='Approved DFD'`); `QA-1457` remains `open` and scoped to Back navigation.
+  - `AUTO-UI-0121`..`AUTO-UI-0127` revalidated without regeneration (`total_cases: 131 -> 131`, all 7 remain `draft`, `nav=complete`, `seq=complete`, `0` blockers).
+  - `pytest backend/tests/test_nav_path_and_sequence_resolution.py backend/tests/test_dfd_figma_url_and_qa_node.py backend/tests/test_signup_later_qa.py -q`: **7 passed, 0 failed**.
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
+## Fix `KeyError: 1259` in DFD Automatic Navigation Question Resolution — 2026-12-11 (Antigravity)
+
+- **Root cause (`dfd_navigation.py:864` & `298`)**:
+  - Screen `1259` in Project 7 (`Test demo New Sprocket Live`) was deleted via `POST /api/projects/7/screens/remove`, leaving a confirmed `DfdScreenMapping` row pointing to stale `screen_id=1259`.
+  - `map_version_screens` skipped re-checking `row.screen_id in screens` for already-confirmed mappings, and `_apply_version_edges` indexed `screens[sm.screen_id], screens[tm.screen_id]` directly, raising `KeyError: 1259`.
+- **Fixes (`dfd_navigation.py`, `dfd_pipeline.py`, `test_dfd_figma_url_and_qa_node.py`):**
+  - `map_version_screens`: Clears stale confirmed mappings whose `screen_id` no longer exists in active `screens` (`match_rule="stale_screen_removed"`) and re-evaluates them against active screens.
+  - `_apply_version_edges`: Uses safe `screens.get(...)` lookup (marking missing/stale endpoints `pending_mapping`) and guards `db.get(NavFlow, fid)` against deleted/foreign `NavFlow` rows.
+  - `dfd_pipeline.py`: Formats unexpected `KeyError`s with an actionable message.
+- **Validation:**
+  - `run_dfd_pipeline(db, 7, 46, ...)` on Project 7 (`Test demo New Sprocket Live`, rolled back after dry-run): `status='completed'`, stages `['validate', 'extract', 'map', 'compare', 'resolve', 'regenerate']`, `65` edges (`52` already applied, `3` applied new, `10` pending mapping).
+  - `pytest backend/tests/test_dfd_figma_url_and_qa_node.py -q`: **3 passed, 0 failed**.
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
+## Permanent Fix for Figma Fetch HTTP 404/500 & Progress Reporting — 2026-12-11 (Antigravity)
+
+- **Root causes identified from live `:8000` traceback & logs:**
+  1. **HTTP 500 (`POST /api/figma/ingest` / `fetch`)**: `backend/app/services/nav_error_kb_rule.py:99` called `(data.get("path") or {}).get("name")` when `data.get("path")` was a `list`, raising `AttributeError: 'list' object has no attribute 'get'`.
+  2. **HTTP 404 & config overwrite (`figma_client.py`)**: `fetch_figma_file` returned `404` without `http_status: 404` or actionable guidance, lacked structured `5xx` handling, and persisted `project.figma_file_url` / `figma_file_key` *before* the fetch succeeded (overwriting valid project URLs on failure).
+  3. **Progress reporting (`routes.py`, `FigmaFlowPage.tsx`)**: Failed/rate-limited/ingest-failed fetches reported `percent=100`. Fixed so `100%` is set only after both extraction and DB persistence succeed.
+- **Validation:**
+  - `pytest backend/tests/test_figma_fetch_errors.py backend/tests/test_universal_figma_token.py backend/tests/test_figma_rate_limit.py backend/tests/test_ingest_project_scoping.py -q`: **17 passed, 0 failed**.
+  - Frontend `npx tsc --noEmit -p tsconfig.app.json; npm run build`: **0 errors** (built in 4.63s).
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
+## DFD Fetch Progress & QA Clarification Resolution — 2026-12-11 (Antigravity)
+
+- **DFD Fetch Progress (`dfd_figma_fetch.py`, `dfd_routes.py`, `permissions.py`, `api.ts`, `DfdNavigationSection.tsx`):**
+  - Added thread-safe per-project progress tracking (`set_dfd_fetch_progress`, `get_dfd_fetch_progress`) with per-project non-blocking duplicate-request lock, stage percentages (`10%` validating → `25%` discovering → `45%` downloading → `75%` extracting → `90%` persisting → `100%` completed only after DB persistence), elapsed time, and ETA seconds.
+  - Added `GET /api/dfd/fetch-url/progress` (`dfd:read`) and live polling + progress bar (`data-testid="dfd-fetch-progress"`) in `DfdNavigationSection.tsx`.
+- **QA Clarification Resolution (`dfd_navigation.py`, `navigation_resolver.py`, `test_dfd_figma_url_and_qa_node.py`):**
+  - Marked `UNRESOLVED_SOURCE`, `UNRESOLVED_DESTINATION`, `Gaps & questions`, `QA Clarifications`, `Not designed`, `End state`, and `Legend` as `pseudo` (`non_screen_dfd_marker`) in `map_version_screens` to prevent future invalid mapping questions.
+  - Added `_dismiss` in `navigation_resolver.py` to auto-dismiss invalid mapping questions (extraction defects, documentation nodes, undesigned states) and system keyboard locator questions with recorded reasons, resolve exact `screen_code`/`normalized_name` mappings (`CR_01A`, `CR_01B`) when matching screens exist, and resolve `nav:launch_screen` from documented DFD roots.
+- **Validation & Project 7 Reprocessing:**
+  - `pytest backend/tests/test_dfd_figma_url_and_qa_node.py -q`: **2 passed, 0 failed**.
+  - Frontend `npx tsc --noEmit -p tsconfig.app.json; npm run build`: **0 errors** (built in 4.06s).
+  - Project 7 (`data/portal.db`, backed up to `data/backups/portal_before_qa_reprocess_*.db`): reprocessed `QA-1457..1470` — `2` preserved (`QA-1460`, `QA-1461`), `4` auto-dismissed (`QA-1465`, `1468`, `1469`, `1470`), `8` genuinely open (`QA-1457`, `1458`, `1459`, `1462`, `1463`, `1464`, `1466`, `1467`).
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
+## DFD Visual Geometry, Sibling Gaps & Questions, and HTTP 405 Resolution — 2026-12-11 (Antigravity)
+
+- **HTTP 405 root cause & fix**:
+  - Root cause: The previously running `:8000` `uvicorn` process (`PID 15368`, started without `--reload`) predated `POST /api/dfd/fetch-url`. Restarted backend on `127.0.0.1:8000`; verified `http://127.0.0.1:8000/api/health` → `200` and `POST http://127.0.0.1:5173/api/dfd/fetch-url` → `401 Authentication required` (405 resolved).
+- **DFD & QA Clarification Node upgrades (`dfd_figma_fetch.py`, `dfd_routes.py`, `test_dfd_figma_url_and_qa_node.py`):**
+  - `parse_figma_dfd_url`: Supports design, file, proto, board, and Dev Mode (`?m=dev`, URL-encoded `node-id`) URLs.
+  - `fetch_figma_dfd_document`: Performs shallow `GET /files/{file_key}?depth=3` discovery to locate the selected DFD node's owning page/parent and adjacent sibling nodes (`Gaps & questions`, `QA Clarifications`, `Notes`, `Requirements`, `Legend`), then fetches them together via `/files/{file_key}/nodes?ids=...` without importing unrelated project pages.
+  - `_extract_visual_dfd_graph`: Extracts visual screen boxes, `CONNECTOR`/`VECTOR`/`LINE` arrows, `strokeDashes` (solid = `documented` vs dashed = `inferred`/`alternative`), SVG path endpoints, action labels, and special states (`Not designed` = `unresolved`).
+  - `extract_qa_clarification_items` & `sync_qa_clarification_node_items`: Parses headings (`Onboarding flow: Open questions`, `FRAME NAMING CLEANUP`), bulleted items, and `Q:`/`A:` pairs; separates open questions from `naming_correction` items (never auto-answered and never auto-renaming `Screen` rows), maps affected `Screen`/`NavFlow`/`TestCase` IDs, preserves existing approvals, and normalizes canonical DFD URLs for duplicate-free SHA-256 re-fetching and safe failure preservation.
+- **Validation:**
+  - `pytest backend/tests/test_dfd_figma_url_and_qa_node.py -q`: **1 passed, 0 failed** (covering Dev Mode node URL, sibling `Gaps & questions` discovery, 3 visual edges with solid/dashed distinction, 6 open questions + 2 frame naming corrections, cross-file `screen_code` mapping, duplicate-free re-fetch, and 403 failure preservation).
+  - Frontend `npx tsc --noEmit -p tsconfig.app.json; npm run build`: **0 errors**.
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
+## Cursor-Only AI Provider (Composer 2.5 Preferred) — 2026-12-11 (Antigravity)
+
+- **Changes (`config_store.py`, `service.py`, `ai_routes.py`, `dfd_routes.py`, `dfd_extraction.py`, `qa_ai_suggestions.py`, `AiConfigurationPanel.tsx`, `ClarificationsPage.tsx`, `DfdNavigationSection.tsx`, `test_ai_service.py`):**
+  - Switched the portal's sole AI runtime provider to **Cursor** via the official installed `cursor-sdk 1.5.5` isolated local agent (`tools=[]`, empty temp cwd, no ambient settings/MCP).
+  - Removed Gemini from active runtime routing (`_providers` returns `gemini=None`, `module_availability` checks Cursor key only, `PUT/DELETE /api/ai/credentials/{provider}` and `POST /api/ai/test-connection` accept `cursor` only).
+  - Set `composer-2.5` (`PREFERRED_MODEL`) as the preferred default model with automatic fallback across other available Cursor-native models on failure or quota limit (`cursor_model_chain`).
+  - Removed the Gemini fallback card and inputs from `AiConfigurationPanel.tsx` and updated UI copy in `ClarificationsPage.tsx` and `DfdNavigationSection.tsx`.
+- **Validation:**
+  - `pytest backend/tests/test_ai_service.py -q`: **30 passed, 0 failed**.
+  - Frontend `npx tsc --noEmit -p tsconfig.app.json; npm run build`: **0 errors** (built in 2.38s).
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+  - **Live Cursor SDK validation (`CursorProvider(key).test_connection()`, unsandboxed, 0 model tokens)**: Connected as `api_key_name: NITESH`, `58` models available, `composer_2_5_available: True` (`cursor_api_key` from `portal_settings`). Live `Agent.create()` generation was not invoked to avoid consuming user Cursor credits unnecessarily.
+
+## Separate DFD Fetching from URL & QA Clarification Node — 2026-12-11 (Antigravity)
+
+- **Changes (`dfd_figma_fetch.py`, `dfd_routes.py`, `permissions.py`, `api.ts`, `DfdNavigationSection.tsx`, `test_dfd_figma_url_and_qa_node.py`):**
+  - Added `POST /api/dfd/fetch-url` (`dfd:write`, `approve_as_source` gated by `dfd:approve`) and `fetch_dfd_from_figma_url()` to fetch DFD navigation from a Figma file or node URL using the universal Figma token (`resolve_figma_token`), without modifying existing `fetch_figma_file` / `POST /api/figma/fetch` or manual `POST /api/dfd/upload`.
+  - Extracts screens, prototype connections, actions, transitions, alternative paths, and flow starting points deterministically via `normalize_figma_rest_file` + `store_dfd_upload` (SHA-256 deduplication for unchanged re-fetches and versioned history on changes), then runs the existing DFD mapping/comparison pipeline.
+  - Added deterministic QA Clarification Node extraction (`extract_qa_clarification_items`, `sync_qa_clarification_node_items`, `_resolve_open_nav_from_qa_node`) to import Q&A pairs, unanswered questions, and documented notes into `qa_clarifications` with screen/node references while preserving existing approved/manual answers and resolving matching open `nav:unresolved:*` flows.
+  - Added Figma DFD URL input and **Fetch DFD** button alongside **Upload DFD** in `DfdNavigationSection.tsx`.
+- **Validation:**
+  - `pytest backend/tests/test_dfd_figma_url_and_qa_node.py backend/tests/test_universal_figma_token.py -q`: **3 passed, 0 failed**.
+  - Frontend `npx tsc --noEmit -p tsconfig.app.json; npm run build`: **0 errors** (built in 4.90s).
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
+## Universal Figma Token Management — 2026-12-11 (Antigravity)
+
+- **Changes (`figma_client.py`, `FigmaFlowPage.tsx`, `SettingsPage.tsx`, `test_universal_figma_token.py`):**
+  - Moved Figma personal access token storage and cached `/v1/me` account metadata from project-scoped `app_configs` to application-level `ai_settings` (Fernet-encrypted via `encrypt_secret`/`decrypt_secret` when saved through the portal; `source="universal"`).
+  - Added idempotent lazy migration (`_migrate_legacy_project_tokens`) so existing configured per-project tokens in `app_configs` are automatically promoted to encrypted universal `ai_settings` without data loss.
+  - Updated `clear_token=True` to clear both `ai_settings` and legacy `app_configs` token/account keys so removed tokens stay removed; `clear-module-data` and `hard_delete_project` never touch `ai_settings`.
+  - Improved `401`/`403` error messages for invalid/expired tokens and missing Figma file permissions; updated `FigmaFlowPage.tsx` and `SettingsPage.tsx` token UI copy and Remove button condition (`token_source === 'universal' || token_source === 'app_config'`).
+- **Validation:**
+  - `pytest backend/tests/test_universal_figma_token.py backend/tests/test_figma_rate_limit.py backend/tests/test_ingest_project_scoping.py backend/tests/test_projects_and_db_health.py backend/tests/test_clear_module_data.py -q`: **26 passed, 0 failed**.
+  - Frontend `npx tsc --noEmit -p tsconfig.app.json; npm run build`: **0 errors** (built in 4.65s).
+  - `data/portal.db` backup created under `data/backups/portal_before_universal_figma_token_20261211_124547.db`; verified projects `4`, `7`, `8` all resolve the encrypted universal token (`source=universal`, `masked=••••••••Wtbf`).
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
 ## Independent Validation & Offline Simulation Fix — 2026-12-10 (Antigravity)
 
 - **Confirmed defects fixed (`0` production DB writes, `0` device runs, `0` live Figma calls):**

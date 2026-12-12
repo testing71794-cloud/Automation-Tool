@@ -963,6 +963,15 @@ def list_test_cases(
             ).all()
         )
 
+    platform_script_case_ids = set(
+        db.scalars(
+            select(GeneratedScript.case_id).where(
+                GeneratedScript.project_id == project.id,
+                GeneratedScript.platform == platform,
+            )
+        ).all()
+    )
+
     items_out: list[dict[str, Any]] = []
     for r in rows:
         item = TestCaseOut.model_validate(r).model_dump()
@@ -971,7 +980,37 @@ def list_test_cases(
         item["screen_name"] = sc.name if sc else None
         item["figma_module_name"] = sc.module_name if sc else None
         item["figma_flow_name"] = sc.flow_name if sc else None
-        item["is_manual_only"] = is_case_manual_only(r)
+        manual_only = is_case_manual_only(r)
+        item["is_manual_only"] = manual_only
+        item["has_platform_script"] = r.case_id in platform_script_case_ids
+        blocking_reasons: list[str] = []
+        ap = (r.approval_status or "draft").strip().lower()
+        if ap != "approved":
+            blocking_reasons.append(f"Not approved ({ap})")
+        if manual_only:
+            blocking_reasons.append("Manual-only (not automation-eligible)")
+        try:
+            td = json.loads(r.test_data) if r.test_data else {}
+        except (ValueError, TypeError):
+            td = {}
+        if isinstance(td, dict):
+            np_status = td.get("nav_path_status")
+            if np_status == "blocked_by_qa":
+                qas = [f"QA-{int(x):04d}" for x in (td.get("nav_path_blocking_clarification_ids") or []) if str(x).isdigit()]
+                blocking_reasons.append(f"NAV-PATH-001 blocked ({', '.join(qas)})" if qas else "NAV-PATH-001 blocked by QA")
+            elif np_status == "incomplete":
+                blocking_reasons.append("NAV-PATH-001 incomplete")
+            sq_status = td.get("tc_seq_status")
+            if sq_status == "blocked_by_qa":
+                qas = [f"QA-{int(x):04d}" for x in (td.get("tc_seq_blocking_clarification_ids") or []) if str(x).isdigit()]
+                blocking_reasons.append(f"TC-SEQ-001 blocked ({', '.join(qas)})" if qas else "TC-SEQ-001 blocked by QA")
+            elif sq_status == "incomplete":
+                blocking_reasons.append("TC-SEQ-001 incomplete")
+            if td.get("automation_block_reason"):
+                blocking_reasons.append(str(td["automation_block_reason"]))
+        if not blocking_reasons and (r.automation_readiness or "").strip().lower() == "blocked":
+            blocking_reasons.append("Automation readiness blocked")
+        item["blocking_reasons"] = blocking_reasons
         items_out.append(item)
 
     return {
@@ -1115,6 +1154,37 @@ def post_repair_test_cases(
         commit=True,
     )
     invalidate_dashboard_cache(project.id)
+    return result
+
+
+@router.get("/test-cases/quality-validation")
+def get_test_cases_quality_validation(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Validate project test suite against TC-GEN-UNIV-001 (separate UI, functional, nav, req, execution readiness)."""
+    from app.services.universal_tc_rules import validate_coverage_quality
+
+    return validate_coverage_quality(db, project.id)
+
+
+@router.post("/test-cases/reconcile-legacy")
+def post_reconcile_legacy_test_cases(
+    dry_run: bool = True,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Audit and safely flag/supersede obsolete legacy generated cases while preserving approved history."""
+    from app.services.universal_tc_rules import (
+        invalidate_stale_scripts_for_superseded_cases,
+        reconcile_legacy_generated_cases,
+    )
+
+    result = reconcile_legacy_generated_cases(db, project.id, dry_run=dry_run)
+    stale_scripts = invalidate_stale_scripts_for_superseded_cases(db, project.id, dry_run=dry_run)
+    result["stale_scripts"] = stale_scripts
+    if not dry_run:
+        invalidate_dashboard_cache(project.id)
     return result
 
 
@@ -1936,6 +2006,40 @@ def verify_locator(
     return {"ok": False, **res, "error": str(last_exc)}
 
 
+@router.get("/locators/runtime-discovery/targets")
+def runtime_discovery_targets(
+    platform: str = "android",
+    app_version: str | None = None,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.runtime_locator_discovery import find_missing_locator_targets
+
+    return find_missing_locator_targets(db, project.id, platform=platform, app_version=app_version)
+
+
+@router.post("/locators/runtime-discovery/run")
+def runtime_discovery_run(
+    payload: dict[str, Any] = Body(default_factory=dict),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.runtime_locator_discovery import run_runtime_locator_discovery
+
+    return run_runtime_locator_discovery(
+        db,
+        project.id,
+        platform=str(payload.get("platform") or "android"),
+        device_udid=payload.get("device_udid"),
+        app_package=payload.get("app_package") or project.app_package,
+        app_version=payload.get("app_version"),
+        xml_source=payload.get("xml_source"),
+        case_ids=payload.get("case_ids"),
+        authorize_device=bool(payload.get("authorize_device", False)),
+        refresh_scripts=bool(payload.get("refresh_scripts", True)),
+    )
+
+
 @router.post("/scripts/generate", response_model=list[ScriptOut])
 def generate(
     payload: ScriptGenerateRequest,
@@ -2210,7 +2314,7 @@ def execution_preflight(
         device_udid=payload.device_udid,
         app_build_path=payload.app_path,
     )
-    return preflight(
+    raw_pf = preflight(
         platform=payload.platform,
         device_udid=payload.device_udid,
         appium_url=payload.appium_url or app_cfg.get("appium_url"),
@@ -2218,6 +2322,13 @@ def execution_preflight(
         bundle_id=payload.bundle_id or (project.bundle_id if payload.platform == "ios" else None) or app_cfg.get("bundle_id"),
         case_ids=case_ids,
         locator_ready=locator_ready,
+    )
+    from app.services.preflight_reconcile import reconcile_preflight_result
+
+    return reconcile_preflight_result(
+        raw_pf,
+        platform=payload.platform,
+        appium_url=payload.appium_url or app_cfg.get("appium_url"),
     )
 
 
@@ -2531,6 +2642,10 @@ def cancel_execution(
     execution = request_cancel(db, run_id)
     if not execution:
         raise HTTPException(404, "Execution not found")
+    from app.services.script_execution_adapter import cancel_active_adapter_run
+
+    cancel_active_adapter_run(run_id, db=db)
+    db.refresh(execution)
     return execution
 
 
@@ -2946,23 +3061,25 @@ def post_figma_fetch(
             force_live_fetch=body.force_live_fetch,
         )
     except Exception as exc:
+        cur_pct = min(95, int(get_fetch_progress(project.id).get("percent") or 0))
         set_fetch_progress(
             project.id,
             status="failed",
             stage="failed",
             label="Figma fetch failed",
-            percent=100,
+            percent=cur_pct,
             detail=str(exc),
         )
         raise
     if not result.get("ok"):
         mode = str(result.get("mode") or "failed")
+        cur_pct = min(95, int(get_fetch_progress(project.id).get("percent") or 0))
         set_fetch_progress(
             project.id,
             status="rate_limited" if mode == "rate_limited" else "failed",
             stage=mode,
             label="Figma rate limit reached" if mode == "rate_limited" else "Figma fetch did not complete",
-            percent=100,
+            percent=cur_pct,
             detail=str(result.get("message") or ""),
             file_key=result.get("file_key"),
         )
@@ -2986,9 +3103,12 @@ def post_figma_fetch(
                 project_slug=project.slug,
                 path=result["export_path"],
                 seed_nav_flows=body.seed_nav_flows,
+                restore_removed=bool(result.get("scope_node_id")),
             )
             result["ingest"] = {
                 "screens_upserted": ingest.get("screens_upserted"),
+                "screens_restored": ingest.get("screens_restored"),
+                "screens_skipped_removed": ingest.get("screens_skipped_removed"),
                 "elements_upserted": ingest.get("elements_upserted"),
                 "figma_version_id": ingest.get("figma_version_id"),
                 "nav_flows": ingest.get("nav_flows"),
@@ -2996,8 +3116,22 @@ def post_figma_fetch(
                 "message": ingest.get("message"),
             }
             result["message"] = f"{result['message']} · {ingest.get('message')}"
-        except (FileNotFoundError, ValueError) as exc:
+        except Exception as exc:
             result["ingest_error"] = str(exc)
+            result["ok"] = False
+            result["mode"] = "ingest_error"
+            result["message"] = f"Figma snapshot downloaded but database persistence failed: {exc}"
+            set_fetch_progress(
+                project.id,
+                status="failed",
+                stage="ingest_failed",
+                label="Figma persistence failed",
+                percent=88,
+                detail=str(exc),
+                file_key=result.get("file_key"),
+                scope_node_id=result.get("scope_node_id"),
+            )
+            return result
 
     sv_status = (result.get("scope_validation") or {}).get("status")
     set_fetch_progress(
@@ -3390,6 +3524,25 @@ async def post_reconcile_automation_ids(
         raise HTTPException(400, str(exc)) from exc
     return reconcile_automation_ids_with_workbook(
         db, project.id, expected_rows, platform=platform
+    )
+
+
+@router.post("/screens/{screen_id}/refresh-figma")
+def refresh_screen_figma(
+    screen_id: int,
+    payload: dict[str, Any] = Body(default_factory=dict),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.figma_screen_refresh import refresh_screen_from_figma
+
+    return refresh_screen_from_figma(
+        db,
+        project.id,
+        screen_id,
+        file_key=payload.get("file_key"),
+        platform=str(payload.get("platform") or "android"),
+        restore_if_removed=bool(payload.get("restore_if_removed", True)),
     )
 
 
@@ -4002,6 +4155,28 @@ def get_nav_flow_by_key(
     if not row:
         raise HTTPException(404, f"Nav flow {flow_key} not found")
     return NavFlowOut.model_validate(row)
+
+
+@router.get("/projects/{project_id}/skip-splash")
+def get_project_skip_splash(project_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    from app.services.script_execution_adapter import get_project_skip_splash_verification
+    if not db.get(Project, project_id):
+        raise HTTPException(404, f"Project {project_id} not found")
+    return {"project_id": project_id, "SKIP_SPLASH_VERIFICATION": get_project_skip_splash_verification(db, project_id)}
+
+
+@router.put("/projects/{project_id}/skip-splash")
+def put_project_skip_splash(
+    project_id: int,
+    payload: dict[str, Any],
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.script_execution_adapter import set_project_skip_splash_verification
+    try:
+        enabled = bool(payload.get("SKIP_SPLASH_VERIFICATION", payload.get("enabled", False)))
+        return set_project_skip_splash_verification(db, project_id, enabled)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc))
 
 
 @router.websocket("/ws/execution/{run_id}")

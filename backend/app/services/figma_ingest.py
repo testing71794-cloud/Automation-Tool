@@ -258,9 +258,15 @@ def ingest_figma_export(
     seed_nav_flows: bool = True,
     allow_global_legacy: bool = False,
     supplement: str | None = None,
+    restore_removed: bool = False,
 ) -> dict[str, Any]:
     """``supplement`` (label) adds only screens whose node id is new; existing screens are left untouched
-    and nav flows are not reseeded, so a partial export never shadows the primary one."""
+    and nav flows are not reseeded, so a partial export never shadows the primary one.
+
+    When ``restore_removed=True`` (e.g. an explicit scoped-node Figma fetch), previously soft-removed
+    screens that match an incoming ``figma_node_id`` are restored along with their elements/locators/nav
+    edges so newly fetched screens immediately appear in the portal.
+    """
     if supplement and not path:
         raise ValueError("A supplement import needs an explicit export path.")
     if supplement:
@@ -325,6 +331,7 @@ def ingest_figma_export(
     used_codes = {row.screen_code for row in existing_by_node.values()}
 
     screens_skipped_removed = 0
+    screens_restored = 0
     screens_skipped_existing: list[str] = []
     screens_upserted = 0
     elements_upserted = 0
@@ -423,8 +430,35 @@ def ingest_figma_export(
 
         existing = existing_by_node.get(node_id)
         if existing is not None and existing.removed_at is not None:
-            screens_skipped_removed += 1
-            continue
+            if not restore_removed:
+                screens_skipped_removed += 1
+                continue
+            existing.removed_at = None
+            existing.removed_by = None
+            existing.removed_reason = None
+            for el_row in db.scalars(
+                select(Element)
+                .where(Element.project_id == project_id, Element.screen_id == existing.id)
+                .execution_options(include_removed_screens=True)
+            ).all():
+                el_row.screen_removed = False
+            for loc_row in db.scalars(
+                select(Locator)
+                .where(Locator.project_id == project_id, Locator.screen_id == existing.id)
+                .execution_options(include_removed_screens=True)
+            ).all():
+                loc_row.screen_removed = False
+            for nf_row in db.scalars(
+                select(NavFlow)
+                .where(
+                    NavFlow.project_id == project_id,
+                    or_(NavFlow.from_screen_id == existing.id, NavFlow.to_screen_id == existing.id),
+                )
+                .execution_options(include_removed_screens=True)
+            ).all():
+                nf_row.screen_removed = False
+            db.flush()
+            screens_restored += 1
         if existing is not None and supplement and not _from_supplement(existing):
             screens_skipped_existing.append(node_id)
             continue
@@ -532,20 +566,26 @@ def ingest_figma_export(
                 }
             comp_node_id = str(comp.get("id") or comp.get("component_node") or "") or None
             el_existing = db.scalar(
-                select(Element).where(
+                select(Element)
+                .where(
                     Element.project_id == project_id,
                     Element.screen_id == screen.id,
                     Element.element_key == element_key,
                 )
+                .execution_options(include_removed_screens=True)
             )
             if not el_existing and comp_node_id:
-                el_existing = db.scalar(
-                    select(Element).where(
+                el_existing = db.scalars(
+                    select(Element)
+                    .where(
                         Element.project_id == project_id,
                         Element.screen_id == screen.id,
                         Element.figma_component_node == comp_node_id,
                     )
-                )
+                    .execution_options(include_removed_screens=True)
+                    .order_by(Element.id.asc())
+                    .limit(1)
+                ).first()
             el_payload = {
                 "figma_component_node": comp_node_id,
                 "name": comp.get("name") or comp.get("element_name"),
@@ -554,7 +594,19 @@ def ingest_figma_export(
                 "bounds": _json_dumps(meta_bounds if meta_bounds else bounds_payload),
             }
             if el_existing:
-                el_existing.element_key = element_key
+                if el_existing.element_key != element_key:
+                    key_conflict = db.scalar(
+                        select(Element.id)
+                        .where(
+                            Element.project_id == project_id,
+                            Element.screen_id == screen.id,
+                            Element.element_key == element_key,
+                            Element.id != el_existing.id,
+                        )
+                        .execution_options(include_removed_screens=True)
+                    )
+                    if key_conflict is None:
+                        el_existing.element_key = element_key
                 for key, value in el_payload.items():
                     setattr(el_existing, key, value)
             else:
@@ -655,6 +707,7 @@ def ingest_figma_export(
         "file_key": file_key,
         "version_id": version_id,
         "screens_upserted": screens_upserted,
+        "screens_restored": screens_restored,
         "screens_skipped_removed": screens_skipped_removed,
         "screens_skipped_existing": screens_skipped_existing,
         "supplement": supplement,
@@ -682,8 +735,14 @@ def ingest_figma_export(
             "Import actual screen frames."
             if (scope_validation or {}).get("status") == "navigation_only_scope" and screens_upserted == 0
             else (
-                f"Ingested {screens_upserted} screens / {elements_upserted} elements from {source_kind}; "
-                f"locators figma_extracted unique={locator_sync.get('unique_values', 0)}; "
+                f"Ingested {screens_upserted} screens / {elements_upserted} elements from {source_kind}"
+                + (f" (restored {screens_restored} previously removed)" if screens_restored else "")
+                + (
+                    f" (skipped {screens_skipped_removed} previously removed — restore or re-fetch scoped node to display)"
+                    if screens_skipped_removed
+                    else ""
+                )
+                + f"; locators figma_extracted unique={locator_sync.get('unique_values', 0)}; "
                 f"readiness={readiness.get('overall_status')}"
             )
         ),

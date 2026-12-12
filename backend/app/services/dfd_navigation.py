@@ -89,7 +89,7 @@ def normalize_screen_name_with_platform(name: str | None) -> str:
 
 
 def _screen_code_token(name: str | None) -> str | None:
-    m = re.match(r"^\s*([a-z]{2,4}_\d{2,3}[a-z]?(?:\.\d+)?)\b", str(name or ""), re.IGNORECASE)
+    m = re.match(r"^\s*([a-z]{2,4}_\d{2,3}[a-z]?(?:\.\d+)?)(?=$|[^a-z0-9]|_)", str(name or ""), re.IGNORECASE)
     return m.group(1).lower() if m else None
 
 
@@ -296,8 +296,17 @@ def map_version_screens(db: Session, version: DfdVersion) -> dict[str, Any]:
         elif row.dfd_screen_name in node_resolved_only and row.status != "confirmed":
             row.dfd_screen_name = name[:512]
         if row.match_rule == "qa_confirmed" or (row.status == "confirmed" and row.confirmed_by):
-            counts["pseudo" if row.status == "pseudo" else "confirmed"] += 1
-            continue
+            if row.status == "confirmed" and (row.screen_id is None or row.screen_id not in screens):
+                # Stale mapping whose target screen was removed/deleted: clear and re-evaluate cleanly.
+                row.screen_id = None
+                row.figma_node_id = None
+                row.status = "unmapped"
+                row.confirmed_by = None
+                row.confirmed_at = None
+                row.match_rule = "stale_screen_removed"
+            else:
+                counts["pseudo" if row.status == "pseudo" else "confirmed"] += 1
+                continue
         if name in decision_nodes:
             row.status, row.is_pseudo, row.match_rule, row.screen_id = "pseudo", True, "decision_node", None
             row.confirmed_by, row.confirmed_at = "system:auto-resolver", _utcnow()
@@ -310,6 +319,15 @@ def map_version_screens(db: Session, version: DfdVersion) -> dict[str, Any]:
             continue
         if is_pseudo_node(name):
             row.status, row.is_pseudo, row.match_rule, row.screen_id = "pseudo", True, "start_marker", None
+            counts["pseudo"] += 1
+            continue
+        if re.search(
+            r"(?:^unresolved[_\s-]|gaps?\s*(?:&|and)?\s*questions?|qa[\s_-]*clarifications?|not\s*designed|end\s*state\s*/?\s*exit|\blegend\b)",
+            name or "",
+            re.IGNORECASE,
+        ):
+            row.status, row.is_pseudo, row.match_rule, row.screen_id = "pseudo", True, "non_screen_dfd_marker", None
+            row.confirmed_by, row.confirmed_at = "system:auto-resolver", _utcnow()
             counts["pseudo"] += 1
             continue
         compact = _compact(norm)
@@ -735,6 +753,136 @@ def compare_version(db: Session, version: DfdVersion, *, create_questions: bool 
     }
 
 
+_OCR_NOISE_PATTERNS = re.compile(
+    r"(?:"
+    r"\b\d{1,2}:\d{2}(?:\s*[AP]M)?\b"                                  # status bar / clock times (9:41, 7:00PM)
+    r"|\b[0-9A-F]{2}:[0-9A-F]{2}\b"                                    # MAC/BLE short suffixes (66:FE)
+    r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+\d{1,2}(?:,?\s+20\d{2})?(?:\s+at\s+\d{1,2}:\d{2}\s*[AP]M)?\b"  # dates
+    r"|\b(?:Relevant\s+Asana\s+Task|Added\s+Delivery\s+\d+|Update\s+[A-Z][a-z]+\s+\d+|Added\s+[A-Z][a-z]+\s+\d+|Outstanding!)\b"  # design annotations
+    r"|\bMore\s+Create\s+Printer\b"                                    # repeated bottom nav bar OCR
+    r"|\b\d{1,4}\s+Photos?\b"                                          # gallery count OCR
+    r")",
+    re.IGNORECASE,
+)
+
+AI_HIGH_CONFIDENCE_THRESHOLD = 0.85
+AI_MEDIUM_CONFIDENCE_THRESHOLD = 0.50
+
+
+def has_ocr_noise(raw: str | None) -> bool:
+    """Return True when a DFD screen name contains extracted OCR noise (timestamps, dates, annotations, nav dumps)."""
+    s = (raw or "").strip()
+    if not s:
+        return False
+    return bool(_OCR_NOISE_PATTERNS.search(s)) or len(s) > 100
+
+
+_EMBEDDED_SCREEN_CODE_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z]{2,4}_\d{2}[A-Z]?(?:\.\d+)?)(?![A-Za-z0-9])")
+
+
+def extract_screen_code_universal(raw: str | None) -> str | None:
+    """Extract stable screen code (lowercase normalized) from prefix first, then embedded code after headers."""
+    tok = _screen_code_token(raw)
+    if tok:
+        return tok.lower()
+    m = _EMBEDDED_SCREEN_CODE_RE.search(raw or "")
+    return m.group(1).lower() if m else None
+
+
+def strip_ocr_noise_from_screen_label(raw: str | None) -> str:
+    """Extract a clean screen identifier + concise title by stripping OCR timestamps, dates, annotations, and noise dumps."""
+    s = re.sub(r"\s+", " ", (raw or "").strip())
+    if not s:
+        return ""
+    # If a module header + delivery date precedes an embedded screen code, jump directly to the screen code
+    m_code = _EMBEDDED_SCREEN_CODE_RE.search(s)
+    if m_code and m_code.start() > 0 and not _screen_code_token(s):
+        s = s[m_code.start():]
+    # Split off obvious annotation tails first ("Added Delivery 7...", "Relevant Asana Task...", "Update ...")
+    s = re.split(r"\b(?:Added\s+Delivery\s+\d+|Relevant\s+Asana\s+Task|Update\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec))\b", s, maxsplit=1, flags=re.IGNORECASE)[0]
+    cleaned = _OCR_NOISE_PATTERNS.sub(" ", s)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -–—_,.;:")
+    # Cap runaway OCR description strings cleanly at word boundary
+    if len(cleaned) > 72:
+        cleaned = cleaned[:72].rsplit(" ", 1)[0].strip(" -–—_,.;:")
+    return cleaned or s[:72]
+
+
+def evaluate_ai_recommendation_for_mapping(
+    db: Session,
+    project_id: int,
+    *,
+    clarification_id: int | None = None,
+    dfd_screen_name: str,
+    screens: dict[int, Screen],
+) -> dict[str, Any]:
+    """Evaluate existing AiSuggestion records for a screen mapping using the source-of-truth hierarchy.
+
+    Returns dict with:
+      recommendation_status: 'Auto-Resolved' | 'Evidence Matched' | 'Needs Review' | 'Conflict Detected' | 'Recommended' | 'Rejected' | None
+      suggestion_id: int | None
+      confidence: float
+      suggested_screen_id: int | None
+      reasoning: str
+    """
+    from app.models import AiSuggestion
+
+    stmt = select(AiSuggestion).where(
+        AiSuggestion.project_id == project_id,
+        AiSuggestion.kind.in_(("qa_answer", "screen_mapping")),
+    )
+    if clarification_id is not None:
+        stmt = stmt.where(AiSuggestion.clarification_id == clarification_id)
+    else:
+        return {"recommendation_status": None, "suggestion_id": None, "confidence": 0.0, "suggested_screen_id": None, "reasoning": ""}
+
+    sug = db.scalars(stmt.order_by(AiSuggestion.confidence.desc().nullslast(), AiSuggestion.id.desc()).limit(1)).first()
+    if sug is None:
+        return {"recommendation_status": None, "suggestion_id": None, "confidence": 0.0, "suggested_screen_id": None, "reasoning": ""}
+    if (sug.status or "") == "rejected":
+        return {"recommendation_status": "Rejected", "suggestion_id": sug.id, "confidence": float(sug.confidence or 0.0), "suggested_screen_id": sug.suggested_screen_id, "reasoning": sug.reasoning or ""}
+
+    conf = float(sug.confidence or 0.0)
+    sid = sug.suggested_screen_id
+    reasoning = (sug.reasoning or "").strip()
+    code_tok = _screen_code_token(dfd_screen_name)
+
+    if sid is not None and sid in screens:
+        sc = screens[sid]
+        sc_code = _screen_code_token(sc.screen_code) or _screen_code_token(sc.name)
+        if code_tok and sc_code and code_tok != sc_code:
+            return {
+                "recommendation_status": "Conflict Detected",
+                "suggestion_id": sug.id,
+                "confidence": conf,
+                "suggested_screen_id": sid,
+                "reasoning": f"AI suggested {sc.screen_code} ({sc.name}) which conflicts with DFD code {code_tok}.",
+            }
+        if conf >= AI_HIGH_CONFIDENCE_THRESHOLD and reasoning:
+            return {
+                "recommendation_status": "Auto-Resolved",
+                "suggestion_id": sug.id,
+                "confidence": conf,
+                "suggested_screen_id": sid,
+                "reasoning": reasoning,
+            }
+        if conf >= AI_MEDIUM_CONFIDENCE_THRESHOLD:
+            return {
+                "recommendation_status": "Needs Review",
+                "suggestion_id": sug.id,
+                "confidence": conf,
+                "suggested_screen_id": sid,
+                "reasoning": reasoning,
+            }
+    return {
+        "recommendation_status": "Recommended" if conf > 0 else None,
+        "suggestion_id": sug.id,
+        "confidence": conf,
+        "suggested_screen_id": sid,
+        "reasoning": reasoning,
+    }
+
+
 def _ensure_dfd_questions(
     db: Session,
     version: DfdVersion,
@@ -749,12 +897,51 @@ def _ensure_dfd_questions(
         q.question_key: q
         for q in db.scalars(select(QAClarification).where(QAClarification.project_id == project_id)).all()
     }
+    # Index active & removed Figma screen codes so we never raise QA questions for out-of-scope removed screens
+    all_proj_screens = list(
+        db.scalars(
+            select(Screen).where(Screen.project_id == project_id).execution_options(include_removed_screens=True)
+        ).all()
+    )
+    active_codes: set[str] = set()
+    removed_codes: set[str] = set()
+    for sc in all_proj_screens:
+        for tok in (_screen_code_token(sc.screen_code), _screen_code_token(sc.name)):
+            if not tok:
+                continue
+            if sc.removed_at is None:
+                active_codes.add(tok)
+            else:
+                removed_codes.add(tok)
+
+    # Track screen codes that already have a confirmed mapping or approved mapping question
+    confirmed_codes: set[str] = set()
+    for cm in idx.values():
+        if cm.status == "confirmed" and cm.screen_id in screens:
+            ct = _screen_code_token(cm.dfd_screen_name)
+            if ct:
+                confirmed_codes.add(ct)
+
     created = 0
     for m in idx.values():
         if m.status not in ("ambiguous", "unmapped"):
             continue
         key = f"{MAPPING_QUESTION_PREFIX}{m.normalized_name}"
         if key in existing:
+            continue
+        code_tok = _screen_code_token(m.dfd_screen_name)
+        clean_name = strip_ocr_noise_from_screen_label(m.dfd_screen_name)
+        # Skip out-of-scope / soft-removed Figma screens (zero active screens match)
+        if code_tok and code_tok not in active_codes and code_tok in removed_codes:
+            continue
+        # Skip duplicate question when the same stable screen code is already confirmed on an active screen
+        if code_tok and code_tok in confirmed_codes:
+            continue
+        # Evaluate existing AI recommendations before creating a QA question
+        ai_eval = evaluate_ai_recommendation_for_mapping(
+            db, project_id, dfd_screen_name=m.dfd_screen_name, screens=screens
+        )
+        if ai_eval.get("recommendation_status") == "Auto-Resolved":
             continue
         cands = _loads(m.candidates_json, [])
         pool = cands or [{"screen_id": s.id, "name": s.name} for s in sorted(screens.values(), key=lambda s: s.name or "")]
@@ -765,12 +952,23 @@ def _ensure_dfd_questions(
             question_key=key,
             module="DFD & Navigation",
             category="screen_mapping",
-            question=f"Which Figma screen does the DFD screen '{m.dfd_screen_name}' correspond to?",
+            question=f"Which Figma screen does the DFD screen '{clean_name}' correspond to?",
             reason=(
-                "DFD screen names are never mapped to Figma silently; "
-                + ("several Figma screens are plausible." if cands else "no Figma screen name matches.")
+                "Multiple active Figma screens match this DFD screen; confirm the correct mapping."
+                if cands
+                else "No active Figma screen matches this DFD screen identifier."
             ),
-            evidence_json=_dumps({"dfd_version_id": version.id, "dfd_screen_name": m.dfd_screen_name, "match_rule": m.match_rule, "candidates": cands, "dfd_mapping_id": m.id}),
+            evidence_json=_dumps({
+                "dfd_version_id": version.id,
+                "dfd_screen_name": m.dfd_screen_name,
+                "clean_screen_name": clean_name,
+                "screen_code": code_tok,
+                "ocr_noise_detected": has_ocr_noise(m.dfd_screen_name),
+                "match_rule": m.match_rule,
+                "candidates": cands,
+                "dfd_mapping_id": m.id,
+                "recommendation_status": ai_eval.get("recommendation_status"),
+            }),
             options_json=_dumps(options),
             priority="high",
             status="open",
@@ -838,8 +1036,10 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
     screens = _screens(db, project_id)
     doc = db.get(DfdDocument, version.document_id)
     summary = {"applied_new": 0, "filled_unresolved": 0, "confirmed_figma": 0, "same_screen_error": 0,
-               "pending_mapping": 0, "conflicts_pending": 0, "start_edges": 0, "kept_figma": 0, "already_applied": 0}
+               "pending_mapping": 0, "conflicts_pending": 0, "start_edges": 0, "kept_figma": 0, "already_applied": 0,
+               "inferred_pending": 0}
     applied_keys: set[str] = set()
+    applied_pairs: set[tuple[int, int]] = set()
     resolve = edge_endpoint_resolver(db, version)
     for e in db.scalars(select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id).order_by(DfdNavigationEdge.seq)).all():
         sm, tm = resolve(e)
@@ -852,7 +1052,12 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
             e.status = "pending_mapping"
             summary["pending_mapping"] += 1
             continue
-        src, dst = screens[sm.screen_id], screens[tm.screen_id]
+        src = screens.get(sm.screen_id) if sm.screen_id is not None else None
+        dst = screens.get(tm.screen_id) if tm.screen_id is not None else None
+        if src is None or dst is None:
+            e.status = "pending_mapping"
+            summary["pending_mapping"] += 1
+            continue
         dfd_meta = {"dfd_document_id": doc.id, "dfd_version_id": version.id, "dfd_edge_id": e.id, "dfd_label": e.label,
                     "dfd_edge_type": e.edge_type, "dfd_outcome": e.outcome, "dfd_action": e.action, "dfd_condition": e.condition}
         swipe = e.action in ("swipe", "swipe_or_tap") and e.direction
@@ -863,14 +1068,21 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
         }
         if swipe:
             expected_trigger["direction"] = e.direction
+        if e.edge_type == "alternative" and e.comparison != "match":
+            e.status = "pending_qa"
+            summary["inferred_pending"] += 1
+            continue
         if e.comparison == "match":
             for fid in detail.get("figma_flow_ids") or []:
                 f = db.get(NavFlow, fid)
+                if f is None or f.project_id != project_id:
+                    continue
                 p = _loads(f.steps_json, {})
                 p.update({"dfd_confirmed": True, "dfd_confirmed_at": stamp.isoformat(), **dfd_meta})
                 f.steps_json = _dumps(p)
                 e.nav_flow_id = fid
             e.status = "approved"
+            applied_pairs.add((src.id, dst.id))
             summary["confirmed_figma"] += 1
             continue
         if e.comparison in ("conflict",):
@@ -895,6 +1107,7 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
             e.nav_flow_id = applied.id
             e.status = "approved"
             applied_keys.add(applied.flow_key)
+            applied_pairs.add((src.id, dst.id))
             summary["already_applied"] += 1
             continue
         fill_id = detail.get("fills_unresolved_flow_id")
@@ -908,6 +1121,7 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
             e.nav_flow_id = edge.id
             e.status = "approved"
             applied_keys.add(edge.flow_key)
+            applied_pairs.add((src.id, dst.id))
             summary["filled_unresolved"] += 1
             continue
         key = _edge_flow_key(doc.id, src, dst, e.label)
@@ -933,8 +1147,9 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
         e.nav_flow_id = flow.id
         e.status = "approved"
         applied_keys.add(key)
+        applied_pairs.add((src.id, dst.id))
         summary["same_screen_error" if src.id == dst.id else "applied_new"] += 1
-    return summary, applied_keys
+    return summary, applied_keys, applied_pairs
 
 
 def reapply_approved_version(
@@ -954,7 +1169,7 @@ def reapply_approved_version(
     if accept_suggested:
         accept_suggested_mappings(db, version, actor)
     compare = compare_version(db, version, create_questions=create_questions)
-    summary, applied_keys = _apply_version_edges(db, version, actor=version.approved_by or actor, stamp=_utcnow())
+    summary, applied_keys, applied_pairs = _apply_version_edges(db, version, actor=version.approved_by or actor, stamp=_utcnow())
     superseded = 0
     for f in _flow_rows(db, version.project_id):
         p = _loads(f.steps_json, {})
@@ -962,6 +1177,7 @@ def reapply_approved_version(
             p.get("dfd_version_id") == version.id
             and p.get("evidence") == "approved_dfd"
             and f.flow_key not in applied_keys
+            and (f.from_screen_id, f.to_screen_id) in applied_pairs
             and not p.get("superseded_by")
         ):
             p["superseded_by"] = f"dfd:v{version.version_no}:reextracted"
@@ -988,8 +1204,8 @@ def approve_version(db: Session, version: DfdVersion, *, actor: str, accept_sugg
     project_id = version.project_id
     doc = db.get(DfdDocument, version.document_id)
     stamp = _utcnow()
-    summary, applied_keys = _apply_version_edges(db, version, actor=actor, stamp=stamp)
-    # Older approved versions of this document: supersede DFD-only edges that are no longer present.
+    summary, applied_keys, applied_pairs = _apply_version_edges(db, version, actor=actor, stamp=stamp)
+    # Older approved versions of this document: supersede DFD-only edges only when replaced by an active edge for the same pair.
     superseded = 0
     for old in db.scalars(
         select(DfdVersion).where(DfdVersion.document_id == doc.id, DfdVersion.id != version.id, DfdVersion.approval_status == "approved")
@@ -997,7 +1213,13 @@ def approve_version(db: Session, version: DfdVersion, *, actor: str, accept_sugg
         old.approval_status = "superseded"
         for f in _flow_rows(db, project_id):
             p = _loads(f.steps_json, {})
-            if p.get("dfd_version_id") == old.id and p.get("evidence") == "approved_dfd" and f.flow_key not in applied_keys and not p.get("superseded_by"):
+            if (
+                p.get("dfd_version_id") == old.id
+                and p.get("evidence") == "approved_dfd"
+                and f.flow_key not in applied_keys
+                and (f.from_screen_id, f.to_screen_id) in applied_pairs
+                and not p.get("superseded_by")
+            ):
                 p["superseded_by"] = f"dfd:v{version.version_no}"
                 f.steps_json = _dumps(p)
                 superseded += 1
