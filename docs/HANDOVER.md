@@ -1,5 +1,10 @@
 # Handover — Strict Figma-Based Locator Extraction & Final Portal Implementation (Schema v16)
 
+## P0 ADB Transport Serialization, Preflight Reconciliation & Recovery — 2026-12-14 (Antigravity)
+
+- **Fixed:** Serialized ADB commands via `ADB_COMMAND_LOCK` + consistent server port/env (`adb_transport.py`), bounded package-check transport recovery (`appium_session_manager.py`, `clean_state_lifecycle.py`), removed redundant `list_android_devices` polls (`unified_connectivity.py`, `preflight_reconcile.py`, `script_execution_adapter.py`), deferred background ADB probes during active execution slots, added bounded smoke-init recovery, and updated `ExecutionPage.tsx` (`Retry Device Check`, `Reconnect Device`, preserve selection/plan, invalidate stale errors on recovery).
+- **Verified:** `5/5` consecutive preflights passed (`Ready` / `pf_ok=True` / `health=True`); `3/3` consecutive `ZA222RFQ75` executions passed (`run-cf8fce65adc5`, `run-9ef961f43c40`, `run-98497a021e5a`); ADB PIDs `7088`/`35428` unchanged; `17/17` pytest passed; `npx tsc --noEmit` `0` errors; protected engine **0 diff**. Restart backend `PID 25012` (`:8000`) to pick up changes in UI runs.
+
 ## P0 Script Bundle Import Compatibility & Collection Preflight — 2026-12-14 (Antigravity)
 
 - **Fixed:** Stale in-memory `EXTENDED_HELPERS_MODULE` overwrites (`_load_latest_helpers_module()` in `script_generator.py`), hardened `assert_input_placeholder()` + `enter_text()` (`script_helpers_v2.py`, `__HELPER_BUNDLE_VERSION__="2026.12.14.1"`), added `validate_script_bundle_compatibility()` (AST import/signature + chunked `pytest --collect-only`), wired pre-device bundle preflight into `script_execution_adapter.py`, and classified collection/import defects as `CAT_SCRIPT_BUNDLE_DEFECT` / `failure_kind="script_bundle"` (`execution_recovery.py`, `_parse_junit_case`).

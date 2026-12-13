@@ -10,6 +10,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -140,22 +142,39 @@ def _device_action_hint(status: str | None) -> str | None:
     return None
 
 
+_CONN_CACHE_LOCK = threading.Lock()
+_CONN_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+
+
+def invalidate_connectivity_cache() -> None:
+    with _CONN_CACHE_LOCK:
+        _CONN_CACHE.clear()
+
+
 def get_unified_connectivity(
     db: Session,
     *,
     platform: str = "android",
     appium_url: str | None = None,
     app_package: str | None = None,
+    force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Single authoritative connectivity snapshot shared by Dashboard, Workflow, Execution & Settings.
 
-    Probes only the requested platform so Android checks on Windows complete in <1.5s without
-    waiting on an unreachable macOS iOS Appium host. Never creates Appium sessions.
+    Probes only the requested platform so Android checks on Windows complete cleanly, serializes
+    ADB calls to prevent background-poll races, and skips intrusive device dumps while an active
+    Appium execution slot owns the device.
     """
     plat = (platform or "android").strip().lower()
     resolved_appium = appium_url or (
         settings.default_appium_url if plat == "android" else settings.ios_appium_url
     )
+    cache_key = (plat, resolved_appium.rstrip("/"), (app_package or "").strip())
+    if not force_refresh:
+        with _CONN_CACHE_LOCK:
+            cached = _CONN_CACHE.get(cache_key)
+            if cached and (time.monotonic() - cached[0]) < 1.5:
+                return cached[1]
 
     adb_ok = adb_available()
     from app.services.adb_transport import probe_android_device_health_with_recovery
@@ -180,33 +199,41 @@ def get_unified_connectivity(
     ios_message = "Switch platform to iOS to probe macOS Appium / Xcode host."
 
     if plat == "android":
-        from app.services.adb_transport import refresh_live_android_devices
+        from app.services.adb_transport import ADB_COMMAND_LOCK, refresh_live_android_devices
 
-        refresh_live_android_devices(app_package=app_package)
-        android_rows = list_android_devices(app_package=app_package) if (adb_ok or adb_bin) else []
-        for d in android_rows:
-            health = (
-                probe_android_device_health_with_recovery(
-                    d.udid, app_package=app_package, adb_path=adb_bin, transport_retries=2, reconnect_wait_s=8.0
+        active_udids = {str(s.get("udid") or "").strip() for s in GLOBAL_SLOT_MANAGER.list_active_slots()}
+        with ADB_COMMAND_LOCK:
+            snap = refresh_live_android_devices(app_package=app_package)
+            android_rows = snap.get("devices") or [] if (adb_ok or adb_bin) else []
+            for d in android_rows:
+                if d.udid in active_udids and d.status == "connected":
+                    health = {
+                        "ok": True,
+                        "state": "ready",
+                        "detail": f"Device '{d.udid}' active in running session; live ADB dumps deferred.",
+                        "checks": {"device_state": "device", "responsive": True, "package_installed": d.app_installed},
+                    }
+                elif d.status == "connected":
+                    health = probe_android_device_health_with_recovery(
+                        d.udid, app_package=app_package, adb_path=adb_bin, transport_retries=2, reconnect_wait_s=8.0
+                    )
+                else:
+                    health = {"ok": False, "state": d.status, "detail": _device_action_hint(d.status), "checks": {}}
+                android_payload.append(
+                    {
+                        "udid": d.udid,
+                        "name": d.name or d.udid,
+                        "model": d.name or d.udid,
+                        "platform": d.platform or "android",
+                        "os_version": d.os_version or "Unknown",
+                        "status": d.status,
+                        "is_emulator": str(d.udid).startswith("emulator-"),
+                        "app_installed": d.app_installed if d.app_installed is not None else (health.get("checks") or {}).get("package_installed"),
+                        "execution_mode": "local_usb",
+                        "action_hint": _device_action_hint(d.status) or (None if health.get("ok") else health.get("detail")),
+                        "health": health,
+                    }
                 )
-                if d.status == "connected"
-                else {"ok": False, "state": d.status, "detail": _device_action_hint(d.status), "checks": {}}
-            )
-            android_payload.append(
-                {
-                    "udid": d.udid,
-                    "name": d.name or d.udid,
-                    "model": d.name or d.udid,
-                    "platform": d.platform or "android",
-                    "os_version": d.os_version or "Unknown",
-                    "status": d.status,
-                    "is_emulator": str(d.udid).startswith("emulator-"),
-                    "app_installed": d.app_installed if d.app_installed is not None else (health.get("checks") or {}).get("package_installed"),
-                    "execution_mode": "local_usb",
-                    "action_hint": _device_action_hint(d.status) or (None if health.get("ok") else health.get("detail")),
-                    "health": health,
-                }
-            )
         android_appium = _probe_appium_fast(resolved_appium, timeout=2.0)
         ios_appium = {
             "url": settings.ios_appium_url.rstrip("/"),
@@ -337,7 +364,7 @@ def get_unified_connectivity(
     else:
         runtime_health_state = "Ready"
 
-    return {
+    payload_out = {
         "platform": plat,
         "checked_at": datetime.now(timezone.utc).isoformat(),
         "runtime_health_state": runtime_health_state,
@@ -406,3 +433,6 @@ def get_unified_connectivity(
             "reservations": reservations,
         },
     }
+    with _CONN_CACHE_LOCK:
+        _CONN_CACHE[cache_key] = (time.monotonic(), payload_out)
+    return payload_out

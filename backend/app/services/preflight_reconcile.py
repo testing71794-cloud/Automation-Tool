@@ -189,7 +189,14 @@ def reconcile_preflight_result(
         )
 
     # Android deep runtime health: ADB resolution, device responsiveness/lockscreen, and slot ownership
+    reconciled_devices = list(pf.devices)
     if platform == "android":
+        from app.services.adb_transport import (
+            ADB_COMMAND_LOCK,
+            probe_android_device_health_with_recovery,
+            refresh_live_android_devices,
+        )
+
         adb_info = resolve_adb_binary()
         adb_path = adb_info.get("adb_path")
         updated_checks.append(
@@ -204,21 +211,69 @@ def reconcile_preflight_result(
                 remediation=adb_info.get("warning") or (None if adb_path else "Install Android SDK Platform Tools and set ANDROID_HOME/MAP_ADB_PATH."),
             )
         )
-        eff_udid = device_udid or next((d.udid for d in pf.devices if d.status == "connected"), None)
+        eff_udid = device_udid or next((d.udid for d in reconciled_devices if d.status == "connected"), None)
         if eff_udid and adb_path:
-            from app.services.adb_transport import (
-                probe_android_device_health_with_recovery,
-                refresh_live_android_devices,
-            )
-
-            refresh_live_android_devices(app_package=app_package)
-            dev_health = probe_android_device_health_with_recovery(
-                eff_udid,
-                app_package=app_package,
-                app_activity=app_activity,
-                adb_path=adb_path,
-            )
+            with ADB_COMMAND_LOCK:
+                already_listed = any(d.udid == eff_udid and d.status == "connected" for d in reconciled_devices)
+                if not already_listed:
+                    snap = refresh_live_android_devices(app_package=app_package)
+                    if snap.get("devices"):
+                        reconciled_devices = list(snap["devices"])
+                dev_health = probe_android_device_health_with_recovery(
+                    eff_udid,
+                    app_package=app_package,
+                    app_activity=app_activity,
+                    adb_path=adb_path,
+                )
             hc = dev_health.get("checks") or {}
+            if dev_health.get("ok"):
+                # Reconcile stale transient check failures ONLY when verified fresh health checks passed
+                reconciled_list: list[HealthCheckItem] = []
+                for c in updated_checks:
+                    if c.name == "Android device" and not c.ok:
+                        reconciled_list.append(
+                            HealthCheckItem(
+                                name="Android device",
+                                ok=True,
+                                detail=f"1 connected ({eff_udid} verified via bounded ADB recovery)",
+                                remediation=None,
+                            )
+                        )
+                    elif c.name == "Selected Android UDID" and not c.ok and str(device_udid or "") == eff_udid:
+                        reconciled_list.append(
+                            HealthCheckItem(
+                                name="Selected Android UDID",
+                                ok=True,
+                                detail=eff_udid,
+                                remediation=None,
+                            )
+                        )
+                    elif c.name == "Application installed" and not c.ok and hc.get("package_installed") is True:
+                        reconciled_list.append(
+                            HealthCheckItem(
+                                name="Application installed",
+                                ok=True,
+                                detail=f"{app_package} installed on {eff_udid}",
+                                remediation=None,
+                            )
+                        )
+                    else:
+                        reconciled_list.append(c)
+                updated_checks = reconciled_list
+            elif dev_health.get("state") in {"disconnected", "offline", "unauthorized"}:
+                # Never leave stale 'green' Application/Device checks contradicting a hard transport loss
+                updated_checks = [
+                    HealthCheckItem(
+                        name=c.name,
+                        ok=False,
+                        detail=str(dev_health.get("detail") or c.detail),
+                        remediation=c.remediation or "Reconnect USB cable or run Retry Device Check.",
+                    )
+                    if c.name == "Selected Android UDID" and str(device_udid or "") == eff_udid
+                    else c
+                    for c in updated_checks
+                ]
+
             act_info = f" · launch={hc['resolved_activity']}" if hc.get("resolved_activity") else ""
             updated_checks.append(
                 HealthCheckItem(
@@ -229,7 +284,7 @@ def reconcile_preflight_result(
                         None
                         if dev_health.get("ok")
                         else (
-                            "Unlock the device screen, confirm USB debugging authorization, or reconnect USB cable."
+                            "Unlock the device screen, confirm USB debugging authorization, or click Retry Device Check / Reconnect Device."
                             if dev_health.get("state") in {"screen_locked", "disconnected", "offline", "unauthorized", "unresponsive"}
                             else f"Install package '{app_package}' on {eff_udid} before running."
                         )
@@ -264,4 +319,4 @@ def reconcile_preflight_result(
 
     # Honest overall readiness: NEVER report ok=True when any mandatory check failed.
     overall_ok = all(c.ok for c in updated_checks if c.name in _MANDATORY_CHECKS)
-    return PreflightResult(ok=overall_ok, checks=updated_checks, devices=pf.devices)
+    return PreflightResult(ok=overall_ok, checks=updated_checks, devices=reconciled_devices)

@@ -2350,6 +2350,7 @@ def devices_connectivity(
     platform: str = "android",
     appium_url: str | None = None,
     app_package: str | None = None,
+    force: bool = False,
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from app.services.unified_connectivity import get_unified_connectivity
@@ -2359,6 +2360,7 @@ def devices_connectivity(
         platform=platform,
         appium_url=appium_url,
         app_package=app_package,
+        force_refresh=force,
     )
 
 
@@ -2376,18 +2378,22 @@ def android_device_reconnect(
 ) -> dict[str, Any]:
     """Bounded USB/ADB reconnect wait — never restarts global adb server or switches UDID."""
     from app.services.adb_transport import (
+        ADB_COMMAND_LOCK,
         probe_android_device_health_with_recovery,
         refresh_live_android_devices,
     )
+    from app.services.unified_connectivity import invalidate_connectivity_cache
 
+    invalidate_connectivity_cache()
     pkg = app_package or project.app_package
-    snap = refresh_live_android_devices(app_package=pkg)
-    health = probe_android_device_health_with_recovery(
-        udid,
-        app_package=pkg,
-        transport_retries=2,
-        reconnect_wait_s=float(timeout_s),
-    )
+    with ADB_COMMAND_LOCK:
+        snap = refresh_live_android_devices(app_package=pkg)
+        health = probe_android_device_health_with_recovery(
+            udid,
+            app_package=pkg,
+            transport_retries=2,
+            reconnect_wait_s=float(timeout_s),
+        )
     return {
         "udid": udid,
         "project_id": project.id,
@@ -2433,11 +2439,10 @@ def execution_preflight_retry(
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> PreflightResult:
-    """Refresh live ADB/device state then re-run preflight (preserves payload case selection)."""
-    if payload.platform == "android" and payload.device_udid:
-        from app.services.adb_transport import refresh_live_android_devices
+    """Invalidate cached connectivity and re-run serialized preflight (preserves selected device & cases)."""
+    from app.services.unified_connectivity import invalidate_connectivity_cache
 
-        refresh_live_android_devices(app_package=_default_app_package(payload, project))
+    invalidate_connectivity_cache()
     return execution_preflight(payload, project=project, db=db)
 
 

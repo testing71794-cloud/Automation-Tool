@@ -98,14 +98,11 @@ def cleanup_stale_port_forwards(udid: str, system_port: int, *, adb_path: str | 
     """Remove stale adb port-forward for a released systemPort (best-effort, non-fatal)."""
     if getattr(subprocess.Popen, "__module__", "") != "subprocess":
         return {"ok": True, "udid": udid, "port": int(system_port), "skipped": "popen_mocked"}
+    from app.services.adb_transport import run_adb
+
     adb = adb_path or resolve_adb_binary().get("adb_path") or "adb"
     try:
-        proc = subprocess.run(
-            [adb, "-s", udid, "forward", "--remove", f"tcp:{int(system_port)}"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        proc = run_adb(["forward", "--remove", f"tcp:{int(system_port)}"], udid=udid, timeout=5, adb_path=adb)
         return {"ok": proc.returncode == 0, "udid": udid, "port": int(system_port), "stderr": (proc.stderr or "").strip()}
     except Exception as exc:
         return {"ok": False, "udid": udid, "port": int(system_port), "error": str(exc)}
@@ -124,17 +121,13 @@ def cleanup_device_uiautomation(
     """
     if getattr(subprocess.Popen, "__module__", "") != "subprocess":
         return {"udid": udid, "ports_removed": [], "actions": [], "skipped": "popen_mocked"}
+    from app.services.adb_transport import run_adb
+
     adb = adb_path or resolve_adb_binary().get("adb_path") or "adb"
     actions: list[dict[str, Any]] = []
     for pkg in ("io.appium.uiautomator2.server", "io.appium.uiautomator2.server.test"):
         try:
-            proc = subprocess.run(
-                [adb, "-s", udid, "shell", "am", "force-stop", pkg],
-                capture_output=True,
-                text=True,
-                timeout=8,
-                check=False,
-            )
+            proc = run_adb(["shell", "am", "force-stop", pkg], udid=udid, timeout=8, adb_path=adb)
             actions.append({"action": f"force_stop:{pkg}", "ok": proc.returncode == 0, "detail": (proc.stderr or proc.stdout or "").strip()})
         except Exception as exc:  # noqa: BLE001
             actions.append({"action": f"force_stop:{pkg}", "ok": False, "detail": str(exc)})
@@ -147,13 +140,7 @@ def cleanup_device_uiautomation(
             ports_removed.append(int(system_port))
     elif remove_all_worker_forwards:
         try:
-            fwd_list = subprocess.run(
-                [adb, "-s", udid, "forward", "--list"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
+            fwd_list = run_adb(["forward", "--list"], udid=udid, timeout=5, adb_path=adb)
             for line in (fwd_list.stdout or "").splitlines():
                 parts = line.strip().split()
                 if len(parts) >= 3 and parts[0] == udid and parts[1].startswith("tcp:"):
@@ -203,11 +190,11 @@ def probe_android_device_health(
         return {"ok": False, "state": "disconnected", "detail": "No Android device UDID provided.", "checks": checks}
 
     def _run(args: list[str], timeout: int = 8) -> tuple[int, str]:
-        try:
-            p = subprocess.run([adb, "-s", udid, *args], capture_output=True, text=True, timeout=timeout, check=False)
-            return p.returncode, (p.stdout or p.stderr or "").strip()
-        except Exception as exc:  # noqa: BLE001
-            return -1, str(exc)
+        from app.services.adb_transport import run_adb
+
+        p = run_adb(args, udid=udid, timeout=timeout, adb_path=adb)
+        combined = "\n".join(part for part in ((p.stdout or "").strip(), (p.stderr or "").strip()) if part).strip()
+        return p.returncode, combined
 
     rc_st, out_st = _run(["get-state"], timeout=5)
     low_st = out_st.lower()
@@ -241,23 +228,60 @@ def probe_android_device_health(
             checks["screen_locked"] = False
 
     if app_package:
-        rc_pkg, out_pkg = _run(["shell", "pm", "path", app_package], timeout=8)
-        pkg_ok = rc_pkg == 0 and "package:" in out_pkg
-        low_pkg = out_pkg.lower()
+        from app.services.adb_transport import classify_adb_transport_error
+
+        pkg_ok = False
+        rc_pkg, out_pkg = -1, ""
+        for attempt in range(3):
+            rc_pkg, out_pkg = _run(["shell", "pm", "path", app_package], timeout=10)
+            pkg_ok = rc_pkg == 0 and "package:" in out_pkg
+            if pkg_ok:
+                break
+            err_kind = classify_adb_transport_error(out_pkg)
+            if err_kind in {"unauthorized"}:
+                return {"ok": False, "state": "unauthorized", "detail": f"Device '{udid}' is unauthorized during package check.", "checks": checks}
+            # Transient transport blip on pm path: check get-state and fallback pm list packages before failing
+            if err_kind in {"disconnected", "offline"} or rc_pkg in (255, 124, -1):
+                time.sleep(0.35 * (attempt + 1))
+                rc_st2, out_st2 = _run(["get-state"], timeout=5)
+                if rc_st2 == 0 and out_st2.lower() == "device":
+                    rc_lp, out_lp = _run(["shell", "pm", "list", "packages", app_package], timeout=10)
+                    if rc_lp == 0 and any(
+                        ln.strip().lower() == f"package:{app_package.lower()}"
+                        for ln in (out_lp or "").splitlines()
+                    ):
+                        pkg_ok = True
+                        break
+                    continue
+                continue
+            break
+
         if not pkg_ok:
-            if (
-                rc_pkg == 255
-                or "not found" in low_pkg
-                or "closed" in low_pkg
-                or "offline" in low_pkg
-                or "unauthorized" in low_pkg
-                or "error:" in low_pkg
-            ):
-                return {"ok": False, "state": "disconnected", "detail": f"ADB transport dropped during package check on '{udid}': {out_pkg or f'rc={rc_pkg}'}", "checks": checks}
-            # Re-verify transport wasn't dropped cleanly with empty output before blaming missing app
-            rc_st2, out_st2 = _run(["get-state"], timeout=4)
-            if rc_st2 != 0 or out_st2.lower() != "device":
-                return {"ok": False, "state": "disconnected", "detail": f"Device '{udid}' disconnected during ADB probe ({out_st2 or f'rc={rc_st2}'}).", "checks": checks}
+            err_kind = classify_adb_transport_error(out_pkg)
+            if err_kind in {"disconnected", "offline"} or rc_pkg in (255, 124, -1) or "error:" in out_pkg.lower():
+                rc_st2, out_st2 = _run(["get-state"], timeout=5)
+                if rc_st2 != 0 or out_st2.lower() != "device":
+                    return {
+                        "ok": False,
+                        "state": "disconnected",
+                        "detail": f"ADB transport dropped during package check on '{udid}': {out_st2 or out_pkg or f'rc={rc_pkg}'}",
+                        "checks": checks,
+                    }
+                # Device is responsive, re-verify via full pm list packages before reporting app missing
+                rc_lp, out_lp = _run(["shell", "pm", "list", "packages", app_package], timeout=10)
+                if rc_lp == 0 and any(
+                    ln.strip().lower() == f"package:{app_package.lower()}"
+                    for ln in (out_lp or "").splitlines()
+                ):
+                    pkg_ok = True
+                elif rc_lp != 0:
+                    return {
+                        "ok": False,
+                        "state": "disconnected",
+                        "detail": f"ADB transport dropped during package verification on '{udid}': {out_lp or out_pkg}",
+                        "checks": checks,
+                    }
+        if not pkg_ok:
             checks["package_installed"] = False
             return {"ok": False, "state": "app_missing", "detail": f"Target package '{app_package}' is not installed on '{udid}'.", "checks": checks}
         checks["package_installed"] = True
@@ -297,6 +321,8 @@ def wait_for_device_reconnect(
     while True:
         last_health = probe_android_device_health(udid, app_package=app_package, adb_path=adb)
         if last_health.get("ok"):
+            return last_health
+        if str(last_health.get("state") or "") in {"unauthorized", "app_missing", "screen_locked"}:
             return last_health
         remaining = deadline - time.monotonic()
         if remaining <= 0:

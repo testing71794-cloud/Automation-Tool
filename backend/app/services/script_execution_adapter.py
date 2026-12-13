@@ -987,7 +987,32 @@ def run_device_smoke_test(
                 options.set_capability("appium:noReset", True)
 
             conn = AppiumConnection(client_config=ClientConfig(remote_server_addr=url))
-            drv = webdriver.Remote(conn, options=options)
+            try:
+                drv = webdriver.Remote(conn, options=options)
+            except Exception as sess_exc:
+                from app.services.adb_transport import classify_adb_transport_error, wait_for_device_reconnect
+
+                if plat == "android" and device_udid and (
+                    classify_adb_transport_error(str(sess_exc)) in {"disconnected", "offline"}
+                    or any(
+                        tok in str(sess_exc).lower()
+                        for tok in ("socket hang up", "instrumentation process cannot be initialized", "instrumentation process is not running")
+                    )
+                ):
+                    reconn = wait_for_device_reconnect(
+                        device_udid,
+                        timeout_s=10.0,
+                        poll_s=1.0,
+                        app_package=app_package,
+                        adb_path=adb_bin,
+                    )
+                    if not reconn.get("ok"):
+                        raise
+                    cleanup_device_uiautomation(device_udid, slot.port, adb_path=adb_bin)
+                    conn = AppiumConnection(client_config=ClientConfig(remote_server_addr=url))
+                    drv = webdriver.Remote(conn, options=options)
+                else:
+                    raise
             attempt_info["steps"].append({"step": "create_session", "ok": True, "detail": f"Session {drv.session_id}"})
 
             target_id = app_package if plat == "android" else bundle_id
@@ -1377,33 +1402,42 @@ def start_script_adapter_execution(
                 + "; ".join(bundle_errs[:3])
             )
     if runner is None:
+        from app.services.adb_transport import ADB_COMMAND_LOCK, refresh_live_android_devices
         from app.services.preflight_reconcile import reconcile_preflight_result
 
-        pf = preflight(
-            platform=platform,
-            device_udid=device_udid,
-            appium_url=eff_appium,
-            app_package=eff_package,
-            bundle_id=eff_bundle,
-            case_ids=[x["case_id"] for x in plan["executable"]],
-            locator_ready=plan["executable_count"] > 0,
-        )
-        pf = reconcile_preflight_result(
-            pf,
-            platform=platform,
-            appium_url=eff_appium,
-            device_udid=device_udid,
-            app_package=eff_package,
-            app_activity=app_activity,
-        )
-        pf_dict = pf.model_dump()
-        if not pf.ok:
-            raise ValueError(
-                "Preflight failed: "
-                + "; ".join(c.detail for c in pf.checks if not c.ok)
+        with ADB_COMMAND_LOCK:
+            pf = preflight(
+                platform=platform,
+                device_udid=device_udid,
+                appium_url=eff_appium,
+                app_package=eff_package,
+                bundle_id=eff_bundle,
+                case_ids=[x["case_id"] for x in plan["executable"]],
+                locator_ready=plan["executable_count"] > 0,
             )
-        devs = list_android_devices(app_package=eff_package) if platform == "android" else list_ios_devices_via_host(appium_url=eff_appium)
-        chosen = next((d for d in devs if d.udid == device_udid), None) if device_udid else next(iter(devs), None)
+            pf = reconcile_preflight_result(
+                pf,
+                platform=platform,
+                appium_url=eff_appium,
+                device_udid=device_udid,
+                app_package=eff_package,
+                app_activity=app_activity,
+            )
+            pf_dict = pf.model_dump()
+            if not pf.ok:
+                raise ValueError(
+                    "Preflight failed: "
+                    + "; ".join(c.detail for c in pf.checks if not c.ok)
+                )
+            devs = list(pf.devices or [])
+            chosen = next((d for d in devs if d.udid == device_udid), None) if device_udid else next(iter(devs), None)
+            if not chosen:
+                devs = (
+                    refresh_live_android_devices(app_package=eff_package).get("devices") or []
+                    if platform == "android"
+                    else list_ios_devices_via_host(appium_url=eff_appium)
+                )
+                chosen = next((d for d in devs if d.udid == device_udid), None) if device_udid else next(iter(devs), None)
         if not chosen and device_udid:
             raise ValueError(f"Requested device {device_udid} is no longer available")
         if chosen:
@@ -2131,11 +2165,14 @@ def start_unified_execution(
     target_devices = list(raw_targets)
     if not target_devices and runner is None:
         try:
-            detected = (
-                list_android_devices(app_package=eff_package)
-                if platform == "android"
-                else list_ios_devices_via_host(appium_url=eff_appium)
-            )
+            from app.services.adb_transport import ADB_COMMAND_LOCK, refresh_live_android_devices
+
+            with ADB_COMMAND_LOCK:
+                detected = (
+                    refresh_live_android_devices(app_package=eff_package).get("devices") or []
+                    if platform == "android"
+                    else list_ios_devices_via_host(appium_url=eff_appium)
+                )
             connected = [d.udid for d in detected if d.status == "connected"]
             if connected:
                 target_devices = [connected[0]]
@@ -2153,25 +2190,27 @@ def start_unified_execution(
         if runner is not None:
             preflight_by_device[key] = {"ok": True, "device_udid": tgt, "appium_url": dev_appium, "checks": []}
         else:
+            from app.services.adb_transport import ADB_COMMAND_LOCK
             from app.services.preflight_reconcile import reconcile_preflight_result
 
-            pf = preflight(
-                platform=platform,
-                device_udid=tgt,
-                appium_url=dev_appium,
-                app_package=eff_package,
-                bundle_id=eff_bundle,
-                case_ids=exec_case_ids,
-                locator_ready=plan["executable_count"] > 0,
-            )
-            pf = reconcile_preflight_result(
-                pf,
-                platform=platform,
-                appium_url=dev_appium,
-                device_udid=tgt,
-                app_package=eff_package,
-                app_activity=eff_activity,
-            )
+            with ADB_COMMAND_LOCK:
+                pf = preflight(
+                    platform=platform,
+                    device_udid=tgt,
+                    appium_url=dev_appium,
+                    app_package=eff_package,
+                    bundle_id=eff_bundle,
+                    case_ids=exec_case_ids,
+                    locator_ready=plan["executable_count"] > 0,
+                )
+                pf = reconcile_preflight_result(
+                    pf,
+                    platform=platform,
+                    appium_url=dev_appium,
+                    device_udid=tgt,
+                    app_package=eff_package,
+                    app_activity=eff_activity,
+                )
             pf_dump = pf.model_dump()
             pf_dump["device_udid"] = tgt
             pf_dump["appium_url"] = dev_appium

@@ -314,7 +314,7 @@ export function ExecutionPage() {
   const refreshConnectivity = async (
     plat = platform,
     pkgOverride?: string,
-    opts?: { silent?: boolean },
+    opts?: { silent?: boolean; force?: boolean },
   ) => {
     if (!opts?.silent && !connectivity) setConnectivityState('loading')
     try {
@@ -322,6 +322,7 @@ export function ExecutionPage() {
         platform: plat,
         appium_url: appiumUrl,
         app_package: plat === 'android' ? (pkgOverride ?? appPackage) || undefined : undefined,
+        force: opts?.force,
       })
       setConnectivity(snap)
       setConnectivityState('ready')
@@ -329,9 +330,9 @@ export function ExecutionPage() {
       setLastCheckedAt(String((snap as any)?.checked_at || new Date().toISOString()))
       const unifiedDevices = Array.isArray((snap as any)?.devices) ? (snap as any).devices : []
       setDevices(unifiedDevices)
+      // Preserve explicit user device selection across transient USB drops — never silently switch devices
       setSelectedDeviceUdids((prev) => {
-        const valid = prev.filter((u) => unifiedDevices.some((d: any) => d.udid === u))
-        if (valid.length) return valid
+        if (prev.length > 0) return prev
         const connected = unifiedDevices.filter((d: any) => d.status === 'connected')
         const preferred =
           connected.find((d: any) => !String(d.udid).startsWith('emulator-') && d.app_installed === true) ||
@@ -339,6 +340,20 @@ export function ExecutionPage() {
           connected[0]
         return preferred ? [preferred.udid] : []
       })
+      // Invalidate stale preflight / ADB failure banners once fresh connectivity passes cleanly
+      const snapReady = Boolean((snap as any)?.preflight_ready) && String((snap as any)?.runtime_health_state || '') === 'Ready'
+      if (snapReady) {
+        setError((prev) =>
+          prev && /adb|transport|preflight|device health|not found|disconnected|offline|package check/i.test(prev)
+            ? null
+            : prev,
+        )
+        setPreflightByDevice((prev) => {
+          if (!prev) return prev
+          const hasFailed = Object.values(prev).some((pf: any) => pf && pf.ok === false)
+          return hasFailed ? null : prev
+        })
+      }
       // Auto-populate Android package/activity from connected device if still blank
       const connected = unifiedDevices.filter((d: any) => d.status === 'connected')
       if (plat === 'android' && connected.length > 0 && !(pkgOverride ?? appPackage)) {
@@ -355,7 +370,7 @@ export function ExecutionPage() {
 
   const refreshDevices = async (plat = platform, pkgOverride?: string) => {
     setError(null)
-    await refreshConnectivity(plat, pkgOverride)
+    await refreshConnectivity(plat, pkgOverride, { force: true })
   }
 
   const buildExecutionPayload = (extras: Record<string, unknown> = {}) => ({
@@ -389,10 +404,11 @@ export function ExecutionPage() {
         setMessage(res.health?.detail || res.message || `Device ${udid} reconnected.`)
         setSmokeResult(null)
         setConnectivityError(null)
+        setPreflightByDevice(null)
       } else {
         setError(res.health?.detail || res.message || `Device ${udid} still unavailable.`)
       }
-      await refreshDevices()
+      await refreshConnectivity(platform, undefined, { silent: true, force: true })
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -405,21 +421,19 @@ export function ExecutionPage() {
     setPreflightRetryBusy(true)
     setError(null)
     try {
-      if (platform === 'android' && selectedDeviceUdids[0]) {
-        await onReconnectAndroidDevice()
-      } else {
-        await refreshDevices()
-      }
+      const targetKey = selectedDeviceUdids[0] || 'default'
       const pf = await api.preflightRetry(buildExecutionPayload())
-      setPreflightByDevice({ default: pf })
+      setPreflightByDevice({ [targetKey]: pf })
       if ((pf as { ok?: boolean }).ok) {
-        setMessage('Preflight passed after device refresh.')
+        setMessage('Device check and preflight passed.')
         setConnectivityError(null)
+        await refreshConnectivity(platform, undefined, { silent: true, force: true })
       } else {
         const checks = ((pf as { checks?: { name: string; detail?: string }[] }).checks || [])
           .filter((c) => !c || (c as { ok?: boolean }).ok === false)
           .map((c) => `${(c as { name: string }).name}: ${(c as { detail?: string }).detail || 'failed'}`)
-        setError(checks.join(' · ') || 'Preflight still failing — see checks below.')
+        setError(checks.join(' · ') || 'Device check still failing — see checks below.')
+        await refreshConnectivity(platform, undefined, { silent: true, force: true })
       }
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
@@ -1098,9 +1112,9 @@ export function ExecutionPage() {
               variant="secondary"
               disabled={isRunActive || preflightRetryBusy}
               onClick={onRetryPreflight}
-              title="Refresh live ADB list and re-run execution preflight checks"
+              title="Run fresh serialized device health & preflight check (preserves selected device, tests & plan)"
             >
-              {preflightRetryBusy ? 'Retrying…' : 'Retry Preflight'}
+              {preflightRetryBusy ? 'Checking…' : 'Retry Device Check'}
             </Button>
             <Button
               size="sm"

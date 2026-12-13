@@ -1,5 +1,10 @@
 # Implementation Status
 
+## P0 ADB Transport Serialization, Preflight Reconciliation & Recovery — 2026-12-14 (Antigravity)
+
+- Centralized ADB transport serialization (`ADB_COMMAND_LOCK`, `-P` server port, `adb_subprocess_env`), bounded `pm path` / reconnect recovery, single-pass connectivity/preflight reconciliation, active-slot polling guard, bounded smoke-init retry, and stale-error invalidation + state-preserving `Retry Device Check` / `Reconnect Device` UI (`adb_transport.py`, `appium_session_manager.py`, `clean_state_lifecycle.py`, `preflight_reconcile.py`, `unified_connectivity.py`, `script_execution_adapter.py`, `routes.py`, `ExecutionPage.tsx`, `api.ts`).
+- Verified `5/5` consecutive live preflights, `3/3` consecutive physical device executions on `ZA222RFQ75` (`run-cf8fce65adc5`, `run-9ef961f43c40`, `run-98497a021e5a`), `17/17` pytest (`test_adb_transport.py`, `test_script_bundle_compat_p0.py`, `test_execution_handoff_integration.py`, `test_batch4_scripts_adapter_reports.py`), `npx tsc --noEmit` (`0` errors), and protected engine **0 diff**.
+
 ## P0 Script Bundle Import Compatibility & Collection Preflight — 2026-12-14 (Antigravity)
 
 - Hardened canonical `support/helpers.py` synchronization (`_load_latest_helpers_module()`, `__HELPER_BUNDLE_VERSION__="2026.12.14.1"`), `assert_input_placeholder()` cross-platform `hint`/`placeholderValue` lookup, `validate_script_bundle_compatibility()` preflight (`--collect-only` + AST import/signature audit), and `CAT_SCRIPT_BUNDLE_DEFECT` / `script_bundle` classification (`script_helpers_v2.py`, `script_generator.py`, `execution_recovery.py`, `script_execution_adapter.py`).

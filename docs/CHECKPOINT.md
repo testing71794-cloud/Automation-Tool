@@ -1,5 +1,16 @@
 # Checkpoint
 
+## P0 ADB Transport Serialization, Preflight Reconciliation & Recovery — 2026-12-14 (Antigravity)
+
+- **Root causes:**
+  - Unserialized concurrent ADB calls across 12s background `/api/devices/connectivity`, `refresh_live_android_devices` + duplicate `list_android_devices` calls (`unified_connectivity.py:185-186`), `reconcile_preflight_result` (`preflight_reconcile.py`), `clean_state_lifecycle.py`, and post-preflight `list_android_devices` (`script_execution_adapter.py`) collided during brief (~400ms) USB re-enumeration on `ZA222RFQ75`, triggering `ADB transport dropped during package check` in `appium_session_manager.py:256` while earlier `Android device` / `Application installed` checks remained `True`.
+  - `run_device_smoke_test` lacked bounded recovery for transient ADB/UiAutomator2 startup drops, and `ExecutionPage.tsx` wiped `selectedDeviceUdids` on transient disconnect (`line 333`) while failing to invalidate stale failed `preflightByDevice` / `error` state after connectivity recovered and double-invoking reconnect + preflight retry.
+- **Fixes (`adb_transport.py`, `appium_session_manager.py`, `clean_state_lifecycle.py`, `preflight_reconcile.py`, `unified_connectivity.py`, `script_execution_adapter.py`, `routes.py`, `ExecutionPage.tsx`, `api.ts`):**
+  - Centralized ADB access under `ADB_COMMAND_LOCK` (`adb_transport.py`) with pinned binary, consistent `-P` server port + `adb_subprocess_env`, single-pass `refresh_live_android_devices`, and bounded transport retries without `adb kill-server`.
+  - Hardened `probe_android_device_health()` (`get-state` + bounded `pm path`/`pm list packages` recovery) and `clean_state_lifecycle` package check; added single-pass reconciliation + stale failure reconciliation in `preflight_reconcile.py`; deferred intrusive ADB polling on active slots and added 1.5s coalescing cache in `unified_connectivity.py`; removed duplicate post-preflight scan and added bounded smoke startup retry in `script_execution_adapter.py`.
+  - Updated `ExecutionPage.tsx` (`Retry Device Check`, `Reconnect Device`), preserving selected device, test cases, and execution plan while invalidating stale ADB/preflight errors on recovery.
+- **Live Verification:** `5/5` consecutive preflights passed (`PF_1..PF_5`: `conn_state=Ready`, `pf_ok=True`, `dev=True`, `app=True`, `health=True`); `3/3` consecutive device executions passed on `ZA222RFQ75` (`run-cf8fce65adc5` `AUTO-UI-0086`, `run-9ef961f43c40` `AUTO-UI-0056`, `run-98497a021e5a` `AUTO-UI-0079`, `0` infra/ADB errors); ADB PIDs `7088`/`35428` unchanged; `17/17` pytest passed; `npx tsc --noEmit` passed (`0` errors; note `tsc -b` has 3 pre-existing errors in untouched `TestCasesPage.tsx`); protected engine **0 diff**.
+
 ## P0 Script Bundle Import Compatibility & Collection Preflight — 2026-12-14 (Antigravity)
 
 - **Root cause:** `run-d92169e7066c` failed collection on `AUTO-UI-0083` (`ImportError: cannot import name 'assert_input_placeholder' from 'support.helpers'`) because long-running uvicorn (`PID 25012`, started `22:07:58` before `script_helpers_v2.py` was updated) held stale `EXTENDED_HELPERS_MODULE` in memory and overwrote `support/helpers.py` via `ensure_helpers()`, while `_parse_junit_case` / `classify_execution_failure` lacked `script_bundle_defect` handling and pre-execution `--collect-only` validation.

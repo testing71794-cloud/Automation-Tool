@@ -1825,11 +1825,12 @@ export const api = {
     request<Record<string, unknown>>(
       `/api/figma/connection-status${ping ? '?ping=true' : ''}`,
     ),
-  deviceConnectivity: (params: { platform?: string; appium_url?: string; app_package?: string } = {}) => {
+  deviceConnectivity: (params: { platform?: string; appium_url?: string; app_package?: string; force?: boolean } = {}) => {
     const q = new URLSearchParams()
     if (params.platform) q.set('platform', params.platform)
     if (params.appium_url) q.set('appium_url', params.appium_url)
     if (params.app_package) q.set('app_package', params.app_package)
+    if (params.force) q.set('force', 'true')
     const qs = q.toString()
     return request<Record<string, unknown>>(`/api/devices/connectivity${qs ? `?${qs}` : ''}`)
   },

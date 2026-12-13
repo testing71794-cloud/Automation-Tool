@@ -149,21 +149,27 @@ def prepare_clean_app_state(
 
     adb_bin = "adb"
     try:
+        from app.services.adb_transport import probe_android_device_health_with_recovery, run_adb
         from app.services.appium_session_manager import cleanup_device_uiautomation, resolve_adb_binary
+
         adb_bin = resolve_adb_binary().get("adb_path") or "adb"
         cleanup_device_uiautomation(device_udid, adb_path=adb_bin, remove_all_worker_forwards=True)
     except Exception:
-        pass
+        run_adb = None  # type: ignore[assignment]
+        probe_android_device_health_with_recovery = None  # type: ignore[assignment]
 
-    def _adb(args: list[str]) -> tuple[bool, str]:
+    def _adb(args: list[str], *, retry: int = 1) -> tuple[bool, str]:
         try:
-            proc = subprocess.run(
-                [adb_bin, "-s", device_udid, *args],
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-            )
+            if run_adb is not None:
+                proc = run_adb(args, udid=device_udid, timeout=20, adb_path=adb_bin, transport_retries=retry)
+            else:
+                proc = subprocess.run(
+                    [adb_bin, "-s", device_udid, *args],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
             out = (proc.stdout or proc.stderr or "").strip()
             return proc.returncode == 0, out
         except Exception as exc:  # noqa: BLE001
@@ -177,9 +183,26 @@ def prepare_clean_app_state(
     except Exception:
         pass
 
-    # 1. Verify package installed
-    ok_pkg, out_pkg = _adb(["shell", "pm", "path", pkg])
+    # 1. Verify package installed (with bounded transport recovery if ADB blipped right after cleanup)
+    ok_pkg, out_pkg = _adb(["shell", "pm", "path", pkg], retry=2)
     installed = ok_pkg and "package:" in out_pkg
+    if not installed and probe_android_device_health_with_recovery is not None:
+        rec = probe_android_device_health_with_recovery(
+            device_udid,
+            app_package=pkg,
+            adb_path=adb_bin,
+            transport_retries=2,
+            reconnect_wait_s=8.0,
+        )
+        if rec.get("ok") and (rec.get("checks") or {}).get("package_installed"):
+            installed = True
+            out_pkg = out_pkg or f"package:{pkg} verified after bounded ADB recovery"
+        elif rec.get("state") in {"disconnected", "offline", "unresponsive", "unauthorized"}:
+            out_pkg = str(rec.get("detail") or out_pkg)
+            base["steps"].append({"step": "verify_package_installed", "ok": False, "detail": out_pkg})
+            base["ok"] = False
+            base["detail"] = out_pkg
+            return base
     base["steps"].append(
         {
             "step": "verify_package_installed",
