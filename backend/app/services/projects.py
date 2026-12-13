@@ -364,6 +364,11 @@ def _project_scoped_tables_reverse_fk(db: Session) -> list[str]:
 
 
 def _backup_sqlite_before_hard_delete(db: Session, project_id: int, slug: str) -> str | None:
+    from app.services.db_backup_policy import automatic_sqlite_backup_enabled, log_skipped_backup
+
+    if not automatic_sqlite_backup_enabled():
+        log_skipped_backup(f"pre-hard-delete-p{project_id}")
+        return None
     bind = db.get_bind()
     if bind.dialect.name != "sqlite":
         return None
@@ -420,7 +425,7 @@ def hard_delete_project(
     project_id: int,
     *,
     delete_files: bool = True,
-    create_backup: bool = True,
+    create_backup: bool = False,
 ) -> dict[str, object]:
     """Permanently delete a project row, every DB record associated with its project_id,
     and its project-scoped disk folders. Preserves all other projects and global KB records.

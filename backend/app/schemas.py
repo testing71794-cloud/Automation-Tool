@@ -122,6 +122,8 @@ class TestCaseUpdate(BaseModel):
 class TestCaseApproveRequest(BaseModel):
     case_ids: list[str] = Field(default_factory=list)
     approve_all_drafts: bool = False
+    approve_all_eligible: bool = False
+    platform: str = "android"
     status: str = "approved"
     admin_override_nav_path: bool = False
 

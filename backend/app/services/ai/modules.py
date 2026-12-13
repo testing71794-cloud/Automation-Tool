@@ -753,6 +753,9 @@ def decide_module_suggestion(db: Session, project_id: int, suggestion_id: int, *
 
         seq_ctx = build_sequence_context(db, project_id)
         reconcile_case_ui_rules(tc, ctx=seq_ctx)
+        from app.services.test_case_canonical import reconcile_case_canonical_mapping
+
+        reconcile_case_canonical_mapping(db, project_id, tc, persist=True)
         affected.append({"type": "test_case", "case_id": case_id, "change": "created_draft"})
         s.target_ref = case_id
     elif s.kind == "finding" and s.target_ref:
@@ -776,6 +779,9 @@ def decide_module_suggestion(db: Session, project_id: int, suggestion_id: int, *
                     tc.approval_status = "draft"
                 seq_ctx = build_sequence_context(db, project_id)
                 reconcile_case_ui_rules(tc, ctx=seq_ctx)
+                from app.services.test_case_canonical import reconcile_case_canonical_mapping
+
+                reconcile_case_canonical_mapping(db, project_id, tc, persist=True)
                 invalidate_dashboard_cache(project_id)
                 affected.append({"type": "test_case", "case_id": tc.case_id, "change": "improved_case"})
     s.status = "accepted" if action == "accept" else "edited"

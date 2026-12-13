@@ -1088,6 +1088,10 @@ export type TestCasesSummary = {
   historical_total?: number
   approved: number
   draft: number
+  draft_platform_applicable?: number
+  not_applicable_on_platform?: number
+  ready_for_approval?: number
+  platform?: string
   rejected: number
   with_scripts: number
   android_scripts: number
@@ -1351,7 +1355,50 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  approveTestCases: (body: { case_ids?: string[]; approve_all_drafts?: boolean; status?: string; admin_override_nav_path?: boolean }) =>
+  testCaseReviewEligibility: (caseId: string, platform = 'android') =>
+    request<{
+      case_id: string
+      review_status: string
+      platform: string
+      can_approve: boolean
+      can_resolve_qa: boolean
+      can_revalidate: boolean
+      rule_ids: string[]
+      reasons: string[]
+      blocking_clarification_ids: number[]
+      qa_clarifications: {
+        id: number
+        question_key: string
+        status: string
+        question: string
+        answer?: string | null
+        category?: string | null
+      }[]
+    }>(withProject(`/api/test-cases/review-eligibility/${encodeURIComponent(caseId)}?platform=${platform}`)),
+  testCaseApprovalSummary: (platform = 'android') =>
+    request<{
+      platform: string
+      total: number
+      counts: Record<string, number>
+      ready_for_approval_case_ids: string[]
+      draft_ready_for_approval_case_ids?: string[]
+      draft_ready_for_approval_count?: number
+      blocked_by_qa_case_ids: string[]
+    }>(withProject(`/api/test-cases/approval-summary?platform=${platform}`)),
+  reconcileTestCaseRules: (body?: { platform?: string; case_ids?: string[] }) =>
+    request<any>(withProject('/api/test-cases/reconcile-rules'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    }),
+  approveTestCases: (body: {
+    case_ids?: string[]
+    approve_all_drafts?: boolean
+    approve_all_eligible?: boolean
+    platform?: string
+    status?: string
+    admin_override_nav_path?: boolean
+  }) =>
     request<{
       updated: number
       status: string
@@ -1599,6 +1646,22 @@ export const api = {
     request<any[]>(`/api/devices?platform=${platform}${appPackage ? `&app_package=${encodeURIComponent(appPackage)}` : ''}`),
   preflight: (body: any) =>
     request('/api/execution/preflight', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  preflightRetry: (body: any) =>
+    request('/api/execution/preflight/retry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  androidReconnectDevice: (udid: string, params: { app_package?: string; timeout_s?: number } = {}) => {
+    const q = new URLSearchParams()
+    if (params.app_package) q.set('app_package', params.app_package)
+    if (params.timeout_s != null) q.set('timeout_s', String(params.timeout_s))
+    const qs = q.toString()
+    return request<Record<string, unknown>>(
+      `/api/devices/android/${encodeURIComponent(udid)}/reconnect${qs ? `?${qs}` : ''}`,
+      { method: 'POST' },
+    )
+  },
   executionSmokeTest: (
     body: {
       platform: string

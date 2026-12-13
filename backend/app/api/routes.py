@@ -425,8 +425,9 @@ def hard_delete_project_route(
     if confirm_val != "DELETE":
         raise HTTPException(400, "Type DELETE to confirm permanent project deletion")
     del_files = bool((payload or {}).get("delete_files", delete_files)) if payload else delete_files
+    create_backup = bool((payload or {}).get("create_backup", False)) if payload else False
     try:
-        return hard_delete_project(db, project_id, delete_files=del_files, create_backup=True)
+        return hard_delete_project(db, project_id, delete_files=del_files, create_backup=create_backup)
     except ProjectNotFound as exc:
         raise HTTPException(404, f"Project {project_id} not found") from exc
     except ProjectHasActiveJob as exc:
@@ -946,12 +947,20 @@ def list_test_cases(
     modules = sorted(modules_set)
     figma_flows = [name for name, _ in sorted(figma_flow_order.items(), key=lambda kv: (kv[1], kv[0]))]
     script_metrics = get_script_metrics_summary(db, project.id)
+    from app.services.test_case_review_eligibility import approval_eligibility_summary
+
+    plat_elig = approval_eligibility_summary(db, project.id, platform=platform)
 
     query = test_case_list_query(
         project.id, q=q, module=module, figma_flow=figma_flow, approval_status=approval_status,
         status=status, platform=platform, test_type=test_type, priority=priority,
         has_script=has_script, sequence_status=sequence_status,
     )
+    if approval_status and approval_status.strip().lower() == "draft":
+        from app.services.portal_platform import draft_case_ids_applicable_on_platform
+
+        applicable = draft_case_ids_applicable_on_platform(db, project.id, platform=platform)
+        query = query.where(TestCase.case_id.in_(applicable if applicable else ["__no_drafts__"]))
 
     if automation_eligible is not None:
         filtered_all = [
@@ -991,34 +1000,19 @@ def list_test_cases(
         manual_only = is_case_manual_only(r)
         item["is_manual_only"] = manual_only
         item["has_platform_script"] = r.case_id in platform_script_case_ids
-        blocking_reasons: list[str] = []
+        from app.services.test_case_review_eligibility import evaluate_test_case_review
+
+        ev = evaluate_test_case_review(db, project.id, r, platform=platform)
+        blocking_reasons: list[str] = list(ev.get("reasons") or [])[:4]
         ap = (r.approval_status or "draft").strip().lower()
-        if ap != "approved":
-            blocking_reasons.append(f"Not approved ({ap})")
+        if ap != "approved" and ev.get("review_status") not in {"not_applicable"}:
+            if not any("approval" in b.lower() for b in blocking_reasons):
+                blocking_reasons.insert(0, f"Not approved ({ap})")
         if manual_only:
             blocking_reasons.append("Manual-only (not automation-eligible)")
-        try:
-            td = json.loads(r.test_data) if r.test_data else {}
-        except (ValueError, TypeError):
-            td = {}
-        if isinstance(td, dict):
-            np_status = td.get("nav_path_status")
-            if np_status == "blocked_by_qa":
-                qas = [f"QA-{int(x):04d}" for x in (td.get("nav_path_blocking_clarification_ids") or []) if str(x).isdigit()]
-                blocking_reasons.append(f"NAV-PATH-001 blocked ({', '.join(qas)})" if qas else "NAV-PATH-001 blocked by QA")
-            elif np_status == "incomplete":
-                blocking_reasons.append("NAV-PATH-001 incomplete")
-            sq_status = td.get("tc_seq_status")
-            if sq_status == "blocked_by_qa":
-                qas = [f"QA-{int(x):04d}" for x in (td.get("tc_seq_blocking_clarification_ids") or []) if str(x).isdigit()]
-                blocking_reasons.append(f"TC-SEQ-001 blocked ({', '.join(qas)})" if qas else "TC-SEQ-001 blocked by QA")
-            elif sq_status == "incomplete":
-                blocking_reasons.append("TC-SEQ-001 incomplete")
-            if td.get("automation_block_reason"):
-                blocking_reasons.append(str(td["automation_block_reason"]))
-        if not blocking_reasons and (r.automation_readiness or "").strip().lower() == "blocked":
-            blocking_reasons.append("Automation readiness blocked")
+        item["platform_review_status"] = ev.get("review_status")
         item["blocking_reasons"] = blocking_reasons
+        item["blocking_rule_ids"] = ev.get("rule_ids") or []
         items_out.append(item)
 
     return {
@@ -1035,6 +1029,10 @@ def list_test_cases(
             "historical_total": summary_historical,
             "approved": summary_approved,
             "draft": summary_draft,
+            "draft_platform_applicable": plat_elig.get("platform_applicable_draft_count", plat_elig["counts"].get("draft")),
+            "not_applicable_on_platform": plat_elig.get("not_applicable_on_platform_count", 0),
+            "ready_for_approval": plat_elig.get("draft_ready_for_approval_count", 0),
+            "platform": platform,
             "rejected": summary_rejected,
             "with_scripts": script_metrics["unique_cases_with_scripts"],
             "android_scripts": script_metrics["android_scripts"],
@@ -1065,12 +1063,22 @@ def export_test_cases_excel(
     db: Session = Depends(get_db),
 ) -> Response:
     """Download suite as Excel (.xlsx) with test data, steps, expected results and DFD sequence."""
+    from app.services.test_case_rule_reconcile import reconcile_project_test_case_rules
+
+    reconcile_project_test_case_rules(db, project.id, platform=str(platform or "android"))
+    db.commit()
+
     parsed_ids = [c.strip() for c in case_ids.split(",") if c.strip()] if case_ids is not None else None
     query = test_case_list_query(
         project.id, q=q, module=module, figma_flow=figma_flow, approval_status=approval_status,
         status=status, platform=platform, test_type=category, has_script=has_script,
         sequence_status=sequence_status,
     )
+    if approval_status and approval_status.strip().lower() == "draft":
+        from app.services.portal_platform import draft_case_ids_applicable_on_platform
+
+        applicable = draft_case_ids_applicable_on_platform(db, project.id, platform=platform)
+        query = query.where(TestCase.case_id.in_(applicable if applicable else ["__no_drafts__"]))
     with TemporaryDirectory(prefix="portal-cases-") as temp:
         out = Path(temp) / "test-cases.xlsx"
         write_test_cases_workbook(
@@ -1159,12 +1167,65 @@ def post_approve_test_cases(
             project.id,
             case_ids=payload.case_ids or None,
             approve_all_drafts=payload.approve_all_drafts,
+            approve_all_eligible=payload.approve_all_eligible,
+            platform=str(payload.platform or "android"),
             status=payload.status,
             user_email=user.email,
             admin_override_nav_path=payload.admin_override_nav_path,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    invalidate_dashboard_cache(project.id)
+    return result
+
+
+@router.get("/test-cases/review-eligibility/{case_id}")
+def get_test_case_review_eligibility(
+    case_id: str,
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.test_case_review_eligibility import evaluate_test_case_review
+    from app.models import TestCase
+
+    tc = db.scalar(select(TestCase).where(TestCase.project_id == project.id, TestCase.case_id == case_id))
+    if tc is None:
+        raise HTTPException(404, f"Test case {case_id} not found")
+    return evaluate_test_case_review(db, project.id, tc, platform=str(platform or "android"))
+
+
+@router.get("/test-cases/approval-summary")
+def get_test_case_approval_summary(
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.test_case_review_eligibility import approval_eligibility_summary
+
+    return approval_eligibility_summary(db, project.id, platform=str(platform or "android"))
+
+
+@router.post("/test-cases/reconcile-rules")
+def post_reconcile_test_case_rules(
+    body: dict[str, Any] = Body(default_factory=dict),
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.test_case_rule_reconcile import reconcile_project_test_case_rules
+
+    platform = str(body.get("platform") or "android")
+    case_ids = body.get("case_ids")
+    if case_ids is not None and not isinstance(case_ids, list):
+        case_ids = None
+    result = reconcile_project_test_case_rules(
+        db,
+        project.id,
+        platform=platform,
+        case_ids=case_ids,
+    )
+    db.commit()
     invalidate_dashboard_cache(project.id)
     return result
 
@@ -2306,6 +2367,47 @@ def device_packages(udid: str) -> dict[str, Any]:
     return {"udid": udid, "packages": parse_installed_packages(udid)}
 
 
+@router.post("/devices/android/{udid}/reconnect")
+def android_device_reconnect(
+    udid: str,
+    app_package: str | None = Query(None),
+    timeout_s: float = Query(15.0, ge=3.0, le=60.0),
+    project: Project = Depends(current_project),
+) -> dict[str, Any]:
+    """Bounded USB/ADB reconnect wait — never restarts global adb server or switches UDID."""
+    from app.services.adb_transport import (
+        probe_android_device_health_with_recovery,
+        refresh_live_android_devices,
+    )
+
+    pkg = app_package or project.app_package
+    snap = refresh_live_android_devices(app_package=pkg)
+    health = probe_android_device_health_with_recovery(
+        udid,
+        app_package=pkg,
+        transport_retries=2,
+        reconnect_wait_s=float(timeout_s),
+    )
+    return {
+        "udid": udid,
+        "project_id": project.id,
+        "health": health,
+        "adb_path": snap.get("adb_path"),
+        "adb_conflict": snap.get("adb_conflict"),
+        "devices": [
+            {
+                "udid": d.udid,
+                "status": d.status,
+                "name": d.name,
+                "app_installed": d.app_installed,
+            }
+            for d in (snap.get("devices") or [])
+        ],
+        "recovered": bool(health.get("recovered")),
+        "message": health.get("detail"),
+    }
+
+
 def _default_app_package(payload: ExecutionStartRequest, project: Project) -> str | None:
     if payload.app_package:
         return payload.app_package
@@ -2323,6 +2425,20 @@ def _default_app_activity(payload: ExecutionStartRequest, project: Project) -> s
         app_activity=payload.app_activity,
         device_udid=payload.device_udid,
     )
+
+
+@router.post("/execution/preflight/retry", response_model=PreflightResult)
+def execution_preflight_retry(
+    payload: ExecutionStartRequest,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> PreflightResult:
+    """Refresh live ADB/device state then re-run preflight (preserves payload case selection)."""
+    if payload.platform == "android" and payload.device_udid:
+        from app.services.adb_transport import refresh_live_android_devices
+
+        refresh_live_android_devices(app_package=_default_app_package(payload, project))
+    return execution_preflight(payload, project=project, db=db)
 
 
 @router.post("/execution/preflight", response_model=PreflightResult)

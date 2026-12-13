@@ -1,5 +1,12 @@
 # Handover — Strict Figma-Based Locator Extraction & Final Portal Implementation (Schema v16)
 
+## Live reconcile (Project 7 Android) — 2026-12-13 (Cursor)
+
+- **Executed on `data/portal.db`:** `refresh_approved_nav_text(project_id=7, platform=android)` after fixing sync-target destination detection (**145** NAV sections aligned to approved DFD Android paths; **154** approvals preserved).
+- **User action:** Restart backend (`Start_Portal.bat` or uvicorn) and hard-refresh Test Cases — **Approve All Eligible** should show **8** (draft-only), not **0** (`draft_ready_for_approval_count` in `GET /api/test-cases/approval-summary?project_id=7`).
+- **Remaining genuine blockers:** **4** draft iOS-only cases (`AUTO-UI-0292/0294/0298/0300`) → **PLAT-APPLIC-001** on Android (exclude from Android script execution; matching scripts correctly **Blocked**). **1** `NO_AUTOMATED_UI_COVERAGE` script (`AUTO-UI-0027`). **0** open QA clarifications for orphans/product gaps after dismiss.
+- **Runtime:** **0** Ready for Execution / Runtime Verified — design-time only; device runs not claimed.
+
 [Cursor resume handoff](../CURSOR.md) summarizes the latest Project 7 verification, developer blockers, and resume steps.
 
 [Project 7 Android developer handoff](PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md) records the three proposed locator mappings and includes a ready-to-send developer note. The eight affected cases remain blocked pending developer confirmation.

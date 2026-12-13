@@ -98,6 +98,23 @@ def test_qa_not_created_for_resolvable_target_screen_gap() -> None:
         assert reason == "canonical_screen_resolved"
 
 
+def test_android_screen_scope_not_widened_by_design_notes() -> None:
+    with SessionLocal() as db:
+        proj = create_project(db, name="ScopeNotesProj")
+        sc = Screen(
+            project_id=proj.id,
+            screen_code="ON_02B",
+            figma_node_id="2:2",
+            name="ON_02B_Sign Up Options (Android)",
+            design_notes="Functionally identical to the iOS with the exception of no Continue with Apple.",
+        )
+        db.add(sc)
+        db.commit()
+        from app.services.portal_platform import screen_platform_scope
+
+        assert screen_platform_scope(sc) == {"android"}
+
+
 def test_apply_nav_path_marks_platform_na_without_qa_blockers() -> None:
     with SessionLocal() as db:
         proj = create_project(db, name="ApplyNAProj")

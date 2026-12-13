@@ -827,7 +827,6 @@ def run_device_smoke_test(
     from app.services.appium_session_manager import (
         GLOBAL_SLOT_MANAGER,
         cleanup_device_uiautomation,
-        probe_android_device_health,
         resolve_adb_binary,
     )
     from app.services.preflight_reconcile import _discover_installed_uiautomator2, _probe_appium_sessions, _probe_appium_status
@@ -905,7 +904,9 @@ def run_device_smoke_test(
         slot = None
         try:
             if plat == "android":
-                health = probe_android_device_health(
+                from app.services.adb_transport import probe_android_device_health_with_recovery
+
+                health = probe_android_device_health_with_recovery(
                     device_udid,  # type: ignore[arg-type]
                     app_package=app_package,
                     app_activity=app_activity,

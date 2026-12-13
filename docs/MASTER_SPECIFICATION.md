@@ -402,6 +402,8 @@ Deterministic implementation: `backend/app/services/test_case_canonical.py` (`re
 
 Deterministic implementation: `backend/app/services/qa_clarification_eligibility.py`; wired from `navigation_completeness.ensure_gap_clarifications` and NAV-PATH apply.
 
+**UI-LOC generation gate (UI-LOC-001 extension):** Consolidated UI verification cases are emitted only when `element_coverage_breakdown` reports ≥1 eligible verification locator for the screen/platform; zero locators → skip generation (preview `locator_excluded_ui_screens`) — never an empty passing UI case or QA question for ordinary missing locators. Review/approval: `test_case_review_eligibility.py` (`ready_for_approval` vs `blocked_by_qa` vs `excluded_automated_coverage`); bulk `approve_all_eligible`; `POST /api/test-cases/reconcile-rules`.
+
 <a id="tc-seq-001"></a>**TC-SEQ-001 — test cases in app navigation sequence with full target-screen element verification (Approved Knowledge Base Rule, all projects; KB key `kb:permanent-rule:test-case-sequence-figma-dfd-qa`; depends on NAV-PATH-001, NAV-ERROR-STAY-001 and the navigation resolution priority):**
 
 1. Test cases are created and ordered in the application's navigation sequence.

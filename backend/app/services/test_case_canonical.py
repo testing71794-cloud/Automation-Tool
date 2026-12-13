@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import FigmaVersion, Screen, TestCase
+from app.services.portal_platform import screen_platform_scope
 
 CANONICAL_KEY = "canonical_mapping"
 _CODE_RE = re.compile(r"\b([A-Z]{2}_\d{2}[A-Z](?:\.\d+)?)\b")
@@ -98,6 +99,7 @@ def build_canonical_mapping(
     fv = db.scalar(
         select(FigmaVersion).where(FigmaVersion.project_id == project_id).order_by(FigmaVersion.id.desc()).limit(1)
     )
+    scope = sorted(screen_platform_scope(screen))
     mapping: dict[str, Any] = {
         "target_screen_id": sid,
         "verification_screen_id": sid,
@@ -106,6 +108,7 @@ def build_canonical_mapping(
         "figma_node_id": getattr(screen, "figma_node_id", None) if screen else None,
         "screen_code": getattr(screen, "screen_code", None) if screen else None,
         "platform": platform,
+        "platform_scope": scope,
         "nav_path_flow_ids": (nav_validation or {}).get("path_flow_ids") or [],
         "evidence": {"resolver": "portal_canonical", "figma_version_id": getattr(fv, "version_id", None)},
     }
@@ -139,6 +142,8 @@ def reconcile_case_canonical_mapping(
     prev = meta.get(CANONICAL_KEY)
     if prev != canon:
         meta[CANONICAL_KEY] = canon
+        if len(canon.get("platform_scope") or []) == 1:
+            meta["platform_variant"] = canon["platform_scope"][0]
         td["metadata"] = meta
         case.test_data = _dumps(td)
         changed = True

@@ -1085,15 +1085,8 @@ def build_ui_candidate(
         assertions.append(base_assertion)
 
     if available_loc_count == 0:
-        # RULE 2: honest zero-coverage statement; never emit an empty passing UI case
-        exec_lines = [
-            f"No automated UI verification coverage is available for '{target}' "
-            "(0 applicable elements with valid Figma or approved developer-provided locators)."
-        ]
-        expected = [
-            f"No automated UI verification coverage is available for '{target}' "
-            "(0 locator-supported elements)."
-        ]
+        # UI-LOC-001: no verification locator → no automated UI verification case.
+        return None
     locator_keys = _real_figma_locator_keys(included)
     feasibility, dims = classify_automation_feasibility(
         has_nav_path=has_nav,
@@ -2023,6 +2016,10 @@ def generate_candidates(
     skipped_decorative = 0
     skipped_empty = 0
     skipped_gap = 0
+    skipped_locator_excluded = 0
+    from app.services.test_case_sequence import build_sequence_context, element_coverage_breakdown
+
+    seq_ctx_for_ui = build_sequence_context(db, project_id) if "ui" in active_categories else None
 
     for screen in screens:
         if limit is not None and len(candidates) >= limit:
@@ -2055,6 +2052,11 @@ def generate_candidates(
                 # or re-insert an already-covered screen category.
                 skipped_gap += 1
                 continue
+            if cat == "ui" and seq_ctx_for_ui is not None:
+                br = element_coverage_breakdown(seq_ctx_for_ui, screen.id)
+                if len(br.get("eligible") or []) == 0:
+                    skipped_locator_excluded += 1
+                    continue
             # TC-GEN-UNIV-001 Section 0: NEVER suppress functional/scenario generation
             # merely because another test case already exists for the same screen!
 
@@ -2075,7 +2077,9 @@ def generate_candidates(
                 screen_by_id=screen_by_id,
             )
             if not draft:
-                if cat == "functional" and not actionable:
+                if cat == "ui":
+                    skipped_locator_excluded += 1
+                elif cat == "functional" and not actionable:
                     skipped_decorative += 1
                 proposed_ids.discard(case_id)
                 continue
@@ -2279,6 +2283,7 @@ def generate_candidates(
         "skipped_no_elements": skipped_empty,
         "skipped_gaps_already_covered": skipped_gap,
         "skipped_duplicate_inventory": skipped_dup_inventory,
+        "skipped_locator_excluded_ui": skipped_locator_excluded,
         "coverage_inventory": inventory,
         "coverage_report": coverage_report,
         "message": (
@@ -2519,6 +2524,8 @@ def approve_test_cases(
     status: str = "approved",
     user_email: str | None = None,
     admin_override_nav_path: bool = False,
+    approve_all_eligible: bool = False,
+    platform: str = "android",
 ) -> dict[str, Any]:
     """Approve/reject/reset test cases for a project without overwriting test content or IDs.
 
@@ -2543,7 +2550,37 @@ def approve_test_cases(
     if normalized not in {"approved", "rejected", "draft"}:
         raise ValueError("status must be 'approved', 'rejected', or 'draft'")
 
+    from app.services.test_case_review_eligibility import approval_eligibility_summary
+
     stmt = select(TestCase).where(TestCase.project_id == project_id)
+    if approve_all_eligible and normalized == "approved":
+        summary = approval_eligibility_summary(db, project_id, platform=platform)
+        eligible_ids = summary.get("draft_ready_for_approval_case_ids") or []
+        if not eligible_ids:
+            na = int(summary.get("not_applicable_on_platform_count") or 0)
+            tech = int((summary.get("counts") or {}).get("technical_blocker") or 0)
+            qa = int((summary.get("counts") or {}).get("blocked_by_qa") or 0)
+            return {
+                "updated": 0,
+                "status": normalized,
+                "case_ids": [],
+                "message": (
+                    "No draft cases are ready for approval on this platform."
+                    + (f" {na} not applicable on this platform." if na else "")
+                    + (f" {tech} technical blocker(s)." if tech else "")
+                    + (f" {qa} blocked by QA." if qa else "")
+                ).strip(),
+                "nav_path_rejected": [],
+                "nav_path_warnings": [],
+                "eligibility_summary": summary,
+                "skipped": {
+                    "not_applicable_on_platform": na,
+                    "technical_blocker": tech,
+                    "blocked_by_qa": qa,
+                },
+            }
+        case_ids = eligible_ids
+        approve_all_drafts = False
     if approve_all_drafts:
         stmt = stmt.where((TestCase.approval_status.is_(None)) | (TestCase.approval_status == "draft"))
     elif case_ids:
@@ -2552,6 +2589,25 @@ def approve_test_cases(
         return {"updated": 0, "status": normalized, "case_ids": [], "message": "No test cases selected"}
 
     rows = list(db.scalars(stmt).all())
+    if approve_all_drafts and rows:
+        from app.services.portal_platform import evaluate_case_platform_applicability
+
+        screens_by_id = {
+            s.id: s
+            for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
+        }
+        scoped: list[TestCase] = []
+        skipped_na: list[str] = []
+        for row in rows:
+            screen_row = screens_by_id.get(row.screen_id)
+            if (
+                evaluate_case_platform_applicability(row, screen_row, platform=platform).get("status")
+                == "not_applicable"
+            ):
+                skipped_na.append(row.case_id)
+                continue
+            scoped.append(row)
+        rows = scoped
     if not rows:
         if approve_all_drafts:
             total = db.query(TestCase).filter(TestCase.project_id == project_id).count()
@@ -2606,7 +2662,11 @@ def approve_test_cases(
                 )
 
     # TC-SEQ-001 context is a superset of the NAV-PATH-001 context (one build per approval call).
-    nav_ctx = tc_seq.build_sequence_context(db, project_id) if normalized == "approved" and rows else None
+    nav_ctx = (
+        tc_seq.build_sequence_context(db, project_id, platform=platform)
+        if normalized == "approved" and rows
+        else None
+    )
     launch_question = ensure_launch_screen_clarification(db, nav_ctx) if nav_ctx is not None else None
     for row in rows:
         if nav_ctx is not None:

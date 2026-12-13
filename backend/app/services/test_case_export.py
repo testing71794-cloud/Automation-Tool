@@ -98,7 +98,7 @@ EXTENDED_EXCEL_COLUMNS: tuple[str, ...] = MASTER_SPEC_EXCEL_COLUMNS + (
 )
 
 
-def test_case_to_excel_row(tc: TestCase, *, include_sequence: bool = False) -> list[Any]:
+def test_case_to_excel_row(tc: TestCase, *, include_sequence: bool = False, screen: Screen | None = None) -> list[Any]:
     """Map a TestCase ORM row to the 19 Master Spec columns (plus optional DFD sequence columns)."""
     android_actual = tc.android_status if tc.android_status not in ("pending",) else "Not Executed"
     ios_actual = tc.ios_status if tc.ios_status not in ("pending",) else "Not Executed"
@@ -143,18 +143,16 @@ def test_case_to_excel_row(tc: TestCase, *, include_sequence: bool = False) -> l
         readiness = getattr(tc, "automation_readiness", None) or ""
         lifecycle = case_lifecycle_status(tc)
         td_raw = (tc.test_data or "").strip()
-        plat = "Both"
         scen_id = ""
+        plat = "Both"
         if td_raw.startswith("{"):
             try:
-                meta = (json.loads(td_raw) or {}).get("metadata") or {}
-                if isinstance(meta, dict):
-                    pv = str(meta.get("platform_variant") or "").lower()
-                    if pv == "android":
-                        plat = "Android"
-                    elif pv == "ios":
-                        plat = "iOS"
-                    scen_id = str(meta.get("scenario_id") or "")
+                from app.services.portal_platform import case_platform_export_label
+
+                parsed = json.loads(td_raw) or {}
+                meta = parsed.get("metadata") if isinstance(parsed.get("metadata"), dict) else {}
+                scen_id = str(meta.get("scenario_id") or "")
+                plat = case_platform_export_label(tc, screen, parsed if isinstance(parsed, dict) else {})
             except (json.JSONDecodeError, TypeError):
                 pass
         row.extend([seq_idx if seq_idx is not None else "", seq_src, readiness, lifecycle, plat, scen_id])
@@ -274,12 +272,17 @@ def write_test_cases_workbook(
         from app.services.universal_tc_rules import is_active_case
 
         rows = [row for row in rows if is_active_case(row)]
+    screens_by_id = {
+        int(s.id): s
+        for s in db.scalars(select(Screen).where(Screen.project_id == project_id, Screen.removed_at.is_(None))).all()
+    }
     wb = Workbook()
     ws = wb.active
     ws.title = "Test Cases"
     ws.append(list(EXTENDED_EXCEL_COLUMNS))
     for tc in rows:
-        ws.append(test_case_to_excel_row(tc, include_sequence=True))
+        sc = screens_by_id.get(int(tc.screen_id)) if tc.screen_id is not None else None
+        ws.append(test_case_to_excel_row(tc, include_sequence=True, screen=sc))
     dest.parent.mkdir(parents=True, exist_ok=True)
     wb.save(dest)
     return str(dest)

@@ -206,7 +206,13 @@ def reconcile_preflight_result(
         )
         eff_udid = device_udid or next((d.udid for d in pf.devices if d.status == "connected"), None)
         if eff_udid and adb_path:
-            dev_health = probe_android_device_health(
+            from app.services.adb_transport import (
+                probe_android_device_health_with_recovery,
+                refresh_live_android_devices,
+            )
+
+            refresh_live_android_devices(app_package=app_package)
+            dev_health = probe_android_device_health_with_recovery(
                 eff_udid,
                 app_package=app_package,
                 app_activity=app_activity,

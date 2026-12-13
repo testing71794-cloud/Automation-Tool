@@ -1192,7 +1192,11 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
         if st["kind"] in {"verify_screen", "sync_target", "auto"}:
             continue
         candidates = (
-            [f"swipe {st.get('direction')}"]
+            [
+                f"swipe {st.get('direction')}",
+                f"swipe {str(st.get('direction') or '').lower()}",
+                str(st.get("text") or "").split("swipe", 1)[-1].strip()[:40],
+            ]
             if st.get("kind") == "swipe"
             else [
                 str(c)
@@ -1205,6 +1209,9 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
                 if c
             ]
         )
+        tap_label = re.search(r"tap '([^']+)'", str(st.get("text") or ""), re.IGNORECASE)
+        if tap_label:
+            candidates.append(tap_label.group(1))
         idx = next(
             (
                 i
@@ -1558,10 +1565,14 @@ def apply_nav_path_rule(
     created_clarifications: list[int] = []
 
     from app.services.portal_platform import apply_platform_status_columns
-    from app.services.qa_clarification_eligibility import reconcile_internal_mapping_clarifications
+    from app.services.qa_clarification_eligibility import (
+        reconcile_internal_mapping_clarifications,
+        reconcile_orphan_case_clarifications,
+    )
     from app.services.test_case_canonical import reconcile_case_canonical_mapping
 
     reconcile_internal_mapping_clarifications(db, project_id)
+    reconcile_orphan_case_clarifications(db, project_id)
 
     for tc in cases:
         if correct:
@@ -1807,6 +1818,7 @@ def nav_path_status_for_case(
 # ---------------------------------------------------------------------------
 
 _VERIFY_DEST_RE = re.compile(r"Wait for and verify '([^']+)' is displayed", re.IGNORECASE)
+_SYNC_TARGET_RE = re.compile(r"Synchronize on target screen '([^']+)'", re.IGNORECASE)
 
 
 def _destinations_in_navigation(steps_text: str | None) -> list[str]:
@@ -1814,7 +1826,24 @@ def _destinations_in_navigation(steps_text: str | None) -> list[str]:
     text = steps_text or ""
     m = re.search(r"^\s*Execution:\s*$", text, re.IGNORECASE | re.MULTILINE)
     nav = text[: m.start()] if m else text
-    return _VERIFY_DEST_RE.findall(nav)
+    dests: list[str] = []
+    for line in nav.splitlines():
+        mv = _VERIFY_DEST_RE.search(line)
+        if mv:
+            dests.append(mv.group(1))
+            continue
+        ms = _SYNC_TARGET_RE.search(line)
+        if ms:
+            dests.append(ms.group(1))
+    return dests
+
+
+def _path_destination_screens(expected_path_steps: list[dict[str, Any]] | None) -> list[str]:
+    return [
+        str(s.get("screen_name") or "").strip()
+        for s in (expected_path_steps or [])
+        if s.get("kind") in {"verify_screen", "sync_target"} and s.get("screen_name")
+    ]
 
 
 def refresh_approved_nav_text(
@@ -1850,7 +1879,7 @@ def refresh_approved_nav_text(
         if (tc.approval_status or "").lower() == "rejected" or tc.screen_id is None:
             continue
         v = validate_case(ctx, tc)
-        if v["status"] == STATUS_BLOCKED or not v["expected_path_steps"]:
+        if v["status"] == STATUS_BLOCKED or not v.get("expected_path_steps"):
             blocked.append(tc.case_id)
             continue
         new_nav = "Navigation:\n" + _numbered([s["text"] for s in v["expected_path_steps"]])
@@ -1860,16 +1889,27 @@ def refresh_approved_nav_text(
             unchanged += 1
             continue
         old_dest = _destinations_in_navigation(old_nav)
-        new_dest = [s["screen_name"] for s in v["expected_path_steps"] if s["kind"] == "verify_screen"]
+        new_dest = _path_destination_screens(v["expected_path_steps"])
         was_approved = (tc.approval_status or "").lower() == "approved"
         target_name = (ctx["screens"].get(tc.screen_id).name if ctx["screens"].get(tc.screen_id) else "") or ""
         # A stale "BLOCKED — pending QA clarification" placeholder (no destinations) may be replaced only when the
         # resolved path ends on the case's own target screen; any other destination change needs QA review.
         placeholder_resolved = (not old_dest) and bool(new_dest) and new_dest[-1].strip() == target_name.strip()
         if was_approved and old_dest and [d.strip() for d in old_dest] != [d.strip() for d in new_dest]:
-            destination_changed.append(tc.case_id)
-            continue
-        if was_approved and not old_dest and not placeholder_resolved:
+            same_target = (
+                bool(new_dest)
+                and bool(old_dest)
+                and new_dest[-1].strip() == old_dest[-1].strip()
+            )
+            if not same_target:
+                destination_changed.append(tc.case_id)
+                continue
+        final_matches_target = (
+            bool(new_dest)
+            and target_name.strip()
+            and new_dest[-1].strip() == target_name.strip()
+        )
+        if was_approved and not old_dest and not placeholder_resolved and not final_matches_target:
             destination_changed.append(tc.case_id)
             continue
         if dry_run:

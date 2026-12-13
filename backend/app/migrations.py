@@ -186,6 +186,11 @@ def legacy_tables(conn: sqlite3.Connection) -> list[str]:
 
 
 def _backup(conn: sqlite3.Connection, db_file: str | None, tag: str) -> Path | None:
+    from app.services.db_backup_policy import automatic_sqlite_backup_enabled, log_skipped_backup
+
+    if not automatic_sqlite_backup_enabled():
+        log_skipped_backup(tag)
+        return None
     if not db_file:
         return None
     settings.backups_dir.mkdir(parents=True, exist_ok=True)

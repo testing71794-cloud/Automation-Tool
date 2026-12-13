@@ -24,7 +24,15 @@ def _resolve_command(cmd: list[str]) -> list[str]:
     return [resolved, *cmd[1:]]
 
 
+def _pinned_adb_executable() -> str:
+    from app.services.appium_session_manager import resolve_adb_binary
+
+    return resolve_adb_binary().get("adb_path") or shutil.which("adb") or "adb"
+
+
 def _run(cmd: list[str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
+    if cmd and cmd[0] == "adb":
+        cmd = [_pinned_adb_executable(), *cmd[1:]]
     resolved = _resolve_command(cmd)
     try:
         return subprocess.run(resolved, capture_output=True, text=True, timeout=timeout, check=False)
@@ -35,6 +43,10 @@ def _run(cmd: list[str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
 
 
 def adb_available() -> bool:
+    from app.services.appium_session_manager import resolve_adb_binary
+
+    if resolve_adb_binary().get("adb_path"):
+        return True
     return shutil.which("adb") is not None
 
 
@@ -69,10 +81,18 @@ def probe_android_package(udid: str, app_package: str) -> dict[str, Any]:
 
     apk_path: str | None = None
     path_attempts = 0
+    from app.services.adb_transport import classify_adb_transport_error
+
     for _ in range(3):
         path_attempts += 1
         pkg = _run(["adb", "-s", udid, "shell", "pm", "path", app_package], timeout=12)
         combined = f"{pkg.stdout or ''}{pkg.stderr or ''}"
+        transport_state = classify_adb_transport_error(combined)
+        if transport_state in {"disconnected", "offline", "unauthorized"}:
+            time.sleep(0.5 * path_attempts)
+            st = _run(["adb", "-s", udid, "get-state"], timeout=5)
+            if classify_adb_transport_error(f"{st.stdout}{st.stderr}") in {"disconnected", "offline"}:
+                continue
         for line in combined.splitlines():
             line = line.strip()
             if line.lower().startswith("package:"):

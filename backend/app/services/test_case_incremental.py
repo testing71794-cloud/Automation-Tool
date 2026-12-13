@@ -129,6 +129,7 @@ def build_generation_preview(
     blocked = cov.get("blocked") if isinstance(cov, dict) else []
     clarification = cov.get("clarification_required") if isinstance(cov, dict) else []
     new_n = int(built.get("candidate_count") or 0)
+    skipped_loc = int(built.get("skipped_locator_excluded_ui") or 0)
     duplicates_excluded = (
         skipped_dup
         + int(built.get("skipped_existing_title") or 0)
@@ -141,6 +142,7 @@ def build_generation_preview(
         "new_cases_to_generate": new_n,
         "existing_cases_requiring_review": counts["obsolete_for_review"],
         "duplicate_candidates_excluded": duplicates_excluded,
+        "locator_excluded_ui_screens": skipped_loc,
         "blocked_by_requirements_or_qa": len(blocked or []) + len(clarification or []),
         "source_fingerprint_current": fp_now,
         "source_fingerprint_stored": fp_stored,

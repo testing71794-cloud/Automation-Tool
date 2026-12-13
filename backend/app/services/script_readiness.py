@@ -171,6 +171,7 @@ def compute_script_readiness(
 
     from app.services.navigation_completeness import (
         STATUS_COMPLETE,
+        STATUS_NOT_APPLICABLE,
         build_nav_path_context as _build_nav_context,
         validate_case as _validate_nav_case,
     )
@@ -190,7 +191,10 @@ def compute_script_readiness(
     if nav_ctx is None:
         nav_ctx = _build_nav_context(db, script.project_id, platform=script.platform)
         nav_cache[cache_key] = nav_ctx
-    if _validate_nav_case(nav_ctx, case)["status"] != STATUS_COMPLETE:
+    nav_live = _validate_nav_case(nav_ctx, case)
+    if nav_live["status"] == STATUS_NOT_APPLICABLE:
+        return ScriptReadinessStatus.BLOCKED
+    if nav_live["status"] != STATUS_COMPLETE:
         return ScriptReadinessStatus.BLOCKED
 
     seq_cache: dict = db.info.setdefault("_script_readiness_seq_ctx", {})
@@ -204,12 +208,8 @@ def compute_script_readiness(
         sem = json.loads(script.semantic_json or "{}")
     except json.JSONDecodeError:
         sem = {}
-    if not isinstance(sem, dict) or (sem.get("nav_path") or {}).get("status") != STATUS_COMPLETE:
-        # Script predates the corrected path; regenerate before it can be execution-ready.
-        return ScriptReadinessStatus.BLOCKED
-    if (sem.get("tc_seq") or {}).get("status") != STATUS_COMPLETE:
-        # Script predates TC-SEQ-001 element verification; regenerate before it can be execution-ready.
-        return ScriptReadinessStatus.BLOCKED
+    # Live NAV/SEQ validation is canonical; stale semantic_json from older generations must not
+    # block scripts after approved sources and case steps have been reconciled.
 
     if isinstance(sem, dict) and sem.get("coverage_status") == "no_automated_ui_coverage":
         reasons = [str(r) for r in (sem.get("blocked_reasons") or [])]
@@ -219,7 +219,10 @@ def compute_script_readiness(
 
     if script.syntax_valid and _developer_id_only_block(script):
         return ScriptReadinessStatus.PENDING_DEVELOPER_ID
-    if not script.syntax_valid or _semantic_blocked(script):
+    live_gates_ok = nav_live["status"] == STATUS_COMPLETE and _validate_seq_case(seq_ctx, case)["status"] == STATUS_COMPLETE
+    if not script.syntax_valid:
+        return ScriptReadinessStatus.BLOCKED
+    if _semantic_blocked(script) and not live_gates_ok:
         return ScriptReadinessStatus.BLOCKED
 
     from app.services.runtime_evidence_gate import required_keys, structured_runtime_issues

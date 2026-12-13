@@ -85,6 +85,9 @@ export function TestCasesPage() {
   const pageSize = [25, 50, 100].includes(filters.page_size) ? filters.page_size : 50
   const totalPages = Math.max(1, Math.ceil(total / pageSize) || 1)
   const [seqDetail, setSeqDetail] = useState<CaseSequenceStatus | null>(null)
+  const [reviewElig, setReviewElig] = useState<Awaited<ReturnType<typeof api.testCaseReviewEligibility>> | null>(null)
+  const [qaAnswerDraft, setQaAnswerDraft] = useState('')
+  const [approvalSummary, setApprovalSummary] = useState<Awaited<ReturnType<typeof api.testCaseApprovalSummary>> | null>(null)
 
   const load = async () => {
     const seq = ++loadSeqRef.current
@@ -129,6 +132,11 @@ export function TestCasesPage() {
     if (!project?.id) return
     refreshProjects().catch(() => undefined)
   }, [project?.id, refreshProjects])
+
+  useEffect(() => {
+    if (!project?.id) return
+    api.testCaseApprovalSummary(execPlatform).then(setApprovalSummary).catch(() => setApprovalSummary(null))
+  }, [project?.id, execPlatform])
 
   useEffect(() => {
     if (!project?.id) return
@@ -246,6 +254,70 @@ export function TestCasesPage() {
       setChecks([])
     }
     api.caseSequence(row.case_id).then(setSeqDetail).catch(() => setSeqDetail(null))
+    api.testCaseReviewEligibility(row.case_id, execPlatform).then(setReviewElig).catch(() => setReviewElig(null))
+    setQaAnswerDraft('')
+  }
+
+  const refreshReviewEligibility = async (caseId: string) => {
+    try {
+      const ev = await api.testCaseReviewEligibility(caseId, execPlatform)
+      setReviewElig(ev)
+    } catch {
+      setReviewElig(null)
+    }
+  }
+
+  const onRevalidateCase = async () => {
+    if (!detail) return
+    setBusy(true)
+    setError(null)
+    try {
+      await api.reconcileTestCaseRules({ platform: execPlatform, case_ids: [detail.case_id] })
+      await refreshReviewEligibility(detail.case_id)
+      await load()
+      setMessage(`Revalidated ${detail.case_id} against shared portal rules.`)
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onApproveSingle = async () => {
+    if (!detail) return
+    setBusy(true)
+    setError(null)
+    try {
+      const res = await api.approveTestCases({ case_ids: [detail.case_id], status: 'approved', platform: execPlatform })
+      if (res.updated === 0) setError(res.message)
+      else setMessage(res.message)
+      await load()
+      await refreshReviewEligibility(detail.case_id)
+      const row = (await api.testCases({ q: detail.case_id, page_size: 1 })).items?.[0]
+      if (row) setDetail(row)
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onSubmitQaForCase = async (clarificationId: number) => {
+    if (!detail || !qaAnswerDraft.trim()) return
+    setBusy(true)
+    setError(null)
+    try {
+      await api.answerClarification(clarificationId, { answer: qaAnswerDraft.trim(), approve: true })
+      await api.reconcileTestCaseRules({ platform: execPlatform, case_ids: [detail.case_id] })
+      setQaAnswerDraft('')
+      await refreshReviewEligibility(detail.case_id)
+      await load()
+      setMessage('QA clarification approved — case revalidated.')
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+    }
   }
 
   const onSaveEdit = async () => {
@@ -337,6 +409,7 @@ export function TestCasesPage() {
         `Duplicates excluded: ${gp.duplicate_candidates_excluded ?? 0}`,
         `Obsolete / removed-screen review: ${gp.obsolete_for_review ?? gp.existing_cases_requiring_review ?? 0}`,
         `Blocked by QA/requirements: ${gp.blocked_by_requirements_or_qa ?? 0}`,
+        `UI screens excluded (0 verification locators): ${gp.locator_excluded_ui_screens ?? 0}`,
       ].join('\n')
       const ok = window.confirm(
         `Incremental generation preview:\n${previewLines}\n\nInsert ${count} additive draft test case(s)?${capNote} Existing approvals are never overwritten.`,
@@ -446,20 +519,25 @@ export function TestCasesPage() {
     }
   }
 
-  const onApprove = async (approveAll: boolean) => {
+  const onApprove = async (mode: 'selected' | 'all_eligible' | 'all_drafts') => {
     setBusy(true)
     setMessage(null)
     setError(null)
     setRejections([])
     try {
       const res = await api.approveTestCases(
-        approveAll ? { approve_all_drafts: true, status: 'approved' } : { case_ids: [...selected], status: 'approved' },
+        mode === 'all_eligible'
+          ? { approve_all_eligible: true, status: 'approved', platform: execPlatform }
+          : mode === 'all_drafts'
+            ? { approve_all_drafts: true, status: 'approved', platform: execPlatform }
+            : { case_ids: [...selected], status: 'approved', platform: execPlatform },
       )
       const rejected = res.nav_path_rejected ?? []
       if (res.updated === 0 && rejected.length === 0) setError(res.message)
       else setMessage(res.message)
       setRejections(rejected.map((r) => ({ case_id: r.case_id, reasons: r.reasons, rule: (r as any).rule, reason_category: (r as any).reason_category, blocking_clarification_ids: (r as any).blocking_clarification_ids })))
-      if (!approveAll) setSelected(new Set(rejected.map((r) => r.case_id)))
+      if (mode === 'selected') setSelected(new Set(rejected.map((r) => r.case_id)))
+      api.testCaseApprovalSummary(execPlatform).then(setApprovalSummary).catch(() => null)
       await load()
       await refreshProjects()
     } catch (e: unknown) {
@@ -757,7 +835,16 @@ export function TestCasesPage() {
   const totalProjectCases = projectSummary?.total ?? project?.counts?.test_cases ?? total
   const historicalProjectCases = projectSummary?.historical_total ?? 0
   const totalProjectApproved = projectSummary?.approved ?? project?.counts?.approved_cases ?? 0
-  const totalProjectDraft = projectSummary?.draft ?? Math.max(0, totalProjectCases - totalProjectApproved)
+  const totalProjectDraft =
+    projectSummary?.draft_platform_applicable ??
+    approvalSummary?.platform_applicable_draft_count ??
+    approvalSummary?.counts?.draft ??
+    projectSummary?.draft ??
+    Math.max(0, totalProjectCases - totalProjectApproved)
+  const platformNaExcluded =
+    projectSummary?.not_applicable_on_platform ?? approvalSummary?.not_applicable_on_platform_count ?? 0
+  const draftReadyCount =
+    approvalSummary?.draft_ready_for_approval_count ?? projectSummary?.ready_for_approval ?? 0
   const totalProjectWithScripts =
     projectSummary?.with_scripts ?? project?.counts?.cases_with_scripts ?? project?.counts?.scripts ?? 0
   const totalProjectModules = projectSummary?.modules_count ?? modules.length
@@ -957,8 +1044,25 @@ export function TestCasesPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {selected.size === 0 && totalProjectDraft > 0 && (
-            <Button size="sm" variant="secondary" disabled={busy || generating} onClick={() => onApprove(true)}>
+          {selected.size === 0 && draftReadyCount > 0 && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || generating}
+              onClick={() => onApprove('all_eligible')}
+            >
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              Approve All Eligible ({draftReadyCount})
+            </Button>
+          )}
+          {selected.size === 0 && totalProjectDraft > 0 && draftReadyCount < totalProjectDraft && (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || generating}
+              onClick={() => onApprove('all_drafts')}
+              title="Revalidate and attempt approval for every draft applicable on this platform"
+            >
               <CheckCircle2 className="h-3.5 w-3.5" />
               Approve All Drafts ({totalProjectDraft})
             </Button>
@@ -1081,7 +1185,13 @@ export function TestCasesPage() {
         <KpiCard
           label="Draft"
           value={totalProjectDraft}
-          hint="Pending QA review"
+          hint={
+            platformNaExcluded > 0
+              ? `${platformNaExcluded} excluded on ${execPlatform} (other platform only)`
+              : draftReadyCount > 0
+                ? `${draftReadyCount} ready to approve`
+                : 'Pending review on this platform'
+          }
           tone={totalProjectDraft > 0 ? 'blocked' : 'default'}
           icon={<Clock className="h-4 w-4" />}
           onClick={() => updateParam('approval_status', filters.approval_status === 'draft' ? '' : 'draft')}
@@ -1263,9 +1373,17 @@ export function TestCasesPage() {
                 <Play className="h-3.5 w-3.5" />
                 Execute Selected ({selected.size})
               </Button>
-              <Button size="sm" variant="secondary" disabled={busy} onClick={() => onApprove(false)}>
+              <Button size="sm" variant="secondary" disabled={busy} onClick={() => onApprove('selected')}>
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 Approve Selected
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => updateParam('sequence_status', filters.sequence_status === 'blocked_by_qa' ? '' : 'blocked_by_qa')}
+              >
+                Review Blocked ({approvalSummary?.counts?.blocked_by_qa ?? 0})
               </Button>
               <Button
                 size="sm"
@@ -1805,6 +1923,77 @@ export function TestCasesPage() {
                 </div>
               )}
             </div>
+
+            {reviewElig && !editMode && (
+              <div className="sticky bottom-0 border-t border-border bg-surface px-6 py-4 space-y-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <Badge className={statusBadge(reviewElig.review_status)}>Review: {reviewElig.review_status}</Badge>
+                  {reviewElig.rule_ids.map((r) => (
+                    <span key={r} className="font-mono text-muted">
+                      {r}
+                    </span>
+                  ))}
+                </div>
+                {reviewElig.reasons.length > 0 && (
+                  <ul className="text-xs text-muted space-y-0.5">
+                    {reviewElig.reasons.map((r) => (
+                      <li key={r}>{r}</li>
+                    ))}
+                  </ul>
+                )}
+                {reviewElig.qa_clarifications.length > 0 && (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/80 dark:border-amber-900/50 dark:bg-amber-950/30 p-3 space-y-2 text-xs">
+                    {reviewElig.qa_clarifications.map((q) => (
+                      <div key={q.id}>
+                        <div className="font-semibold">
+                          QA #{q.id} · {q.question_key}
+                        </div>
+                        <div className="mt-1 whitespace-pre-wrap">{q.question}</div>
+                        {q.answer && <div className="mt-1 text-muted">Existing answer: {q.answer}</div>}
+                      </div>
+                    ))}
+                    <label className="block space-y-1">
+                      <span className="font-semibold">Answer / approve clarification</span>
+                      <textarea
+                        className="w-full min-h-16 rounded-lg border border-border bg-surface p-2"
+                        value={qaAnswerDraft}
+                        onChange={(e) => setQaAnswerDraft(e.target.value)}
+                      />
+                    </label>
+                    <Button
+                      size="sm"
+                      disabled={busy || !qaAnswerDraft.trim()}
+                      onClick={() => onSubmitQaForCase(reviewElig.qa_clarifications[0]!.id)}
+                    >
+                      Submit &amp; Approve Clarification
+                    </Button>
+                  </div>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  {reviewElig.can_approve && (
+                    <Button size="sm" variant="accent" disabled={busy} onClick={() => void onApproveSingle()}>
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      Approve Test Case
+                    </Button>
+                  )}
+                  {reviewElig.can_resolve_qa && (
+                    <Button size="sm" variant="secondary" disabled={busy} onClick={() => detail && navigate(`/clarifications?project_id=${project?.id}&q=${detail.case_id}`)}>
+                      Resolve QA Clarification
+                    </Button>
+                  )}
+                  {reviewElig.can_revalidate && (
+                    <Button size="sm" variant="secondary" disabled={busy} onClick={() => void onRevalidateCase()}>
+                      <Wrench className="h-3.5 w-3.5" />
+                      Revalidate
+                    </Button>
+                  )}
+                  <Button size="sm" variant="ghost" disabled={busy} onClick={() => setEditMode(true)}>
+                    <Pencil className="h-3.5 w-3.5" />
+                    Request Changes (Edit)
+                  </Button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

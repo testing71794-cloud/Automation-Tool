@@ -547,6 +547,15 @@ def validate_sequence_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any
         result["blocking_gaps"].append({"gap": "target_screen", "key": f"nav-path:target-screen:{case.case_id}"})
         result["blocking_clarification_ids"] = _blocking_ids(ctx, result["blocking_gaps"])
         return result
+    from app.services.portal_platform import evaluate_case_platform_applicability
+
+    screen_row = ctx["screens"].get(sid)
+    plat = (ctx.get("platform") or "android").strip().lower()
+    plat_eval = evaluate_case_platform_applicability(case, screen_row, platform=plat)
+    if plat_eval["status"] == "not_applicable":
+        result["platform_not_applicable"] = plat_eval
+        result["sequence_source"] = info["source"] if info else SOURCE_PENDING
+        return result
     blockers = list(info["blockers"]) if info else []
     if info is None:
         # Reachability is only meaningful once the launch screen is confirmed (same as NAV-PATH-001).
@@ -923,6 +932,15 @@ def apply_sequence_rule(
                 }
             )
     if correct:
+        from app.services.qa_clarification_eligibility import (
+            reconcile_internal_mapping_clarifications,
+            reconcile_orphan_case_clarifications,
+        )
+        from app.services.test_case_canonical import reconcile_project_canonical_mappings
+
+        reconcile_project_canonical_mappings(db, project_id, platform=platform, case_ids=case_ids)
+        reconcile_internal_mapping_clarifications(db, project_id)
+        reconcile_orphan_case_clarifications(db, project_id)
         db.commit()
         from app.services.dashboard_cache import invalidate_dashboard_cache
 

@@ -38,6 +38,9 @@ def clarification_eligible_for_gap(
         app = evaluate_case_platform_applicability(case, screen, platform=plat)
         if app["status"] == "not_applicable":
             return False, "platform_not_applicable"
+    key = str(gap.get("key") or "")
+    if key.startswith("locator:missing"):
+        return False, "ordinary_missing_locator"
     if gap.get("gap") == "unreachable_target":
         entry = (ctx.get("entry") or {}).get("screen_id")
         target = gap.get("key", "").rsplit(":", 1)[-1]
@@ -76,6 +79,63 @@ def reconcile_internal_mapping_clarifications(db: Session, project_id: int) -> i
             q.status = "dismissed"
             q.answer = q.answer or "(Auto-reconciled: canonical screen mapping resolved from approved Figma data.)"
             dismissed += 1
+    if dismissed:
+        db.flush()
+    return dismissed
+
+
+def reconcile_orphan_case_clarifications(db: Session, project_id: int) -> int:
+    """Dismiss nav-path questions for missing or superseded test cases (e.g. removed AI drafts)."""
+    dismissed = 0
+    rows = list(
+        db.scalars(
+            select(QAClarification).where(
+                QAClarification.project_id == project_id,
+                QAClarification.status.in_(("open", "answered")),
+            )
+        ).all()
+    )
+    for q in rows:
+        if q.status == "approved":
+            continue
+        key = q.question_key or ""
+        if not key.startswith("nav-path:target-screen:"):
+            continue
+        case_id = key.split(":")[-1]
+        tc = db.scalar(select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id))
+        if tc is None:
+            q.status = "dismissed"
+            q.answer = q.answer or (
+                f"(Auto-reconciled: test case {case_id} no longer exists — orphaned clarification.)"
+            )
+            dismissed += 1
+    if dismissed:
+        db.flush()
+    return dismissed
+
+
+def reconcile_ordinary_locator_clarifications(db: Session, project_id: int) -> int:
+    """Dismiss open locator-coverage questions that are informational under UI-LOC-001."""
+    dismissed = 0
+    rows = list(
+        db.scalars(
+            select(QAClarification).where(
+                QAClarification.project_id == project_id,
+                QAClarification.status.in_(("open", "answered")),
+            )
+        ).all()
+    )
+    for q in rows:
+        if q.status == "approved":
+            continue
+        key = q.question_key or ""
+        if not key.startswith("locator:missing"):
+            continue
+        q.status = "dismissed"
+        q.answer = q.answer or (
+            "(Auto-reconciled: ordinary missing UI locators are informational under UI-LOC-001 — not QA blockers.)"
+        )
+        dismissed += 1
     if dismissed:
         db.flush()
     return dismissed

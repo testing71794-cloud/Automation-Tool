@@ -116,6 +116,8 @@ export function ExecutionPage() {
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null)
   const [smokeBusy, setSmokeBusy] = useState(false)
   const [smokeResult, setSmokeResult] = useState<any | null>(null)
+  const [reconnectBusy, setReconnectBusy] = useState(false)
+  const [preflightRetryBusy, setPreflightRetryBusy] = useState(false)
 
   const pendingHandoffRef = useRef<ExecutionHandoffState | null>(null)
   const lastConsumedNonceRef = useRef<number>(0)
@@ -354,6 +356,76 @@ export function ExecutionPage() {
   const refreshDevices = async (plat = platform, pkgOverride?: string) => {
     setError(null)
     await refreshConnectivity(plat, pkgOverride)
+  }
+
+  const buildExecutionPayload = (extras: Record<string, unknown> = {}) => ({
+    platform,
+    case_ids: selectedCaseIds.length ? selectedCaseIds : undefined,
+    module: !selectedCaseIds.length && selectedModule ? selectedModule : undefined,
+    run_all: selectedCaseIds.length === 0 && !selectedModule,
+    device_udid: selectedDeviceUdids.length === 1 ? selectedDeviceUdids[0] : undefined,
+    device_udids: selectedDeviceUdids.length > 0 ? selectedDeviceUdids : undefined,
+    appium_url: appiumUrl || undefined,
+    app_package: platform === 'android' ? appPackage || undefined : undefined,
+    app_activity: platform === 'android' ? appActivity || undefined : undefined,
+    app_build_path: appPath || undefined,
+    bundle_id: platform === 'ios' ? bundleId || undefined : undefined,
+    reset_strategy: resetStrategy,
+    preserve_state_authorized: preserveAuthorized,
+    ...extras,
+  })
+
+  const onReconnectAndroidDevice = async () => {
+    const udid = selectedDeviceUdids[0]
+    if (platform !== 'android' || !udid || reconnectBusy || isRunActive) return
+    setReconnectBusy(true)
+    setError(null)
+    try {
+      const res = (await api.androidReconnectDevice(udid, {
+        app_package: appPackage || undefined,
+        timeout_s: 15,
+      })) as { recovered?: boolean; message?: string; health?: { ok?: boolean; detail?: string } }
+      if (res.recovered || res.health?.ok) {
+        setMessage(res.health?.detail || res.message || `Device ${udid} reconnected.`)
+        setSmokeResult(null)
+        setConnectivityError(null)
+      } else {
+        setError(res.health?.detail || res.message || `Device ${udid} still unavailable.`)
+      }
+      await refreshDevices()
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setReconnectBusy(false)
+    }
+  }
+
+  const onRetryPreflight = async () => {
+    if (preflightRetryBusy || isRunActive) return
+    setPreflightRetryBusy(true)
+    setError(null)
+    try {
+      if (platform === 'android' && selectedDeviceUdids[0]) {
+        await onReconnectAndroidDevice()
+      } else {
+        await refreshDevices()
+      }
+      const pf = await api.preflightRetry(buildExecutionPayload())
+      setPreflightByDevice({ default: pf })
+      if ((pf as { ok?: boolean }).ok) {
+        setMessage('Preflight passed after device refresh.')
+        setConnectivityError(null)
+      } else {
+        const checks = ((pf as { checks?: { name: string; detail?: string }[] }).checks || [])
+          .filter((c) => !c || (c as { ok?: boolean }).ok === false)
+          .map((c) => `${(c as { name: string }).name}: ${(c as { detail?: string }).detail || 'failed'}`)
+        setError(checks.join(' · ') || 'Preflight still failing — see checks below.')
+      }
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setPreflightRetryBusy(false)
+    }
   }
 
   const runRuntimeSmokeCheck = async () => {
@@ -1008,8 +1080,28 @@ export function ExecutionPage() {
         title="Runtime Infrastructure Health"
         subtitle={`Live Appium, driver, ADB & device readiness · Last checked ${lastCheckedAt ? new Date(lastCheckedAt).toLocaleTimeString() : 'checking…'}`}
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Badge className={statusBadge(runtimeHealthState)}>{runtimeHealthState}</Badge>
+            {platform === 'android' && selectedDeviceUdids[0] && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={isRunActive || reconnectBusy}
+                onClick={onReconnectAndroidDevice}
+                title="Wait for USB/ADB to recover on the selected device (does not restart adb server)"
+              >
+                {reconnectBusy ? 'Reconnecting…' : 'Reconnect Device'}
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={isRunActive || preflightRetryBusy}
+              onClick={onRetryPreflight}
+              title="Refresh live ADB list and re-run execution preflight checks"
+            >
+              {preflightRetryBusy ? 'Retrying…' : 'Retry Preflight'}
+            </Button>
             <Button
               size="sm"
               variant="secondary"

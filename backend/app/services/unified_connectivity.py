@@ -158,11 +158,8 @@ def get_unified_connectivity(
     )
 
     adb_ok = adb_available()
-    from app.services.appium_session_manager import (
-        GLOBAL_SLOT_MANAGER,
-        probe_android_device_health,
-        resolve_adb_binary,
-    )
+    from app.services.adb_transport import probe_android_device_health_with_recovery
+    from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER, resolve_adb_binary
 
     adb_info = resolve_adb_binary()
     adb_bin = adb_info.get("adb_path")
@@ -183,10 +180,15 @@ def get_unified_connectivity(
     ios_message = "Switch platform to iOS to probe macOS Appium / Xcode host."
 
     if plat == "android":
+        from app.services.adb_transport import refresh_live_android_devices
+
+        refresh_live_android_devices(app_package=app_package)
         android_rows = list_android_devices(app_package=app_package) if (adb_ok or adb_bin) else []
         for d in android_rows:
             health = (
-                probe_android_device_health(d.udid, app_package=app_package, adb_path=adb_bin)
+                probe_android_device_health_with_recovery(
+                    d.udid, app_package=app_package, adb_path=adb_bin, transport_retries=2, reconnect_wait_s=8.0
+                )
                 if d.status == "connected"
                 else {"ok": False, "state": d.status, "detail": _device_action_hint(d.status), "checks": {}}
             )

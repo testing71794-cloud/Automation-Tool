@@ -1,8 +1,40 @@
 # Checkpoint
 
+## ADB transport recovery (global) — 2026-12-13 (Cursor)
+
+- **Root cause:** `devices.py` listed devices / `pm path` via PATH `adb` while execution + `preflight_reconcile` used **pinned** `resolve_adb_binary()` — intermittent **device not found** on package probe under USB re-enumeration; no bounded retry before preflight failed.
+- **Fix:** `adb_transport.py` (pinned runs, classify states, `probe_android_device_health_with_recovery`, live refresh); `devices._run` remaps `adb` → pinned binary; unified connectivity + preflight + smoke use recovery; API `POST .../reconnect` + `POST .../preflight/retry`; Execution UI **Reconnect Device** / **Retry Preflight**. Never `adb kill-server` during active runs.
+- **Live:** `ZA222RFQ75` health **ready** after refresh; `test_adb_transport.py` **3/3**.
+
+## Platform-scoped drafts + iOS NAV refresh (Project 7) — 2026-12-13 (Cursor)
+
+- **Root cause:** KPI/bulk approval counted **all** DB drafts on every platform; stale `BLOCKED — pending QA` NAV placeholders on iOS-only cases (`AUTO-UI-0007/0009/0027/0029`) while Android correctly classified **PLAT-APPLIC-001**; `approve_all_eligible` used `ready_for_approval_case_ids` (included approved rows).
+- **Fix:** Platform-scoped `draft` / `draft_ready` counts; draft list+export exclude N/A on selected platform; live `blocking_reasons` from `evaluate_test_case_review`; iOS `refresh_approved_nav_text` (**161** paths, incl. four iOS drafts → **ready**); `approve_all_eligible` uses `draft_ready_for_approval_case_ids`; `approve_all_drafts` skips N/A per platform.
+- **Live counts (165 cases):** Android — draft **0**, N/A **4**, eligible **0**; iOS — draft **4**, ready **4**.
+
+## Authorized storage cleanup (Project 7 only) — 2026-12-13 (Cursor)
+
+- **Executed:** Wiped `data/backups/` (~130 DB copies + script trees); removed **751** soft-deleted screens + **5274** elements + **74** `nav_flows`; deleted **29** e2e `data/figma/*` slugs; deduped Figma cache to active `HeaWV0034supsHU5jV92Ma` + `.selected.json` sources; `suite_build` cleared; SQLite `integrity_check=ok`, `foreign_key_check=0`, VACUUM (**portal.db ~89 MB → ~10 MB**).
+- **Storage:** `data/` **~7.02 GB → ~0.69 GB** (~**6.3 GB** recovered). Remaining: Figma cache **~465 MB** (approved node raw exports), reports/scripts/artifacts **~220 MB**.
+- **Policy:** Automatic SQLite backups **off** by default (`PORTAL_AUTOMATIC_SQLITE_BACKUP=1` opt-in); hard-delete `create_backup` default **false**; `storage_cleanup.py` for dependency-aware purge.
+- **P7 integrity:** 166 cases, NAV 162 complete / 4 N/A, scripts 161 Design Ready / 4 Blocked / 1 No UI, **8** draft-ready approvals — unchanged.
+
+## Live P7 NAV text reconciliation & script readiness — 2026-12-13 (Cursor)
+
+- **Root cause:** ~146 approved Android cases still carried **stale iOS-branch navigation text** (`Get Started! (iOS)` → `ON_02A`) while live resolution used **approved DFD + Figma** (`onboarding_btn_get_started` → `ON_02B`). NAV validation failed on locator-token mismatch; `refresh_approved_nav_text` skipped **139** cases because `_destinations_in_navigation` only parsed `Wait for and verify…` and ignored `Synchronize on target screen…`, treating `old_dest=[]` / `new_dest=[]` as “destination changed → QA”.
+- **Fix:** `navigation_completeness.py` — parse sync-target destinations; `_path_destination_screens()`; allow refresh when final sync target matches case screen; optional tap-label token in step matcher. Re-ran `refresh_approved_nav_text` on Project 7 Android (**145** cases updated, approvals preserved).
+- **Live SQLite before → after (Project 7, Android):** scripts **Design Ready 15 → 161**, **Blocked 150 → 4** (all **PLAT-APPLIC-001** iOS-only drafts), **No UI Coverage 1** (`AUTO-UI-0027`); NAV **complete 19 → 162**, **incomplete 143 → 0**; **draft_ready_for_approval 0 → 8** (API), **open QA blockers 0**; **Ready for Execution 0** (no runtime evidence — unchanged, honest).
+- **Verification:** `build_dashboard` / `meta.workflow_counts.script_readiness` matches live `compute_script_readiness`; targeted pytest portal suites **passed**; protected engine **unchanged**.
+
 [Cursor resume handoff](../CURSOR.md) summarizes the latest Project 7 verification, developer blockers, and resume steps.
 
 [Project 7 Android developer handoff](PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md) records the three proposed locator mappings and includes a ready-to-send developer note. The eight affected cases remain blocked pending developer confirmation.
+
+## Generation, QA Approval Sync & UI-LOC Gate — 2026-12-13 (Cursor)
+
+- **Root cause:** UI verification cases could be generated with zero verification locators; bulk approval treated all drafts equally; Test Case Details lacked actionable Approve vs Resolve QA paths; ordinary `locator:missing*` questions still surfaced as product blockers.
+- **Fixes:** `build_ui_candidate` + generate pre-check skip screens with 0 eligible locators (`skipped_locator_excluded_ui` in preview); `test_case_review_eligibility.py` + `GET review-eligibility` / `approval-summary`; `approve_all_eligible`; `test_case_rule_reconcile.py` + `POST reconcile-rules`; QA dismiss for ordinary locator gaps; Test Cases modal sticky footer (Approve / Resolve QA / Revalidate); `test_generation_qa_approval_sync.py` (**3/3**).
+- **Verification:** pytest **9/9** (with canonical + incremental); `tsc --noEmit` OK; protected engine unchanged.
 
 ## Global Platform Applicability, Canonical Screen Mapping & QA Eligibility — 2026-12-13 (Cursor)
 

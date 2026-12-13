@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     imports_dir: Path = DATA_DIR / "imports"
     config_dir: Path = DATA_DIR / "config"
     backups_dir: Path = DATA_DIR / "backups"
+    # When False (default), schema migrations and hard-delete do not copy portal.db unless
+    # PORTAL_AUTOMATIC_SQLITE_BACKUP=1 or an API explicitly requests create_backup=true.
     # DFD uploads: data/dfd/<project_slug>/<version>/ (env: DFD_DIR, DFD_MAX_UPLOAD_MB)
     dfd_dir: Path = DATA_DIR / "dfd"
     dfd_max_upload_mb: int = 20
