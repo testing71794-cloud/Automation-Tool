@@ -41,6 +41,7 @@ from app.services.script_generator import (
     generate_script_for_case,
     is_case_manual_only,
     is_script_stale,
+    validate_script_bundle_compatibility,
 )
 from app.services.script_readiness import ScriptReadinessStatus, compute_script_readiness
 
@@ -754,9 +755,27 @@ def _parse_junit_case(junit_path: Path) -> tuple[str, str | None, str | None, fl
         for tc in cases:
             outcome = tc.find(tag)
             if outcome is not None:
-                message = (outcome.attrib.get("message") or outcome.text or fallback)[:2000]
+                attr_msg = (outcome.attrib.get("message") or "").strip()
+                body_msg = (outcome.text or "").strip()
+                if attr_msg and body_msg and attr_msg.lower() not in body_msg.lower():
+                    message = f"{attr_msg}: {body_msg}"[:2000]
+                else:
+                    message = (body_msg or attr_msg or fallback)[:2000]
                 if tag == "skipped" and "blocked" in message.lower():
                     return "blocked", "blocked", message, duration
+                if tag == "error" and any(
+                    tok in message.lower()
+                    for tok in (
+                        "collection failure",
+                        "error collecting",
+                        "importerror",
+                        "cannot import name",
+                        "modulenotfounderror",
+                        "syntaxerror",
+                        "indentationerror",
+                    )
+                ):
+                    return "error", "script_bundle", message, duration
                 return status, kind, message, duration
     return "passed", None, "Passed", duration
 
@@ -1327,6 +1346,36 @@ def start_script_adapter_execution(
     pf_dict: dict[str, Any] = {"ok": True, "checks": []}
     device_name = device_udid
     os_version: str | None = None
+    if runner is None and plan["executable"]:
+        by_root: dict[Path, list[Path]] = {}
+        for item in plan["executable"]:
+            sp = Path(item["file_path"])
+            by_root.setdefault(sp.parent.parent, []).append(sp)
+        bundle_checks: list[dict[str, Any]] = []
+        bundle_errs: list[str] = []
+        for proot, spaths in by_root.items():
+            try:
+                _write_conftest(proot)
+            except Exception:
+                pass
+            chk = validate_script_bundle_compatibility(
+                proot, spaths, sync_helpers=True, run_collect_only=True
+            )
+            bundle_checks.append(chk)
+            if not chk.get("ok"):
+                for err_row in chk.get("errors") or []:
+                    bundle_errs.append(str(err_row.get("detail") or err_row))
+        pf_dict["script_bundle_compatibility"] = {
+            "ok": not bundle_errs,
+            "checked_scripts": sum(int(c.get("checked_scripts") or 0) for c in bundle_checks),
+            "helper_versions": [c.get("helper_version") for c in bundle_checks if c.get("helper_version")],
+            "errors": bundle_errs[:10],
+        }
+        if bundle_errs:
+            raise ValueError(
+                "Script/bundle compatibility preflight failed (script_bundle_defect): "
+                + "; ".join(bundle_errs[:3])
+            )
     if runner is None:
         from app.services.preflight_reconcile import reconcile_preflight_result
 
@@ -1490,6 +1539,7 @@ def _execute_adapter_run(
     from app.services.execution_recovery import (
         CAT_LOCATOR_NOT_FOUND,
         CAT_NAVIGATION_FAILURE,
+        CAT_SCRIPT_BUNDLE_DEFECT,
         classify_execution_failure,
         collect_independent_adb_artifacts,
         run_with_automatic_recovery,
@@ -1766,13 +1816,23 @@ def _execute_adapter_run(
                 final_res = recovery["final_result"]
                 raw_st = (last_attempt.get("status") or "failed").lower()
                 cls_info = last_attempt.get("classification") or {}
-                is_infra_failure = bool(
+                is_script_defect = bool(
+                    last_attempt.get("failure_kind") == "script_bundle"
+                    or cls_info.get("category") == CAT_SCRIPT_BUNDLE_DEFECT
+                    or recovery.get("failure_category") == CAT_SCRIPT_BUNDLE_DEFECT
+                )
+                is_infra_failure = (not is_script_defect) and bool(
                     final_res == "error_infra"
                     or raw_st == "error"
                     or last_attempt.get("failure_kind") == "infra"
                     or cls_info.get("is_infrastructure_failure")
                 )
-                if final_res == "passed":
+                if is_script_defect:
+                    status = "blocked"
+                    fkind = "script_bundle"
+                    raw_msg = last_attempt.get("error") or "Pytest collection/import failure"
+                    msg = raw_msg if raw_msg.startswith("Script/bundle defect") else f"Script/bundle defect: {raw_msg}"
+                elif final_res == "passed":
                     status = "passed"
                     fkind = None
                     msg = last_attempt.get("error") or ""

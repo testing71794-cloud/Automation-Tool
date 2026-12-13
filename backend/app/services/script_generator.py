@@ -6,9 +6,12 @@ locators) are explicitly marked Blocked in semantic_json and never disguised as 
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -232,15 +235,260 @@ def _validate_syntax(content: str) -> tuple[bool, str]:
         return False, f"SyntaxError: {exc.msg} at line {exc.lineno}"
 
 
+_HELPERS_CACHE: dict[str, Any] = {"sig": None, "source": EXTENDED_HELPERS_MODULE}
+
+
+def _load_latest_helpers_module() -> str:
+    """Read the canonical EXTENDED_HELPERS_MODULE from script_helpers_v2.py on disk if updated.
+
+    Prevents long-running backend processes from overwriting newer script bundles with stale
+    in-memory helper templates after updates.
+    """
+    src_path = Path(__file__).with_name("script_helpers_v2.py")
+    try:
+        st = src_path.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+        if _HELPERS_CACHE["sig"] == sig and isinstance(_HELPERS_CACHE["source"], str):
+            return _HELPERS_CACHE["source"]
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id == "EXTENDED_HELPERS_MODULE":
+                        val = ast.literal_eval(node.value)
+                        if isinstance(val, str) and val.strip():
+                            _HELPERS_CACHE["sig"] = sig
+                            _HELPERS_CACHE["source"] = val
+                            return val
+    except Exception:
+        pass
+    return EXTENDED_HELPERS_MODULE
+
+
 def ensure_helpers(platform_root: Path) -> Path:
     helpers_dir = platform_root / "support"
     helpers_dir.mkdir(parents=True, exist_ok=True)
     path = helpers_dir / "helpers.py"
-    path.write_text(EXTENDED_HELPERS_MODULE, encoding="utf-8")
+    canonical = _load_latest_helpers_module()
+    existing = path.read_text(encoding="utf-8") if path.is_file() else None
+    if existing != canonical:
+        path.write_text(canonical, encoding="utf-8")
     init_path = helpers_dir / "__init__.py"
     if not init_path.exists():
         init_path.write_text("", encoding="utf-8")
     return path
+
+
+def _extract_helper_signatures(helpers_source: str) -> dict[str, dict[str, Any]]:
+    """Parse top-level functions and classes from support/helpers.py into callable signatures."""
+    tree = ast.parse(helpers_source)
+    symbols: dict[str, dict[str, Any]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            pos_args = [a.arg for a in getattr(node.args, "posonlyargs", [])] + [a.arg for a in node.args.args]
+            kwonly_args = [a.arg for a in getattr(node.args, "kwonlyargs", [])]
+            num_defaults = len(node.args.defaults)
+            min_pos = max(0, len(pos_args) - num_defaults)
+            symbols[node.name] = {
+                "kind": "function",
+                "min_pos": min_pos,
+                "max_pos": len(pos_args),
+                "has_varargs": node.args.vararg is not None,
+                "has_varkw": node.args.kwarg is not None,
+                "kw_names": set(pos_args + kwonly_args),
+            }
+        elif isinstance(node, ast.ClassDef):
+            init_min, init_max, init_kw, init_var, init_varkw = 0, 0, set(), False, False
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                    p_args = [a.arg for a in getattr(item.args, "posonlyargs", [])] + [a.arg for a in item.args.args]
+                    if p_args and p_args[0] == "self":
+                        p_args = p_args[1:]
+                    kw_only = [a.arg for a in getattr(item.args, "kwonlyargs", [])]
+                    init_min = max(0, len(p_args) - len(item.args.defaults))
+                    init_max = len(p_args)
+                    init_kw = set(p_args + kw_only)
+                    init_var = item.args.vararg is not None
+                    init_varkw = item.args.kwarg is not None
+                    break
+            symbols[node.name] = {
+                "kind": "class",
+                "min_pos": init_min,
+                "max_pos": init_max,
+                "has_varargs": init_var,
+                "has_varkw": init_varkw,
+                "kw_names": init_kw,
+            }
+    return symbols
+
+
+def _check_call_signature(fn_name: str, args: list[ast.expr], keywords: list[ast.keyword], sig: dict[str, Any]) -> str | None:
+    if any(isinstance(a, ast.Starred) for a in args):
+        return None
+    has_kwargs = any(kw.arg is None for kw in keywords)
+    explicit_kw = {kw.arg for kw in keywords if kw.arg is not None}
+    n_pos = len(args)
+    min_req = sig["min_pos"]
+    # Named keyword arguments can satisfy positional parameters
+    if not sig["has_varkw"]:
+        unknown = sorted(k for k in explicit_kw if k not in sig["kw_names"])
+        if unknown:
+            return f"{fn_name}() received unexpected keyword argument(s): {', '.join(unknown)}"
+    if n_pos + len(explicit_kw) < min_req and not has_kwargs:
+        return f"{fn_name}() missing required argument(s) (got {n_pos} positional, needs >= {min_req})"
+    if not sig["has_varargs"] and n_pos > sig["max_pos"]:
+        return f"{fn_name}() passed {n_pos} positional args, accepts at most {sig['max_pos']}"
+    return None
+
+
+def validate_script_bundle_compatibility(
+    platform_root: Path,
+    script_paths: list[Path] | None = None,
+    *,
+    sync_helpers: bool = True,
+    run_collect_only: bool = False,
+    timeout_s: int = 30,
+) -> dict[str, Any]:
+    """Validate script imports, callable signatures, and optional pytest --collect-only compatibility."""
+    if sync_helpers:
+        helpers_path = ensure_helpers(platform_root)
+    else:
+        helpers_path = platform_root / "support" / "helpers.py"
+
+    errors: list[dict[str, str]] = []
+    if not helpers_path.is_file():
+        errors.append({"script": str(helpers_path), "kind": "script_bundle_defect", "detail": "Missing support/helpers.py"})
+        return {
+            "ok": False,
+            "checked_scripts": 0,
+            "errors": errors,
+            "collection_ok": False,
+            "helper_version": None,
+        }
+
+    helpers_src = helpers_path.read_text(encoding="utf-8")
+    ver_m = re.search(r'__HELPER_BUNDLE_VERSION__\s*=\s*["\']([^"\']+)["\']', helpers_src)
+    helper_ver = ver_m.group(1) if ver_m else None
+    try:
+        signatures = _extract_helper_signatures(helpers_src)
+    except SyntaxError as exc:
+        errors.append({"script": str(helpers_path), "kind": "script_bundle_defect", "detail": f"SyntaxError in helpers.py: {exc}"})
+        return {
+            "ok": False,
+            "checked_scripts": 0,
+            "errors": errors,
+            "collection_ok": False,
+            "helper_version": helper_ver,
+        }
+
+    tests_dir = platform_root / "tests"
+    targets = list(script_paths) if script_paths is not None else sorted(tests_dir.glob("test_*.py"))
+    valid_targets: list[Path] = []
+    for sp in targets:
+        if not sp.is_file():
+            errors.append({"script": str(sp), "kind": "script_bundle_defect", "detail": f"Script file not found: {sp}"})
+            continue
+        valid_targets.append(sp)
+        try:
+            tree = ast.parse(sp.read_text(encoding="utf-8"), filename=str(sp))
+        except SyntaxError as exc:
+            errors.append({"script": str(sp), "kind": "script_bundle_defect", "detail": f"SyntaxError: {exc.msg} at line {exc.lineno}"})
+            continue
+
+        imported_helpers: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if node.module == "support.helpers":
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        if alias.name not in signatures:
+                            errors.append(
+                                {
+                                    "script": str(sp),
+                                    "kind": "script_bundle_defect",
+                                    "detail": f"ImportError: cannot import name '{alias.name}' from 'support.helpers'",
+                                }
+                            )
+                        else:
+                            imported_helpers[alias.asname or alias.name] = alias.name
+                elif node.module and node.module.startswith("locators."):
+                    rel_mod = platform_root.joinpath(*node.module.split(".")).with_suffix(".py")
+                    if not rel_mod.is_file():
+                        errors.append(
+                            {
+                                "script": str(sp),
+                                "kind": "script_bundle_defect",
+                                "detail": f"ModuleNotFoundError: No module named '{node.module}'",
+                            }
+                        )
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if isinstance(node.func, ast.Name) and node.func.id in imported_helpers:
+                orig_name = imported_helpers[node.func.id]
+                sig = signatures.get(orig_name)
+                if sig:
+                    msg = _check_call_signature(orig_name, node.args, node.keywords, sig)
+                    if msg:
+                        errors.append({"script": str(sp), "kind": "script_bundle_defect", "detail": msg})
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "check"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Name)
+                and node.args[1].id in imported_helpers
+            ):
+                orig_name = imported_helpers[node.args[1].id]
+                sig = signatures.get(orig_name)
+                if sig:
+                    msg = _check_call_signature(orig_name, node.args[2:], node.keywords, sig)
+                    if msg:
+                        errors.append({"script": str(sp), "kind": "script_bundle_defect", "detail": msg})
+
+    collection_ok = True
+    collection_output_parts: list[str] = []
+    if run_collect_only and valid_targets and not errors:
+        rel_args = []
+        for p in valid_targets:
+            try:
+                rel_args.append(str(p.relative_to(platform_root)))
+            except ValueError:
+                rel_args.append(str(p))
+        chunk_size = 80
+        for idx in range(0, len(rel_args), chunk_size):
+            chunk = rel_args[idx : idx + chunk_size]
+            proc = subprocess.run(
+                [sys.executable, "-m", "pytest", "--collect-only", "-q", *chunk],
+                cwd=str(platform_root),
+                capture_output=True,
+                text=True,
+                timeout=max(20, int(timeout_s)),
+                check=False,
+            )
+            chunk_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            if chunk_out:
+                collection_output_parts.append(chunk_out)
+            if proc.returncode != 0:
+                collection_ok = False
+                errors.append(
+                    {
+                        "script": str(platform_root),
+                        "kind": "script_bundle_defect",
+                        "detail": f"pytest --collect-only failed (exit={proc.returncode}): {chunk_out[-600:]}",
+                    }
+                )
+    collection_output = "\n".join(collection_output_parts).strip()
+
+    return {
+        "ok": len(errors) == 0 and collection_ok,
+        "checked_scripts": len(valid_targets),
+        "errors": errors,
+        "collection_ok": collection_ok,
+        "collection_output": collection_output[:1000] if collection_output else "",
+        "helper_version": helper_ver,
+    }
 
 
 def _emit_locator_module(platform_root: Path, case: TestCase, locators: list[Locator]) -> str:

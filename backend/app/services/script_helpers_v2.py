@@ -7,6 +7,8 @@ from __future__ import annotations
 EXTENDED_HELPERS_MODULE = '''"""Reusable Appium Python helpers generated for Mobile Automation Portal."""
 from __future__ import annotations
 
+__HELPER_BUNDLE_VERSION__ = "2026.12.14.1"
+
 import os
 import time
 from typing import Any
@@ -145,19 +147,32 @@ def assert_text_equals(driver, strategy: str, value: str, expected: str, timeout
     return actual
 
 
+def _safe_attr(el, *names: str) -> str:
+    """Safely read the first non-empty attribute across Android UiAutomator2 and iOS XCUITest."""
+    for name in names:
+        try:
+            val = el.get_attribute(name)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        except Exception:
+            continue
+    return ""
+
+
 def assert_input_placeholder(driver, strategy: str, value: str, expected: str, timeout: float = 20, label: str = ""):
     """Verify an editable input control's placeholder/hint text distinctly from entered text."""
-    el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
-    actual = (
-        el.get_attribute("hint")
-        or el.get_attribute("placeholder")
-        or el.text
-        or el.get_attribute("contentDescription")
-        or el.get_attribute("name")
-        or ""
-    ).strip()
     expected_clean = (expected or "").strip()
-    assert actual == expected_clean or (expected_clean and expected_clean in actual), (
+    assert expected_clean, f"Missing expected placeholder/hint text for {label or value}"
+    el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
+    actual = _safe_attr(el, "hint", "placeholderValue", "placeholder")
+    if not actual:
+        try:
+            actual = (el.text or "").strip()
+        except Exception:
+            actual = ""
+    if not actual:
+        actual = _safe_attr(el, "contentDescription", "content-desc", "name", "value")
+    assert actual and (actual == expected_clean or expected_clean in actual), (
         f"Placeholder/hint mismatch for {label or value}: expected '{expected_clean}', actual '{actual}'"
     )
     return actual
@@ -173,7 +188,8 @@ def enter_text(driver, strategy: str, value: str, text: str, clear: bool = True,
     el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
     # Flutter/Android EditText ignores send_keys until the control is focused by tap/click.
     try:
-        if str(el.get_attribute("focused") or "").lower() != "true":
+        focused = el.get_attribute("focused")
+        if (isinstance(focused, str) and focused.lower() == "false") or (focused is False):
             el.click()
             time.sleep(0.1)
     except Exception:

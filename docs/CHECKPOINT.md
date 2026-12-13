@@ -1,5 +1,14 @@
 # Checkpoint
 
+## P0 Script Bundle Import Compatibility & Collection Preflight — 2026-12-14 (Antigravity)
+
+- **Root cause:** `run-d92169e7066c` failed collection on `AUTO-UI-0083` (`ImportError: cannot import name 'assert_input_placeholder' from 'support.helpers'`) because long-running uvicorn (`PID 25012`, started `22:07:58` before `script_helpers_v2.py` was updated) held stale `EXTENDED_HELPERS_MODULE` in memory and overwrote `support/helpers.py` via `ensure_helpers()`, while `_parse_junit_case` / `classify_execution_failure` lacked `script_bundle_defect` handling and pre-execution `--collect-only` validation.
+- **Fixes (`script_helpers_v2.py`, `script_generator.py`, `execution_recovery.py`, `script_execution_adapter.py`):**
+  - Added `__HELPER_BUNDLE_VERSION__ = "2026.12.14.1"`, hardened cross-platform `assert_input_placeholder` (`hint`/`placeholderValue`/`placeholder`) and safe `focused` check in `enter_text`.
+  - Added `_load_latest_helpers_module()` in `script_generator.py` (reads live `script_helpers_v2.py` AST on disk so stale processes cannot downgrade `helpers.py`) and `validate_script_bundle_compatibility()` (AST import + call-signature + chunked `pytest --collect-only` check).
+  - Wired `validate_script_bundle_compatibility(..., run_collect_only=True)` into `start_script_adapter_execution` preflight before device runs; classified collection/import/syntax errors cleanly as `CAT_SCRIPT_BUNDLE_DEFECT` / `failure_kind="script_bundle"` (`status="blocked"`, never infra or product failure).
+- **Verification:** Synced all bundles without regenerating test cases/scripts (`383/383` Android + `2/2` iOS `COLLECT_OK=True`, `ERRS=[]`); pytest `13/13 passed` (`test_script_bundle_compat_p0.py`, `test_execution_handoff_integration.py`, `test_batch4_scripts_adapter_reports.py`, `test_dfd_semantic_p0_suite.py`); `ZA222RFQ75` rerun `run-f4557006479d` passed `11/11` collection preflight (`0` import errors; `AUTO-UI-0086` passed, `0083`/`0081` hit APK `launch_splash_logo_sense` defect, `0084` hit runtime `socket hang up`, `7` `not_executed`); protected engine **0 diff**. **Note:** Restart `PID 25012` (`:8000`) before UI-triggered runs so the live server loads the updated adapter/generator code.
+
 ## P0 DFD Semantic Generation, State-Aware Tests & Coverage Audit — 2026-12-13 (Antigravity)
 
 - **Root causes:**

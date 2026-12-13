@@ -1,5 +1,10 @@
 # Handover — Strict Figma-Based Locator Extraction & Final Portal Implementation (Schema v16)
 
+## P0 Script Bundle Import Compatibility & Collection Preflight — 2026-12-14 (Antigravity)
+
+- **Fixed:** Stale in-memory `EXTENDED_HELPERS_MODULE` overwrites (`_load_latest_helpers_module()` in `script_generator.py`), hardened `assert_input_placeholder()` + `enter_text()` (`script_helpers_v2.py`, `__HELPER_BUNDLE_VERSION__="2026.12.14.1"`), added `validate_script_bundle_compatibility()` (AST import/signature + chunked `pytest --collect-only`), wired pre-device bundle preflight into `script_execution_adapter.py`, and classified collection/import defects as `CAT_SCRIPT_BUNDLE_DEFECT` / `failure_kind="script_bundle"` (`execution_recovery.py`, `_parse_junit_case`).
+- **Verified:** All `385` generated scripts (`383` Android, `2` iOS) passed import/signature/`--collect-only` without test regeneration; `13/13` pytest passed; device `ZA222RFQ75` `run-f4557006479d` passed collection `11/11` (`0086` passed, `0083`/`0081` APK splash locator missing, `0084` runtime `socket hang up`, `7` `not_executed`); protected engine **0 diff**. Restart `:8000` (`PID 25012`) before browser UI runs.
+
 ## P0 DFD Semantic Generation & Coverage Audit — 2026-12-13 (Antigravity)
 
 - **Done globally:** Classified DFD connectors into `user_action`, `input`, `condition`, `validation_outcome`, `automatic_transition`, `state_change`, `external_flow` (`dfd_canonical.py`, `dfd_extraction.py`, `dfd_navigation.py`), resolved error/condition edges into `input_and_submit` / `condition_prerequisite` + `FIXTURE_*` preflight (`navigation_completeness.py`, `script_helpers_v2.py`), enforced 8-state screen classification + editable-form-only Field Validation (`universal_tc_rules.py`, `test_generator.py`), added `assert_input_placeholder` (`hint`), focus tap before `enter_text`, clean `Execution:` step parsing & domain-scoped whitespace checks (`script_generator.py`), and exposed `GET /api/dfd/coverage-audit` + `POST /api/dfd/reconcile` (`dfd_coverage_audit.py`, `dfd_routes.py`).

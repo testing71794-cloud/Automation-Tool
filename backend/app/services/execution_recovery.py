@@ -30,6 +30,7 @@ CAT_INSTRUMENTATION_CRASH = "instrumentation_crash"
 CAT_DEVICE_DISCONNECT = "device_disconnection"
 CAT_INFRA_TIMEOUT = "infrastructure_timeout"
 CAT_RECOVERY_EXHAUSTED = "recovery_exhausted"
+CAT_SCRIPT_BUNDLE_DEFECT = "script_bundle_defect"
 
 RECOVERABLE_INFRA_CATEGORIES = {
     CAT_INSTRUMENTATION_CRASH,
@@ -60,8 +61,33 @@ def redact_capabilities(caps: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def classify_execution_failure(error_text: str | None, exit_code: int | None = None) -> dict[str, Any]:
-    """Distinguish infrastructure failures from application/locator/navigation failures."""
+    """Distinguish infrastructure failures, script/bundle defects, and application/locator failures."""
     txt = (error_text or "").lower()
+    if (
+        any(
+            tok in txt
+            for tok in (
+                "script_bundle_defect",
+                "collection failure",
+                "error collecting",
+                "cannot import name",
+                "importerror",
+                "modulenotfounderror",
+                "syntaxerror",
+                "indentationerror",
+            )
+        )
+        or ("during collection" in txt and "interrupted" in txt)
+    ):
+        cat = CAT_SCRIPT_BUNDLE_DEFECT
+        return {
+            "category": cat,
+            "failure_kind": "script_bundle",
+            "is_infrastructure_failure": False,
+            "recoverable": False,
+            "invalidate_figma_locators": False,
+            "exit_code": exit_code,
+        }
     if (
         "instrumentation process is not running" in txt
         or "instrumentation process cannot be initialized" in txt
