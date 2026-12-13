@@ -9,6 +9,7 @@ the case is reported ``blocked_by_qa`` with QA clarification references.
 """
 from __future__ import annotations
 
+import heapq
 import json
 import re
 from collections import deque
@@ -220,6 +221,9 @@ def _sync_approved_qa_nav_edges(
             fkey = f"dfd.edge.{de.id}.{de.source_screen_id}->{de.target_screen_id}"[:240]
             if any(f.flow_key == fkey for f in flow_rows.values()):
                 continue
+            from app.services.dfd_navigation import _trigger_type_for_edge
+
+            sem_role = canon.get("semantic_role") or "user_action"
             payload = {
                 "kind": "resolved_edge",
                 "evidence": "approved_dfd",
@@ -229,12 +233,13 @@ def _sync_approved_qa_nav_edges(
                 "dfd_label": de.label,
                 "dfd_edge_type": de.edge_type,
                 "dfd_action": de.action,
+                "dfd_semantic_role": sem_role,
                 "dfd_condition": de.condition,
                 "platform": canon.get("platform"),
                 "connector_node_id": canon.get("connector_node_id"),
                 **({"swipe_direction": de.direction} if de.direction else {}),
                 "trigger": {
-                    "type": "SWIPE" if de.action in ("swipe", "swipe_or_tap") and de.direction else ("AFTER_TIMEOUT" if de.action == "auto" else "ON_CLICK"),
+                    "type": _trigger_type_for_edge(de, sem_role),
                     "label": de.label,
                     "locatorId": None,
                     **({"direction": de.direction} if de.direction else {}),
@@ -426,33 +431,46 @@ def _reachable(ctx: dict[str, Any], start: int) -> list[int]:
     return seen
 
 
+def _edge_priority_key(edge: dict[str, Any]) -> tuple[int, int, int, int]:
+    p = edge.get("payload") or {}
+    sem_role = str(p.get("dfd_semantic_role") or "")
+    etype = str(p.get("dfd_edge_type") or "")
+    doc_st = str(p.get("documentation_status") or "")
+    is_err = 1 if (etype == "error" or sem_role == "validation_outcome") else 0
+    is_inf = 1 if (etype == "alternative" or doc_st == "inferred") else 0
+    return (is_err, is_inf, _EVIDENCE_RANK.get(str(edge.get("evidence") or ""), 5), int(edge.get("id") or 0))
+
+
 def resolve_launch_path(ctx: dict[str, Any], target_screen_id: int) -> list[dict[str, Any]] | None:
-    """Shortest confirmed edge path entry→target (deterministic evidence-priority order)."""
+    """Lowest-cost confirmed edge path entry→target preferring documented non-error edges."""
     entry = ctx["entry"]["screen_id"]
     if entry is None:
         return None
     if entry == target_screen_id:
         return []
+    best_cost: dict[int, tuple[int, int, int, int]] = {entry: (0, 0, 0, 0)}
     prev: dict[int, dict[str, Any]] = {}
-    seen = {entry}
-    queue = deque([entry])
-    while queue:
-        sid = queue.popleft()
+    heap: list[tuple[tuple[int, int, int, int], int]] = [((0, 0, 0, 0), entry)]
+    while heap:
+        cost, sid = heapq.heappop(heap)
+        if cost > best_cost.get(sid, cost):
+            continue
+        if sid == target_screen_id:
+            path: list[dict[str, Any]] = []
+            cur = target_screen_id
+            while cur != entry:
+                edge = prev[cur]
+                path.append(edge)
+                cur = edge["from_screen_id"]
+            return list(reversed(path))
         for e in ctx["adj"].get(sid, []):
             dst = e["to_screen_id"]
-            if dst in seen:
-                continue
-            seen.add(dst)
-            prev[dst] = e
-            if dst == target_screen_id:
-                path: list[dict[str, Any]] = []
-                cur = dst
-                while cur != entry:
-                    edge = prev[cur]
-                    path.append(edge)
-                    cur = edge["from_screen_id"]
-                return list(reversed(path))
-            queue.append(dst)
+            e_err, e_inf, e_ev, e_id = _edge_priority_key(e)
+            ncost = (cost[0] + e_err, cost[1] + e_inf, cost[2] + 1, cost[3] + e_ev)
+            if dst not in best_cost or ncost < best_cost[dst]:
+                best_cost[dst] = ncost
+                prev[dst] = e
+                heapq.heappush(heap, (ncost, dst))
     return None
 
 
@@ -518,6 +536,206 @@ def _clean_prototype_trigger_label(raw: str | None) -> str | None:
     return text
 
 
+def _screen_inputs_and_submit(
+    ctx: dict[str, Any], screen_id: int | None
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    src_locs = ctx["locators_by_screen"].get(screen_id) or {} if screen_id is not None else {}
+    inputs: list[dict[str, Any]] = []
+    submit_loc: dict[str, Any] | None = None
+    best_submit_rank = 99
+    for k, loc in sorted(src_locs.items()):
+        lk = str(k)
+        low_k = lk.lower()
+        name_l = str(getattr(loc, "figma_element_name", "") or "").lower()
+        obs_l = str(getattr(loc, "observed_content", "") or "").lower()
+        if "_input_" in low_k or low_k.endswith("_input") or "input" in name_l or "field" in name_l:
+            inputs.append({"locator_key": lk, "strategy": loc.strategy, "value": loc.value})
+            continue
+        if any(bad in low_k for bad in ("_back", "toggle", "forgot", "skip", "_link_")):
+            continue
+        rank = 99
+        if "_btn_submit" in low_k or "_btn_send_" in low_k:
+            rank = 0
+        elif "_btn_" in low_k and any(w in f"{low_k} {obs_l}" for w in ("submit", "send", "sign up", "log in", "continue", "confirm", "save")):
+            rank = 1
+        elif "primary" in name_l and obs_l:
+            rank = 2
+        if rank < best_submit_rank:
+            best_submit_rank = rank
+            submit_loc = {"locator_key": lk, "strategy": loc.strategy, "value": loc.value}
+    return inputs, submit_loc
+
+
+def _resolve_semantic_prerequisite(
+    ctx: dict[str, Any],
+    edge: dict[str, Any],
+    payload: dict[str, Any],
+    lbl: str,
+) -> dict[str, Any] | None:
+    """Resolve condition / validation-outcome / state-change connectors into executable prerequisites.
+
+    Conditions and error outcomes (e.g. 'Invalid email format', 'Email already in use',
+    'Email not tied to an account', 'Sign Up succeeds') are NEVER turned into fake UI taps.
+    """
+    from app.services.dfd_canonical import parse_canonical_action
+
+    ttype = str((payload.get("trigger") or {}).get("type") or "").upper()
+    canon = parse_canonical_action(
+        label=lbl,
+        raw_action=payload.get("dfd_action"),
+        raw_condition=payload.get("dfd_condition"),
+        raw_outcome=payload.get("dfd_outcome"),
+        trigger_type=ttype,
+    )
+    sem_role = str(payload.get("dfd_semantic_role") or canon.get("semantic_role") or "")
+    canon_role = str(canon.get("semantic_role") or "")
+    dfd_edge_type = str(payload.get("dfd_edge_type") or "")
+    low = (lbl or "").strip().lower()
+    if canon_role == "user_action" and ttype not in {"VALIDATION_OUTCOME", "CONDITION", "STATE_CHANGE"}:
+        return None
+    if sem_role not in {"validation_outcome", "condition", "state_change", "input"} and ttype not in {
+        "VALIDATION_OUTCOME",
+        "CONDITION",
+        "STATE_CHANGE",
+    } and dfd_edge_type != "error":
+        return None
+    if low.startswith("retry") or low.startswith("back") or "back to " in low:
+        return None
+
+    src_id = edge.get("from_screen_id")
+    inputs, submit_loc = _screen_inputs_and_submit(ctx, src_id)
+
+    def _pick_inputs(target_kw: str | None) -> list[dict[str, Any]]:
+        if not target_kw:
+            return list(inputs)
+        hits = [f for f in inputs if target_kw in f["locator_key"].lower()]
+        return hits or list(inputs)
+
+    if sem_role == "input" or canon.get("action") == "input":
+        kw = "email" if "email" in low else ("password" if "password" in low else None)
+        chosen = _pick_inputs(kw)
+        if chosen:
+            return {
+                "kind": "input",
+                "locator_key": chosen[0]["locator_key"],
+                "strategy": chosen[0]["strategy"],
+                "value": chosen[0]["value"],
+                "input_fields": chosen,
+                "dismiss_keyboard": True,
+                "figma_locator_found": True,
+                "locator_source": "figma_input_fields",
+                "trigger_name": lbl,
+                "semantic_role": sem_role,
+                "matched_from_figma_trigger_name": lbl,
+            }
+        return {
+            "kind": "condition_prerequisite",
+            "locator_key": None,
+            "strategy": None,
+            "value": None,
+            "figma_locator_found": False,
+            "locator_source": "approved_dfd_prerequisite",
+            "trigger_name": lbl,
+            "semantic_role": sem_role,
+            "condition": lbl,
+            "manual_only": True,
+        }
+
+    # Uncontrolled server/toast/system failures cannot be deterministically triggered via input values alone.
+    if re.search(r"\bother\b.*\b(?:fail|failure|error)\b", low):
+        return {
+            "kind": "condition_prerequisite",
+            "locator_key": None,
+            "strategy": None,
+            "value": None,
+            "figma_locator_found": False,
+            "locator_source": "approved_dfd_condition",
+            "trigger_name": lbl,
+            "semantic_role": "validation_outcome",
+            "condition": lbl,
+            "requires_fault_injection_or_fixture": True,
+            "manual_only": True,
+        }
+
+    # Build concrete input + submit prerequisite for validation_outcome / state_change / condition.
+    input_plan: list[dict[str, Any]] = []
+    fixture_ref: str | None = None
+    if "already in use" in low or "already registered" in low or "already exists" in low:
+        fixture_ref = "FIXTURE_EXISTING_EMAIL"
+        for f in inputs:
+            lk = f["locator_key"].lower()
+            entry = dict(f)
+            if "email" in lk:
+                entry["fixture_ref"] = "FIXTURE_EXISTING_EMAIL"
+            input_plan.append(entry)
+    elif "not tied to an account" in low or "no account found" in low:
+        fixture_ref = "FIXTURE_UNREGISTERED_EMAIL"
+        for f in _pick_inputs("email"):
+            entry = dict(f)
+            entry["fixture_ref"] = "FIXTURE_UNREGISTERED_EMAIL"
+            input_plan.append(entry)
+    elif "invalid email" in low:
+        for f in inputs:
+            lk = f["locator_key"].lower()
+            entry = dict(f)
+            if "email" in lk:
+                entry["test_value"] = "invalid-email-format"
+            input_plan.append(entry)
+    elif "invalid password" in low or "invalid credentials" in low or "invalid email / password" in low:
+        fixture_ref = "FIXTURE_INVALID_PASSWORD"
+        for f in inputs:
+            lk = f["locator_key"].lower()
+            entry = dict(f)
+            if "password" in lk:
+                entry["fixture_ref"] = "FIXTURE_INVALID_PASSWORD"
+            elif "email" in lk:
+                entry["fixture_ref"] = "FIXTURE_VALID_EMAIL"
+            input_plan.append(entry)
+    elif "succeeds" in low or "valid credentials" in low:
+        for f in inputs:
+            lk = f["locator_key"].lower()
+            entry = dict(f)
+            if "email" in lk and "login" in lk:
+                entry["fixture_ref"] = "FIXTURE_VALID_EMAIL"
+                fixture_ref = fixture_ref or "FIXTURE_VALID_EMAIL"
+            elif "password" in lk and "login" in lk:
+                entry["fixture_ref"] = "FIXTURE_VALID_PASSWORD"
+                fixture_ref = fixture_ref or "FIXTURE_VALID_PASSWORD"
+            input_plan.append(entry)
+    else:
+        input_plan = list(inputs)
+
+    if input_plan and (submit_loc is not None or "invalid email" in low):
+        return {
+            "kind": "input_and_submit",
+            "locator_key": submit_loc["locator_key"] if submit_loc else input_plan[0]["locator_key"],
+            "strategy": submit_loc["strategy"] if submit_loc else input_plan[0]["strategy"],
+            "value": submit_loc["value"] if submit_loc else input_plan[0]["value"],
+            "input_fields": input_plan,
+            "submit_locator": submit_loc,
+            "dismiss_keyboard": True,
+            "fixture_ref": fixture_ref,
+            "figma_locator_found": True,
+            "locator_source": "dfd_semantic_prerequisite",
+            "trigger_name": lbl,
+            "semantic_role": sem_role,
+            "resolved_prerequisite": True,
+        }
+
+    return {
+        "kind": "condition_prerequisite",
+        "locator_key": None,
+        "strategy": None,
+        "value": None,
+        "figma_locator_found": False,
+        "locator_source": "approved_dfd_condition",
+        "trigger_name": lbl,
+        "semantic_role": sem_role or "condition",
+        "condition": lbl,
+        "manual_only": True,
+    }
+
+
 def _edge_action(ctx: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any] | None:
     """Executable/manual action for an edge strictly from Figma/QA evidence; None when unknown."""
     payload = edge.get("payload") or {}
@@ -538,6 +756,11 @@ def _edge_action(ctx: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any] | 
                 action["trigger_node_id"] = trigger["nodeId"]
             return action
         return None
+    lbl_sem = _clean_prototype_trigger_label(trigger.get("label") or trigger.get("name") or payload.get("dfd_label")) or ""
+    if lbl_sem:
+        sem_prereq = _resolve_semantic_prerequisite(ctx, edge, payload, lbl_sem)
+        if sem_prereq is not None:
+            return sem_prereq
     key = edge.get("trigger_locator") or trigger.get("locatorId")
     if key:
         screen_locs = ctx["locators_by_screen"].get(edge["from_screen_id"], {})
@@ -634,6 +857,9 @@ def _edge_action(ctx: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any] | 
             return {"kind": "auto", "timeout_ms": trigger.get("timeout")}
         lbl = _clean_prototype_trigger_label(trigger.get("label") or trigger.get("name") or payload.get("dfd_label"))
         if lbl:
+            sem_prereq = _resolve_semantic_prerequisite(ctx, edge, payload, lbl)
+            if sem_prereq is not None:
+                return sem_prereq
             low_lbl = lbl.lower()
             if dfd_action == "input" or any(
                 phrase in low_lbl
@@ -931,6 +1157,19 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
         elif action.get("kind") == "input":
             trig_lbl = action.get("trigger_name") or "complete form input"
             text = f"On '{src_name}', {trig_lbl} to navigate to '{dst_name}' (Approved DFD)"
+        elif action.get("kind") == "input_and_submit":
+            trig_lbl = action.get("trigger_name") or "submit condition"
+            sub_k = (action.get("submit_locator") or {}).get("locator_key")
+            fref = action.get("fixture_ref")
+            extra = f" using '{sub_k}'" if sub_k else ""
+            fix = f" [fixture: {fref}]" if fref else ""
+            text = f"On '{src_name}', satisfy '{trig_lbl}'{extra}{fix} to reach '{dst_name}' (Approved DFD)"
+        elif action.get("kind") == "condition_prerequisite":
+            trig_lbl = action.get("trigger_name") or "external/system condition"
+            text = (
+                f"On '{src_name}', verify condition '{trig_lbl}' to reach '{dst_name}' "
+                "(Approved DFD condition/outcome — requires controlled fixture/fault injection; not a UI tap)"
+            )
         elif action.get("kind") == "auto":
             t_sec = action.get("timeout_ms")
             src_meta = _transient_screen_meta(ctx, src.id, explicit_transient=True)
@@ -958,7 +1197,13 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
             }
         condition = (edge.get("payload") or {}).get("condition")
         if condition:
-            action = {**action, "condition": condition, "requires_test_data": True}
+            # Condition/outcome edges with resolved executable prerequisites don't block as missing QA test data
+            # unless the condition text explicitly flags unprovided QA data.
+            needs_qa_data = (not action.get("resolved_prerequisite")) or ("qa-provided" in str(condition).lower())
+            if needs_qa_data:
+                action = {**action, "condition": condition, "requires_test_data": True}
+            else:
+                action = {**action, "condition": condition}
             text += f" ({condition})"
         steps.append(
             {

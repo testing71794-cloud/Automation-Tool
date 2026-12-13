@@ -28,6 +28,7 @@ from app.services.universal_tc_rules import (
     RULE_ID as UNIV_RULE_ID,
     canonical_logical_form_key,
     classify_automation_feasibility,
+    classify_screen_state,
     classify_ui_element,
     detect_generic_placeholder,
     detect_screen_platform,
@@ -938,7 +939,7 @@ def build_functional_candidate(
         "target_screen": target,
         "screen_id": screen.id,
         "screen_code": screen.screen_code,
-        "title": f"Verify interactive elements on {target}",
+        "title": f"Verify error state validation message on {target}" if (not confirmed_reactions and ev.get("is_error_screen")) else f"Verify interactive elements on {target}",
         "preconditions": f"App installed; user can reach '{target}' via documented navigation.",
         "navigation_steps": nav_lines,
         "navigation_steps_structured": nav_struct,
@@ -1365,6 +1366,10 @@ def build_independent_scenario_candidates(
     - Attaches stable `semantic_scenario_id` for duplicate-free idempotency.
     """
     from app.services.figma_locator_sync import extract_exact_figma_locator
+
+    state_info = classify_screen_state(screen, elements)
+    if state_info["state"] != "editable_form":
+        return []
 
     ctx = _shared_screen_context(
         screen=screen,
@@ -2148,12 +2153,16 @@ def generate_candidates(
             candidates.append(pos_cand)
 
     # Generate Field Validation cases ONCE per logical form + field + rule + platform
-    # (preferring clean base form screens over filled/keyboard/error visual state frames!).
+    # ONLY from clean editable base source states (never error/keyboard/filled visual frames!).
     if ("functional" in active_categories or any(c in active_categories for c in ("positive", "negative", "boundary"))):
-        ordered_form_screens = sorted(
-            screens,
-            key=lambda s: (0 if is_clean_base_form_screen(s) else 1, _screen_priority_rank(s)),
-        )
+        ordered_form_screens = [
+            s
+            for s in sorted(
+                screens,
+                key=lambda s: (0 if is_clean_base_form_screen(s, elements_by_screen.get(s.id, [])) else 1, _screen_priority_rank(s)),
+            )
+            if classify_screen_state(s, elements_by_screen.get(s.id, []))["state"] == "editable_form"
+        ]
         seen_logical_field_rules: set[tuple[str, str, str, str]] = set()
         for screen in ordered_form_screens:
             if limit is not None and len(candidates) >= limit:

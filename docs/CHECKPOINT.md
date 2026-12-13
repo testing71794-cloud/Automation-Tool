@@ -1,5 +1,22 @@
 # Checkpoint
 
+## P0 DFD Semantic Generation, State-Aware Tests & Coverage Audit — 2026-12-13 (Antigravity)
+
+- **Root causes:**
+  - `dfd_canonical.py` / `dfd_navigation.py` / `navigation_completeness.py` converted DFD conditions/validation outcomes (`Email already in use`, `Invalid email format`, `Email not tied to an account`, `Invalid password/credentials`, `Sign Up/Log In succeeds`) into `action="tap"` / `ON_CLICK` nav steps.
+  - `universal_tc_rules.py` / `test_generator.py` generated `Field Validation` across `keyboard_input`, `filled_form`, and `error` visual frames (92 cases instead of 3 editable forms), missed underscore normalization (`ON_06A_Splash` transient), and leaked `Positive` onto filled forms.
+  - `script_generator.py` / `script_helpers_v2.py` parsed `'Input'` from screen titles in `expected_result` (e.g. `ON_04D_Forgot Password Email Input`), matched Figma placeholders with `assert_text_contains` instead of Android `hint`, lacked click-focus before Flutter `send_keys`, and matched cross-field error locators on whitespace checks (`AUTO-UI-0129`).
+- **Fixes (`dfd_canonical.py`, `dfd_extraction.py`, `dfd_navigation.py`, `navigation_completeness.py`, `universal_tc_rules.py`, `test_generator.py`, `dfd_coverage_audit.py`, `dfd_routes.py`, `script_helpers_v2.py`, `script_generator.py`):**
+  - 7 DFD `semantic_role` classes + prerequisite resolution (`input`, `input_and_submit`, `condition_prerequisite`, `FIXTURE_*` preflight); defensive override even when legacy `NavFlow` has `ON_CLICK`; lowest-cost Dijkstra preferring documented non-error routes.
+  - 8-state `classify_screen_state()`, collapsed `canonical_logical_form_key()`, `Field Validation` restricted to `editable_form`.
+  - Per-platform DFD edge-to-case + requirement-to-case audit (`GET /api/dfd/coverage-audit`, `POST /api/dfd/reconcile`).
+- **Live Project 7 reconciliation & verification:**
+  - Cases: `active` `165 → 96`, `valid` `81 → 96`, `invalid` `84 → 0`, `duplicates` `64 → 0` (`69` misplaced/duplicate superseded; IDs & approvals preserved). `16` `ON_05*` NAV paths repaired; affected scripts regenerated cleanly (`test_auto_ui_0129.py` verified clean).
+  - Android DFD (`66` total, `-12` non-applicable, `-3` unsupported, `-5` inferred-unconfirmed = `46` applicable): `covered=30` (`65.2%`), `missing=16`; iOS (`47` applicable): `28` `automation_pending` (`59.6%`), `19` `missing`. `requirement_matrix`: `0` imported requirements on Project 7 (`0/0`).
+  - Targeted `pytest`: `22/22 passed` (`test_dfd_semantic_p0_suite.py`, `test_dfd_canonical_p0.py`, `test_dfd_pipeline.py`, `test_ui_loc_001_comprehensive.py`).
+  - Device `ZA222RFQ75` reruns (`_default_pytest_runner`): `AUTO-UI-0079` (`ON_05I`), `AUTO-UI-0056` (`ON_04D`), `AUTO-UI-0039` **PASSED**; `AUTO-UI-0083` (`launch_splash_logo_sense` absent on 614ms splash) & `AUTO-UI-0006` (`home_screen` absent on `CR_01B` + Android 16 permission modal) confirmed genuine APK build blockers via live XML dumps; `AUTO-UI-0129` hit transient USB/ADB disconnect (`socket hang up` / `device not found`, `transport_id` `4→10`).
+  - Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`): **0 diff**.
+
 ## ADB transport recovery (global) — 2026-12-13 (Cursor)
 
 - **Root cause:** `devices.py` listed devices / `pm path` via PATH `adb` while execution + `preflight_reconcile` used **pinned** `resolve_adb_binary()` — intermittent **device not found** on package probe under USB re-enumeration; no bounded retry before preflight failed.

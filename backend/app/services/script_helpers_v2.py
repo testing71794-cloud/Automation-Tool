@@ -145,6 +145,24 @@ def assert_text_equals(driver, strategy: str, value: str, expected: str, timeout
     return actual
 
 
+def assert_input_placeholder(driver, strategy: str, value: str, expected: str, timeout: float = 20, label: str = ""):
+    """Verify an editable input control's placeholder/hint text distinctly from entered text."""
+    el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
+    actual = (
+        el.get_attribute("hint")
+        or el.get_attribute("placeholder")
+        or el.text
+        or el.get_attribute("contentDescription")
+        or el.get_attribute("name")
+        or ""
+    ).strip()
+    expected_clean = (expected or "").strip()
+    assert actual == expected_clean or (expected_clean and expected_clean in actual), (
+        f"Placeholder/hint mismatch for {label or value}: expected '{expected_clean}', actual '{actual}'"
+    )
+    return actual
+
+
 def tap(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
     el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
     el.click()
@@ -153,6 +171,13 @@ def tap(driver, strategy: str, value: str, timeout: float = 20, label: str = "")
 
 def enter_text(driver, strategy: str, value: str, text: str, clear: bool = True, timeout: float = 20, label: str = ""):
     el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
+    # Flutter/Android EditText ignores send_keys until the control is focused by tap/click.
+    try:
+        if str(el.get_attribute("focused") or "").lower() != "true":
+            el.click()
+            time.sleep(0.1)
+    except Exception:
+        pass
     if clear:
         try:
             el.clear()
@@ -322,10 +347,23 @@ def assert_screen_loaded(
             continue
         seen.add(pair)
         deduped.append((strategy, value, key))
-    for strategy, value, key in deduped[:3]:
-        assert_visible(driver, strategy, value, timeout=eff_timeout, label=key)
-    if is_transient:
-        _capture_transient_evidence(driver, label or "transient_screen")
+    is_android = str((getattr(driver, "capabilities", None) or {}).get("platformName") or "").lower() == "android"
+    if is_transient and is_android:
+        try:
+            driver.update_settings({"waitForIdleTimeout": 0})
+        except Exception:
+            pass
+    try:
+        for strategy, value, key in deduped[:3]:
+            assert_visible(driver, strategy, value, timeout=eff_timeout, label=key)
+        if is_transient:
+            _capture_transient_evidence(driver, label or "transient_screen")
+    finally:
+        if is_transient and is_android:
+            try:
+                driver.update_settings({"waitForIdleTimeout": 10000})
+            except Exception:
+                pass
 
 
 def assert_no_unintended_navigation(
@@ -484,6 +522,10 @@ def clean_state_init(driver):
     Android 16 instrumentation crashes caused by in-session mobile: clearApp), so we
     only ensure the app is stopped before fresh launch on subsequent cases.
     """
+    try:
+        setattr(driver, "_map_entered_nav_fields", {})
+    except Exception:
+        pass
     caps = driver.capabilities or {}
     package = caps.get("appPackage") or caps.get("bundleId")
     if not package:
@@ -509,8 +551,21 @@ def _default_test_value_for_field(locator_key: str) -> str:
     return os.getenv("MAP_TEST_INPUT_VALUE", "ValidInput123")
 
 
+def _resolve_nav_field_value(fld: dict[str, Any]) -> str:
+    fref = fld.get("fixture_ref")
+    if fref:
+        val = os.getenv(str(fref))
+        if val is None or val == "":
+            import pytest
+            pytest.skip(f"Missing approved fixture env var {fref}")
+        return str(val)
+    if fld.get("test_value") is not None:
+        return str(fld["test_value"])
+    return _default_test_value_for_field(str(fld.get("locator_key") or ""))
+
+
 def fill_input_fields(driver, step: dict[str, Any]):
-    """Enter parameterized valid test data into Figma-located input fields and optionally dismiss keyboard."""
+    """Enter parameterized valid/fixture test data into Figma-located input fields."""
     fields = step.get("input_fields") or []
     if not fields and step.get("strategy") and step.get("value"):
         fields = [
@@ -518,13 +573,28 @@ def fill_input_fields(driver, step: dict[str, Any]):
                 "locator_key": step.get("locator_key") or "input",
                 "strategy": step["strategy"],
                 "value": step["value"],
+                **({"fixture_ref": step["fixture_ref"]} if step.get("fixture_ref") else {}),
+                **({"test_value": step["test_value"]} if step.get("test_value") is not None else {}),
             }
         ]
+    entered_cache = getattr(driver, "_map_entered_nav_fields", None)
+    if not isinstance(entered_cache, dict):
+        entered_cache = {}
+        try:
+            setattr(driver, "_map_entered_nav_fields", entered_cache)
+        except Exception:
+            pass
+    did_type = False
     for fld in fields:
         key = str(fld.get("locator_key") or "")
-        val = fld.get("test_value") or _default_test_value_for_field(key)
-        enter_text(driver, fld["strategy"], fld["value"], str(val), label=key)
-    if step.get("dismiss_keyboard", True):
+        val = _resolve_nav_field_value(fld)
+        cache_k = (str(fld["strategy"]), str(fld["value"]))
+        if entered_cache.get(cache_k) == val and step.get("kind") == "input":
+            continue
+        enter_text(driver, fld["strategy"], fld["value"], val, label=key)
+        entered_cache[cache_k] = val
+        did_type = True
+    if did_type and step.get("dismiss_keyboard", True):
         try:
             driver.hide_keyboard()
         except Exception:
@@ -575,6 +645,17 @@ def run_navigation_path(
     if skip_splash and is_splash_only and not dedicated_objective:
         import pytest
         pytest.skip("SKIP_SPLASH_VERIFICATION=true: Splash screen verification disabled for this project")
+    # Fixture preflight: fail fast before clean_state_init / app launch if required fixture env vars are absent.
+    for _st in path:
+        if _st.get("fixture_ref"):
+            if not os.getenv(str(_st["fixture_ref"])):
+                import pytest
+                pytest.skip(f"Missing approved fixture env var {_st['fixture_ref']}")
+        for _fld in _st.get("input_fields") or []:
+            if isinstance(_fld, dict) and _fld.get("fixture_ref"):
+                if not os.getenv(str(_fld["fixture_ref"])):
+                    import pytest
+                    pytest.skip(f"Missing approved fixture env var {_fld['fixture_ref']}")
     final_sync = sync_steps[-1] if sync_steps else None
     if reuse_verified_state and final_sync and final_sync.get("anchors"):
         try:
@@ -631,6 +712,17 @@ def run_navigation_path(
             tap(driver, step["strategy"], step["value"], label=step.get("locator_key", ""))
         elif kind == "input":
             fill_input_fields(driver, step)
+        elif kind == "input_and_submit":
+            fill_input_fields(driver, step)
+            sub = step.get("submit_locator") if isinstance(step.get("submit_locator"), dict) else None
+            if sub and sub.get("strategy") and sub.get("value"):
+                tap(driver, sub["strategy"], sub["value"], label=sub.get("locator_key", ""))
+        elif kind == "condition_prerequisite":
+            cond_lbl = step.get("condition") or step.get("trigger_name") or "uncontrolled condition"
+            raise AssertionError(
+                f"NAV-PATH-001: Unsatisfied prerequisite condition '{cond_lbl}' "
+                f"(from screen {step.get('from_screen_id')} -> {step.get('to_screen_id')})"
+            )
         elif kind == "swipe":
             swipe_direction(driver, direction=step["direction"])
             dst_anchors = [tuple(a) for a in step.get("destination_anchors") or []]

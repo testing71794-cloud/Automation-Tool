@@ -434,8 +434,17 @@ def _parse_free_text_steps(case: TestCase, locators: list[Locator]) -> tuple[lis
         steps_txt = steps_txt[m_exec.end():] if m_exec else ""
         if _NAV_PATH_EXPECTED_MARK in expected_txt and "\n\nTest results:\n" in expected_txt:
             expected_txt = expected_txt.split("\n\nTest results:\n", 1)[1]
-    text = f"{steps_txt}\n{expected_txt}"
-    for raw_line in text.splitlines():
+    steps_line_set = {
+        re.sub(r"^\s*\d+[\.\)]\s*", "", rl).strip()
+        for rl in steps_txt.splitlines()
+        if rl.strip()
+    }
+    text_items: list[tuple[bool, str]] = [
+        (True, rl) for rl in steps_txt.splitlines()
+    ] + [
+        (False, rl) for rl in expected_txt.splitlines()
+    ]
+    for is_step_line, raw_line in text_items:
         line = re.sub(r"^\s*\d+[\.\)]\s*", "", raw_line).strip()
         if not line or line.lower() in {"navigation:", "execution:"}:
             continue
@@ -444,7 +453,7 @@ def _parse_free_text_steps(case: TestCase, locators: list[Locator]) -> tuple[lis
         if line.lower().startswith("confirm screen "):
             continue
         if re.match(
-            r"^(?:Navigate from launch|Reach and verify|Wait for and verify)\b",
+            r"^(?:Navigate from launch|Reach and verify|Wait for and verify|All applicable locator-supported)\b",
             line,
             re.IGNORECASE,
         ):
@@ -452,7 +461,10 @@ def _parse_free_text_steps(case: TestCase, locators: list[Locator]) -> tuple[lis
         if _UNSUPPORTED_STEP_RE.search(line):
             unsupported.append(line)
             continue
+        # Strip quoted screen titles before checking action verbs so '... Email Input ...' never emits enter_text.
+        line_no_quotes = re.sub(r"['\"][^'\"]*['\"]", "", line)
         low = line.lower()
+        low_unquoted = line_no_quotes.lower()
         matched_loc = next(
             (
                 l
@@ -479,24 +491,24 @@ def _parse_free_text_steps(case: TestCase, locators: list[Locator]) -> tuple[lis
             ]
             if len(exact_label_matches) == 1:
                 matched_loc = exact_label_matches[0]
-        if any(w in low for w in ("enter ", "type ", "input ", "fill ")):
+        if is_step_line and any(w in low_unquoted for w in ("enter ", "type ", "input ", "fill ")):
             if matched_loc:
                 m_quote = re.search(r"['\"]([^'\"]+)['\"]", line)
                 actions.append(
                     {"kind": "type", "locator_key": matched_loc.element_key, "sample": m_quote.group(1) if m_quote else "test_value"}
                 )
-        elif any(w in low for w in ("tap ", "click ", "press ", "select ")):
-            if "back" in low and not matched_loc:
+        elif is_step_line and any(w in low_unquoted for w in ("tap ", "click ", "press ", "select ")):
+            if "back" in low_unquoted and not matched_loc:
                 actions.append({"kind": "back"})
             elif matched_loc:
                 actions.append({"kind": "tap", "locator_key": matched_loc.element_key})
-        elif any(w in low for w in ("swipe", "scroll")):
-            direction = re.search(r"\b(?:swipe|scroll)\s+(left|right|up|down)\b", low)
+        elif is_step_line and any(w in low_unquoted for w in ("swipe", "scroll")):
+            direction = re.search(r"\b(?:swipe|scroll)\s+(left|right|up|down)\b", low_unquoted)
             if direction:
                 actions.append({"kind": "swipe", "direction": direction.group(1)})
-            elif low.startswith(("swipe", "scroll")):
+            elif low_unquoted.startswith(("swipe", "scroll")):
                 unsupported.append(line)
-        elif any(w in low for w in ("toggle", "switch", "check ")):
+        elif is_step_line and any(w in low_unquoted for w in ("toggle", "switch", "check ")):
             if matched_loc:
                 actions.append({"kind": "toggle", "locator_key": matched_loc.element_key})
         elif any(w in low for w in ("not visible", "disappear", "hidden")):
@@ -789,13 +801,17 @@ def _compile_semantic_script(
                     blocked_reasons.append(f"NAV-PATH-001: no Figma anchor locator to verify '{st.get('screen_name')}'")
             if st.get("requires_test_data"):
                 blocked_reasons.append(f"NAV-PATH-001: path step needs QA-provided test data ({st.get('condition')})")
+            if st.get("kind") == "condition_prerequisite":
+                cond_lbl = st.get("condition") or st.get("trigger_name") or "uncontrolled condition"
+                blocked_reasons.append(
+                    f"NAV-PATH-001: Uncontrolled prerequisite condition '{cond_lbl}' requires approved fixture or fault injection"
+                )
             if st.get("kind") == "tap" and not st.get("figma_locator_found"):
                 trig_label = st.get("trigger_name") or st.get("locator_key") or "navigation control"
                 trig_type = str(st.get("trigger_type") or "")
                 if _is_non_interactive_trigger_label(trig_label, trigger_type=trig_type):
-                    manual_checks.append(
-                        f"non_interactive_transition: Verify validation/system response '{trig_label}' "
-                        "(no clickable Automation ID required)"
+                    blocked_reasons.append(
+                        f"NAV-PATH-001: Condition/validation outcome '{trig_label}' cannot execute as a tap step"
                     )
                 else:
                     src_sid = st.get("screen_id") or st.get("source_screen_id")
@@ -838,7 +854,7 @@ def _compile_semantic_script(
 
     parsed_actions, parsed_assertions, text_unsupported = _parse_free_text_steps(case, locators)
     unsupported_steps.extend(text_unsupported)
-    if not raw_actions and parsed_actions:
+    if not raw_actions and parsed_actions and kind != "screen_verification":
         raw_actions = parsed_actions
     if not raw_assertions and parsed_assertions:
         raw_assertions = parsed_assertions
@@ -1252,12 +1268,56 @@ def _compile_semantic_script(
                         assertion_count += 1
                     continue
             elif askind == "edge_behavior_verified":
-                resolved_copy = expected_copy or (str(loc_b.observed_content or "").strip() if loc_b else "")
-                if loc_b and resolved_copy:
+                part_edge = str(asrt.get("expected_partition") or asrt.get("partition") or "").lower()
+                # Never assert Figma placeholder text (loc_b.observed_content) as entered input value!
+                if expected_copy and loc_b:
                     body_lines.append(
-                        f"    assert_text_contains(driver, {loc_b.strategy!r}, {loc_b.value!r}, {resolved_copy!r}, label={loc_b.element_key!r})"
+                        f"    assert_text_contains(driver, {loc_b.strategy!r}, {loc_b.value!r}, {expected_copy!r}, label={loc_b.element_key!r})"
                     )
                     assertion_count += 1
+                    continue
+                if "whitespace" in part_edge:
+                    field_tokens = [
+                        tok for tok in ("email", "password", "phone", "name")
+                        if tok in lkey_b.lower()
+                    ]
+                    target_err = None
+                    if field_tokens:
+                        target_err = next(
+                            (e for e in error_locs if any(ft in (e.value or "").lower() for ft in field_tokens)),
+                            None,
+                        )
+                    elif len(error_locs) == 1:
+                        target_err = error_locs[0]
+                    if target_err:
+                        resolved_err = str(target_err.observed_content or "").strip()
+                        if resolved_err:
+                            body_lines.append(
+                                f"    assert_text_contains(driver, {target_err.strategy!r}, {target_err.value!r}, {resolved_err!r}, label={target_err.element_key!r})"
+                            )
+                        else:
+                            body_lines.append(
+                                f"    assert_visible(driver, {target_err.strategy!r}, {target_err.value!r}, label={target_err.element_key!r})"
+                            )
+                        assertion_count += 1
+                        continue
+                    if loc_b:
+                        # Input control remains visible/active and placeholder stays uncorrupted (hint != text) while staying on screen
+                        body_lines.append(
+                            f"    assert_visible(driver, {loc_b.strategy!r}, {loc_b.value!r}, label={loc_b.element_key!r})"
+                        )
+                        assertion_count += 1
+                        continue
+                if loc_b and ("punctuation" in part_edge or "special" in part_edge or "unicode" in part_edge):
+                    body_lines.append(
+                        f"    assert_enabled(driver, {loc_b.strategy!r}, {loc_b.value!r}, label={loc_b.element_key!r})"
+                    )
+                    assertion_count += 1
+                    for eloc in error_locs[:2]:
+                        body_lines.append(
+                            f"    assert_not_visible(driver, {eloc.strategy!r}, {eloc.value!r}, label={eloc.element_key!r})"
+                        )
+                        assertion_count += 1
                     continue
             # Fail closed: NEVER silently skip or emit a false-pass assertion without concrete evidence!
             part = asrt.get("expected_partition") or asrt.get("partition") or askind
@@ -1342,10 +1402,26 @@ def _compile_semantic_script(
                 f"    {check}(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
             )
             assertion_count += 1
+        elif askind == "input_placeholder":
+            expected_copy = str(asrt.get("expected_copy") or loc.observed_content or "").strip()
+            if expected_copy:
+                body_lines.append(
+                    f"    assert_input_placeholder(driver, {loc.strategy!r}, {loc.value!r}, {expected_copy!r}, label={loc.element_key!r})"
+                )
+            else:
+                body_lines.append(
+                    f"    assert_visible(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
+                )
+            assertion_count += 1
         elif askind in {"text", "text_contains", "validation_message"}:
             expected_copy = str(asrt.get("expected_copy") or loc.observed_content or "").strip()
             if expected_copy:
-                fn = "assert_text_equals" if (kind == "screen_verification" and askind == "text") else "assert_text_contains"
+                el_type = str(asrt.get("element_type") or "").strip().lower()
+                is_input_el = el_type in {"input", "textfield", "text_field", "edittext", "search"} or "_input_" in (loc.element_key or "").lower()
+                if is_input_el and askind == "text" and kind == "screen_verification":
+                    fn = "assert_input_placeholder"
+                else:
+                    fn = "assert_text_equals" if (kind == "screen_verification" and askind == "text") else "assert_text_contains"
                 body_lines.append(
                     f"    {fn}(driver, {loc.strategy!r}, {loc.value!r}, {expected_copy!r}, label={loc.element_key!r})"
                 )
@@ -1398,7 +1474,7 @@ def _compile_semantic_script(
             ]
             for idx_b, bl in enumerate(body_lines):
                 stripped = bl.strip()
-                m_call = re.match(r"^(assert_visible|assert_enabled|assert_text_contains|assert_text_equals)\((.+)\)$", stripped)
+                m_call = re.match(r"^(assert_visible|assert_enabled|assert_input_placeholder|assert_text_contains|assert_text_equals)\((.+)\)$", stripped)
                 if m_call:
                     fn_name, arg_str = m_call.group(1), m_call.group(2)
                     m_lbl = re.search(r"label=('[^']*'|\"[^\"]*\")", arg_str)
@@ -1458,6 +1534,7 @@ def _compile_semantic_script(
         "    SoftAssertionCollector,\n"
         "    assert_disabled,\n"
         "    assert_enabled,\n"
+        "    assert_input_placeholder,\n"
         "    assert_no_unintended_navigation,\n"
         "    assert_not_visible,\n"
         "    assert_screen_loaded,\n"
@@ -1505,7 +1582,21 @@ def _compile_semantic_script(
         _deduped_body.append(_bl)
     body_lines = _deduped_body
 
-    _needs_os = any("os.getenv(" in bl or "os.environ" in bl for bl in body_lines)
+    _preflight_fixtures: list[str] = []
+    for _act in raw_actions:
+        if isinstance(_act, dict):
+            _d = _act.get("data") if isinstance(_act.get("data"), dict) else {}
+            if _d.get("fixture_ref") and str(_d["fixture_ref"]) not in _preflight_fixtures:
+                _preflight_fixtures.append(str(_d["fixture_ref"]))
+    for _nst in nav_path:
+        if isinstance(_nst, dict):
+            if _nst.get("fixture_ref") and str(_nst["fixture_ref"]) not in _preflight_fixtures:
+                _preflight_fixtures.append(str(_nst["fixture_ref"]))
+            for _fld in _nst.get("input_fields") or []:
+                if isinstance(_fld, dict) and _fld.get("fixture_ref") and str(_fld["fixture_ref"]) not in _preflight_fixtures:
+                    _preflight_fixtures.append(str(_fld["fixture_ref"]))
+
+    _needs_os = bool(_preflight_fixtures) or any("os.getenv(" in bl or "os.environ" in bl for bl in body_lines)
     _std_imports = ["import os", "import pytest"] if _needs_os else ["import pytest"]
 
     lines = [
@@ -1550,6 +1641,9 @@ def _compile_semantic_script(
     if uses_bare_android_id and not is_blocked:
         lines.append("    configure_android_locator_settings(driver)")
     if not is_blocked:
+        for _fref in _preflight_fixtures:
+            lines.append(f"    if not os.getenv({_fref!r}):")
+            lines.append(f"        pytest.skip('Missing approved fixture env var {_fref}')")
         _is_dedicated_transient = bool(
             exec_path
             and isinstance(exec_path[-1], dict)

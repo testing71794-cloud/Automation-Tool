@@ -1,5 +1,11 @@
 # Handover — Strict Figma-Based Locator Extraction & Final Portal Implementation (Schema v16)
 
+## P0 DFD Semantic Generation & Coverage Audit — 2026-12-13 (Antigravity)
+
+- **Done globally:** Classified DFD connectors into `user_action`, `input`, `condition`, `validation_outcome`, `automatic_transition`, `state_change`, `external_flow` (`dfd_canonical.py`, `dfd_extraction.py`, `dfd_navigation.py`), resolved error/condition edges into `input_and_submit` / `condition_prerequisite` + `FIXTURE_*` preflight (`navigation_completeness.py`, `script_helpers_v2.py`), enforced 8-state screen classification + editable-form-only Field Validation (`universal_tc_rules.py`, `test_generator.py`), added `assert_input_placeholder` (`hint`), focus tap before `enter_text`, clean `Execution:` step parsing & domain-scoped whitespace checks (`script_generator.py`), and exposed `GET /api/dfd/coverage-audit` + `POST /api/dfd/reconcile` (`dfd_coverage_audit.py`, `dfd_routes.py`).
+- **Live Project 7 (`v47`):** Superseded `69` invalid/duplicate cases (`active: 165 → 96`, `valid: 81 → 96`, `invalid: 0`, `duplicates: 0`; IDs & approvals preserved), repaired `16` `ON_05*` NAV paths, synced `automation_feasible`, regenerated affected scripts. Android DFD (`46` applicable of `66`): `30` covered (`65.2%`), `16` missing (backward swipes `3`, back nav `3`, hide password `2`, recovery/retry `6`, guest home `1`, navigation `1`).
+- **Verification:** `22/22 passed` (`test_dfd_semantic_p0_suite.py`, `test_dfd_canonical_p0.py`, `test_dfd_pipeline.py`, `test_ui_loc_001_comprehensive.py`); device `ZA222RFQ75`: `0079`/`0056`/`0039` **PASSED**, `0083` (`launch_splash_logo_sense`) & `0006` (`home_screen`) confirmed APK build blockers via live XML dumps, `0129` blocked by transient USB disconnect (`socket hang up` / `device not found`); protected engine **0 diff**.
+
 ## Live reconcile (Project 7 Android) — 2026-12-13 (Cursor)
 
 - **Executed on `data/portal.db`:** `refresh_approved_nav_text(project_id=7, platform=android)` after fixing sync-target destination detection (**145** NAV sections aligned to approved DFD Android paths; **154** approvals preserved).

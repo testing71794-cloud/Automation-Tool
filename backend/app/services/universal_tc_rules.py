@@ -391,9 +391,10 @@ def semantic_scenario_id(
 
 
 _VISUAL_STATE_SUFFIX_RE = re.compile(
-    r"\s*[-–—·:]\s*(entering\s+form\s+field|form\s+fields?\s+filled|filled|empty|default|"
-    r"keyboard\s+open|show\s+password|hide\s+password|password\s+visible|error|invalid\s+.*|"
-    r"wrong\s+.*|already\s+.*|incorrect\s+.*|loading|disabled|enabled|focus(?:ed)?|active|selected)\s*$",
+    r"\s*[-–—·:]\s*(entering\s+form\s+field|entering\s+password|entering\s+.*|form\s+fields?\s+filled|filled|"
+    r"email\s+input|empty|default|keyboard\s+open|show\s+password|hide\s+password|password\s+visible|"
+    r"error\s+toast\s+message|error|email\s+already\s+in\s+use|invalid\s+.*|wrong\s+.*|already\s+.*|"
+    r"incorrect\s+.*|loading|disabled|enabled|focus(?:ed)?|active|selected)\s*$",
     re.IGNORECASE,
 )
 
@@ -402,8 +403,9 @@ def canonical_logical_form_key(screen: Screen) -> tuple[str, str]:
     """Return (normalized_logical_form_name, platform_variant) universally.
 
     Collapses visual state frames of the same form (empty, filled, keyboard-open,
-    show-password, invalid-email, invalid-password) so Field Validation cases are
-    generated once per logical form + field + rule + platform instead of per visual state.
+    show-password, invalid-email, invalid-password, error-toast) so Field Validation
+    cases are generated once per logical editable form + field + rule + platform
+    instead of per visual state.
     """
     raw = (screen.name or screen.screen_code or "").strip()
     # Strip leading screen code like ON_02C_ or SF_01_
@@ -414,33 +416,96 @@ def canonical_logical_form_key(screen: Screen) -> tuple[str, str]:
         if stripped == base or not stripped:
             break
         base = stripped
-    # Normalize "with email" / "options" phrasing cleanly
+    base = re.sub(r"\s+with\s+email$", "", base, flags=re.IGNORECASE).strip()
+    base = re.sub(r"\s+email\s+input$", "", base, flags=re.IGNORECASE).strip()
+    base = re.sub(r"\s+invalid\s+email(?:\s+format)?$", "", base, flags=re.IGNORECASE).strip()
     base = re.sub(r"\s+", " ", base.lower()).strip()
     return (base or (screen.screen_code or f"screen:{screen.id}").lower(), detect_screen_platform(screen))
 
 
 _NON_BASE_STATE_RE = re.compile(
     r"\b(invalid|error|wrong|incorrect|already\s+in\s+use|mismatch|expired|failed|failure|"
-    r"not\s+found|denied|locked|unavailable|keyboard|show\s+password|filled|entering)\b",
+    r"not\s+found|denied|locked|unavailable|keyboard|show\s+password|hide\s+password|"
+    r"filled|entering|toast)\b",
     re.IGNORECASE,
 )
+_ERROR_STATE_ONLY_RE = re.compile(
+    r"\b(invalid|error|wrong|incorrect|already\s+in\s+use|mismatch|expired|failed|failure|"
+    r"not\s+found|denied|locked|unavailable|toast)\b",
+    re.IGNORECASE,
+)
+_KEYBOARD_STATE_RE = re.compile(r"\b(entering|keyboard)\b", re.IGNORECASE)
+_FILLED_STATE_RE = re.compile(r"\b(filled|show\s+password|hide\s+password|password\s+visible)\b", re.IGNORECASE)
+_TRANSIENT_STATE_RE = re.compile(r"\b(splash|loading|auto[- ]?transition)\b", re.IGNORECASE)
+_NOT_DESIGNED_STATE_RE = re.compile(r"\bnot\s+designed\b", re.IGNORECASE)
+_END_STATE_RE = re.compile(r"\b(?:end\s+state|exit)\b", re.IGNORECASE)
+_FILLED_SAMPLE_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def classify_screen_state(screen: Screen, elements: list[Element] | None = None) -> dict[str, Any]:
+    """Classify a screen deterministically across the 8 canonical UI/flow states:
+
+    ``normal``, ``editable_form``, ``keyboard_input``, ``filled_form``, ``error``,
+    ``transient``, ``end_state``, or ``not_designed``.
+    """
+    blob = re.sub(r"[_\-]+", " ", f"{screen.name or ''} {screen.screen_code or ''}").strip()
+    els = list(elements or [])
+    input_els = [
+        el for el in els
+        if (el.type or "").strip().lower() in {"input", "textfield", "text_field", "edittext", "search"}
+        or (el.element_key or "").strip().lower().endswith("_input")
+    ]
+    has_inputs = bool(input_els)
+
+    if _NOT_DESIGNED_STATE_RE.search(blob):
+        state = "not_designed"
+    elif _END_STATE_RE.search(blob):
+        state = "end_state"
+    elif _TRANSIENT_STATE_RE.search(blob):
+        state = "transient"
+    elif _ERROR_STATE_ONLY_RE.search(blob) or any(
+        (el.type or "").strip().lower() == "validation"
+        or (el.element_key or "").strip().lower().endswith("_error")
+        or "_error_" in (el.element_key or "").strip().lower()
+        for el in els
+    ):
+        state = "error"
+    elif _KEYBOARD_STATE_RE.search(blob) or (
+        sum(
+            1 for el in els
+            if (el.name or "").strip() == "Q" or (
+                (el.type or "").strip().lower() == "text" and len((el.expected_copy or "").strip()) == 1 and (el.expected_copy or "").strip().isalpha()
+            )
+        ) >= 10
+    ):
+        state = "keyboard_input"
+    elif _FILLED_STATE_RE.search(blob) or (
+        has_inputs
+        and "email input" in blob.lower()
+        and any(_FILLED_SAMPLE_EMAIL_RE.match((el.expected_copy or "").strip()) for el in input_els)
+    ):
+        state = "filled_form"
+    elif has_inputs:
+        state = "editable_form"
+    else:
+        state = "normal"
+
+    is_editable_source = state == "editable_form" or (state == "normal" and elements is None and not _NON_BASE_STATE_RE.search(blob))
+    return {
+        "state": state,
+        "has_inputs": has_inputs,
+        "is_editable_source": is_editable_source,
+        "logical_form_key": canonical_logical_form_key(screen),
+    }
 
 
 def is_clean_base_form_screen(screen: Screen, elements: list[Element] | None = None) -> bool:
-    """True when screen is the normal base state rather than an error/keyboard/filled variant.
+    """True when screen is the normal/editable base state rather than an error/keyboard/filled variant.
 
-    Uses screen metadata AND authoritative Figma element evidence (validation/error elements).
+    Uses screen metadata AND authoritative Figma element evidence (validation/error elements,
+    keyboard keys, concrete pre-filled sample values).
     """
-    blob = f"{screen.name or ''} {screen.screen_code or ''}"
-    if _NON_BASE_STATE_RE.search(blob):
-        return False
-    if elements:
-        for el in elements:
-            et = (el.type or "").strip().lower()
-            ek = (el.element_key or "").strip().lower()
-            if et == "validation" or ek.endswith("_error") or "_error_" in ek:
-                return False
-    return True
+    return bool(classify_screen_state(screen, elements)["is_editable_source"])
 
 
 def extract_documented_field_rules(text: str | None) -> list[dict[str, str]]:
@@ -933,18 +998,32 @@ def validate_coverage_quality(db: Session, project_id: int) -> dict[str, Any]:
 
     screen_by_id = {int(s.id): s for s in screens}
     dfd_conflicts = audit_navigation_edge_conflicts(flows, screen_by_id)
+    from app.services.dfd_coverage_audit import audit_dfd_coverage
+
+    dfd_audit = audit_dfd_coverage(db, project_id)
+    dfd_edge_missing = 0
+    if (dfd_audit.get("dfd_version") or {}).get("id") is not None:
+        dfd_edge_missing = sum(
+            int((dfd_audit["dfd_edge_matrix"][p]["summary"] or {}).get("missing") or 0)
+            for p in ("android", "ios")
+        )
+    invalid_case_count = int((dfd_audit.get("case_audit") or {}).get("invalid_case_count") or 0)
+    duplicate_case_count = int((dfd_audit.get("case_audit") or {}).get("duplicate_count") or 0)
     unresolved_count = (
         len(missing_ui_screens)
         + len(duplicate_ui_screens)
         + len(legacy_violations)
         + len(dfd_conflicts)
         + nav_unresolved
+        + dfd_edge_missing
+        + invalid_case_count
     )
     return {
         "rule": RULE_ID,
         "project_id": project_id,
         "total_screens": len(screens),
         "total_active_cases": len(active_cases),
+        "screen_state_breakdown": dfd_audit.get("screen_state_breakdown") or {},
         "ui_coverage": {
             "screens_with_consolidated_ui_case": screens_with_ui,
             "total_screens": len(screens),
@@ -965,8 +1044,20 @@ def validate_coverage_quality(db: Session, project_id: int) -> dict[str, Any]:
             "dfd_conflict_count": len(dfd_conflicts),
             "pct": _pct(nav_complete, len(active_cases)),
         },
+        "dfd_edge_coverage": {
+            "dfd_version": dfd_audit.get("dfd_version"),
+            "android": dfd_audit["dfd_edge_matrix"]["android"]["summary"],
+            "ios": dfd_audit["dfd_edge_matrix"]["ios"]["summary"],
+            "missing_documented_edges_total": dfd_edge_missing,
+        },
+        "case_audit": {
+            "invalid_case_count": invalid_case_count,
+            "duplicate_count": duplicate_case_count,
+        },
         "requirement_coverage": {
             "total_requirements": len(reqs),
+            "android": dfd_audit["requirement_matrix"]["android"]["summary"],
+            "ios": dfd_audit["requirement_matrix"]["ios"]["summary"],
         },
         "execution_readiness": {
             "separate_from_design_coverage": True,

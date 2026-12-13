@@ -479,6 +479,77 @@ def enrich_edge_provenance(db: Session, version: DfdVersion) -> int:
     return enriched
 
 
+def reclassify_version_edges(db: Session, version: DfdVersion) -> int:
+    """Recompute canonical semantic roles/actions on a version's stored edges deterministically."""
+    from app.services.dfd_canonical import classify_edge_type, parse_canonical_action
+
+    changed = 0
+    edges = list(
+        db.scalars(
+            select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id).order_by(DfdNavigationEdge.seq)
+        ).all()
+    )
+    for e in edges:
+        detail = _loads(e.comparison_json, {})
+        canon_prev = detail.get("canonical") if isinstance(detail.get("canonical"), dict) else {}
+        dashed = bool(canon_prev.get("dashed") or e.edge_type == "alternative")
+        canon = parse_canonical_action(
+            label=e.label,
+            raw_action=e.action,
+            raw_direction=e.direction,
+            raw_condition=e.condition,
+            raw_outcome=e.outcome,
+            raw_platform=canon_prev.get("platform"),
+            dashed=dashed,
+            target_name=e.target_name,
+            source_name=e.source_name,
+        )
+        new_action = canon["action"] if canon.get("override_raw_action") else (e.action or canon["action"])
+        new_role = canon.get("semantic_role") or "user_action"
+        new_outcome = canon["outcome"] if canon.get("override_raw_action") else (e.outcome or canon["outcome"])
+        new_cond = (
+            canon["condition"]
+            if (canon.get("override_raw_action") and canon.get("condition"))
+            else (e.condition if e.condition is not None else canon.get("condition"))
+        )
+        new_type = classify_edge_type(
+            dashed=dashed,
+            action=str(new_action or "action"),
+            outcome=str(new_outcome or "positive"),
+            condition=new_cond,
+            is_automatic=bool(canon.get("is_automatic") or new_action == "auto"),
+        )
+        updated = False
+        if new_action != e.action:
+            e.action = new_action
+            updated = True
+        if new_outcome != e.outcome:
+            e.outcome = new_outcome
+            updated = True
+        if new_cond != e.condition:
+            e.condition = new_cond
+            updated = True
+        if new_type != e.edge_type and e.edge_type != "alternative":
+            e.edge_type = new_type
+            updated = True
+        merged_canon = {
+            **canon_prev,
+            "semantic_role": new_role,
+            "is_automatic": bool(canon.get("is_automatic")),
+            "is_external": bool(canon.get("is_external")),
+            "dashed": dashed,
+            "documentation_status": canon_prev.get("documentation_status") or canon.get("documentation_status"),
+            "semantic_resolution_status": canon_prev.get("semantic_resolution_status") or canon.get("semantic_resolution_status"),
+        }
+        if merged_canon != canon_prev:
+            detail["canonical"] = merged_canon
+            e.comparison_json = _dumps(detail)
+            updated = True
+        if updated:
+            changed += 1
+    return changed
+
+
 def edge_provenance(version: DfdVersion) -> dict[int, dict[str, Any]]:
     """seq → exact Figma node ids of both endpoints as stated by the DFD.
 
@@ -723,6 +794,7 @@ def _fe_matches_edge(e: DfdNavigationEdge, canon: dict[str, Any], fe: dict[str, 
 
 
 def compare_version(db: Session, version: DfdVersion, *, create_questions: bool = True) -> dict[str, Any]:
+    reclassify_version_edges(db, version)
     project_id = version.project_id
     screens = _screens(db, project_id)
     idx = _mapping_index(db, version.id)
@@ -1129,9 +1201,28 @@ def _edge_flow_key(doc_id: int, src: Screen, dst: Screen, label: str | None, *, 
     return f"dfd.d{doc_id}.{src.screen_code}->{dst.screen_code}.{h}"[:240]
 
 
+def _trigger_type_for_edge(e: DfdNavigationEdge, semantic_role: str | None) -> str:
+    swipe = e.action in ("swipe", "swipe_or_tap") and e.direction
+    if swipe:
+        return "SWIPE"
+    if e.action == "auto" or semantic_role == "automatic_transition":
+        return "AFTER_TIMEOUT"
+    if semantic_role == "validation_outcome" or e.action == "validation_outcome":
+        return "VALIDATION_OUTCOME"
+    if semantic_role == "condition":
+        return "CONDITION"
+    if semantic_role == "state_change":
+        return "STATE_CHANGE"
+    if e.action == "tap":
+        return "ON_CLICK"
+    return "DFD_ACTION"
+
+
 def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp: datetime) -> tuple[dict[str, int], set[str], set[tuple[int, int]]]:
     """Turn the version's mapped edges into nav flows (Figma match → confirm, DFD-only → approved_dfd edge)."""
     from app.services.nav_flows import _upsert_flow, clarify_nav_flow
+
+    reclassify_version_edges(db, version)
 
     project_id = version.project_id
     screens = _screens(db, project_id)
@@ -1173,6 +1264,7 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
             "dfd_edge_type": e.edge_type,
             "dfd_outcome": e.outcome,
             "dfd_action": e.action,
+            "dfd_semantic_role": canon.get("semantic_role") or "user_action",
             "dfd_condition": e.condition,
             "platform": canon.get("platform"),
             "connector_node_id": canon.get("connector_node_id"),
@@ -1181,7 +1273,7 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
         }
         swipe = e.action in ("swipe", "swipe_or_tap") and e.direction
         expected_trigger: dict[str, Any] = {
-            "type": "SWIPE" if swipe else ("AFTER_TIMEOUT" if e.action == "auto" else ("ON_CLICK" if e.action == "tap" else "DFD_ACTION")),
+            "type": _trigger_type_for_edge(e, canon.get("semantic_role")),
             "label": e.label,
             "locatorId": None,
         }
@@ -1531,7 +1623,9 @@ def serialize_edge(
         "target_screen": screens[e.target_screen_id].name if e.target_screen_id in screens else None,
         "source_code": canon.get("source_code"),
         "target_code": canon.get("target_code"),
-        "action": e.action, "direction": e.direction, "label": e.label, "edge_type": e.edge_type,
+        "action": e.action,
+        "semantic_role": canon.get("semantic_role"),
+        "direction": e.direction, "label": e.label, "edge_type": e.edge_type,
         "outcome": e.outcome, "condition": e.condition, "is_start": e.is_start, "status": e.status,
         "platform": canon.get("platform") or "unknown",
         "connector_node_id": canon.get("connector_node_id"),

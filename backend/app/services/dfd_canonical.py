@@ -38,17 +38,27 @@ _ARROW_STROKE_CAPS = frozenset({
 })
 
 _NEGATIVE_TRIGGER_RE = re.compile(
-    r"(?:invalid|incorrect|wrong|error|fail|already in use|not tied|expired|locked|rejected|denied|mismatch|empty|missing)",
+    r"(?:invalid|incorrect|wrong|error|fail|already in use|already exists|already registered|"
+    r"not tied|no account found|unknown account|expired|locked|rejected|denied|mismatch|empty|missing)",
+    re.IGNORECASE,
+)
+_EXPLICIT_BUTTON_ACTION_RE = re.compile(
+    r"^(?:tap|click|press|select|retry|dismiss|back|go back|show|hide|forgot|continue|"
+    r"sign\s*(?:up|in)|log\s*(?:in|out)|get started|send(?:\s+recovery\s+email)?|submit|terms|privacy)\b",
     re.IGNORECASE,
 )
 _BACK_TRIGGER_RE = re.compile(r"^(?:back|go back|return|previous|got it\s*/\s*back)\b|\bback to\b", re.IGNORECASE)
-_AUTO_TRIGGER_RE = re.compile(r"\b(?:auto[- ]?advance|after[- ]?timeout|automatic|auto[- ]?transition|timed?|succeeds?)\b", re.IGNORECASE)
+_AUTO_TRIGGER_RE = re.compile(r"\b(?:auto[- ]?advance|after[- ]?timeout|automatic|auto[- ]?transition|timed?|splash\s+completes)\b", re.IGNORECASE)
+_STATE_CHANGE_TRIGGER_RE = re.compile(r"\bsucceeds?\b", re.IGNORECASE)
 _INPUT_TRIGGER_RE = re.compile(
-    r"\b(?:enter|type|input|fill|fields? filled|email entered|correct (?:email|password|details)|tap form field|tap email field)\b",
+    r"\b(?:enter|type|input|fill\s+(?:in\s+)?field|fields?\s+filled|email\s+entered|"
+    r"correct\s+(?:email|password|details|format)|change\s+email|edit\s+(?:email|password|field)|"
+    r"(?:tap|focus)\s+(?:the\s+)?(?:form|email|password|input)?\s*field|focus\s+field)\b",
     re.IGNORECASE,
 )
 _CONDITIONAL_TRIGGER_RE = re.compile(
-    r"\b(?:if|when|unless|valid\s+(?:credentials?|inputs?|email|password|token|code|otp|session)|authenticated|logged\s+in)\b",
+    r"\b(?:if|when|unless|valid\s+(?:credentials?|inputs?|email|password|token|code|otp|session)|"
+    r"all\s+(?:fields?\s+filled|inputs?\s+valid)|authorization\s+succeeds|authenticated|logged\s+in)\b",
     re.IGNORECASE,
 )
 _CONDITION_PARENS_RE = re.compile(r"\(([^)]+)\)")
@@ -110,28 +120,41 @@ def parse_canonical_action(
     dashed: bool = False,
     target_name: Any = None,
     source_name: Any = None,
+    target_box_kind: Any = None,
+    source_box_kind: Any = None,
 ) -> dict[str, Any]:
     """Single canonical action/gesture/platform/condition parser used across the portal.
 
-    Physical gesture direction (e.g. ``swipe left`` vs ``swipe right``) is strictly derived
-    from the semantic action wording / explicit prototype gesture — NEVER fabricated or flipped
-    from geometric arrow direction on the canvas.
+    Classifies connectors cleanly into semantic roles:
+    ``user_action``, ``input``, ``condition``, ``validation_outcome``,
+    ``automatic_transition``, ``state_change``, or ``external_flow``.
+    Conditions and validation outcomes are NEVER converted into executable button taps.
     """
     lbl = _clean_space(label)
     act_in = _clean_space(raw_action).lower()
     ttype = _clean_space(trigger_type).upper()
     tgt = _clean_space(target_name)
     src = _clean_space(source_name)
+    tbox = _clean_space(target_box_kind).lower()
+    is_external = (
+        tbox in ("not_designed", "end_state", "external")
+        or bool(_NOT_DESIGNED_RE.search(tgt))
+        or "outside supplied design" in tgt.lower()
+        or "recovery email link" in lbl.lower()
+    )
 
     if _NO_LABEL_RE.match(lbl) and not act_in and not ttype:
         return {
             "label": "",
             "action": "unresolved",
+            "semantic_role": "external_flow" if is_external else "user_action",
             "direction": None,
             "platform": extract_platform_tag(raw_platform) if raw_platform else "unknown",
             "condition": _clean_space(raw_condition) or None,
             "outcome": _clean_space(raw_outcome).lower() or "positive",
             "is_automatic": False,
+            "is_external": is_external,
+            "override_raw_action": False,
             "semantic_resolution_status": "unresolved_label",
             "documentation_status": "inferred" if dashed else "documented",
         }
@@ -181,11 +204,15 @@ def parse_canonical_action(
         direction = None
 
     action = "action"
+    semantic_role = "user_action"
     is_auto = False
+    override_raw_action = False
+    explicit_button = bool(_EXPLICIT_BUTTON_ACTION_RE.match(lbl))
 
     swipe_m = _DIRECT_SWIPE_RE.search(lbl)
     if swipe_m:
         action = "swipe_or_tap" if ("next" in lbl.lower() or "tap" in lbl.lower() or act_in == "swipe_or_tap") else "swipe"
+        semantic_role = "user_action"
         if swipe_m.group(2):
             # Compound swipe e.g. "Swipe left / right": keep explicit condition so semantics stay distinct
             direction = swipe_m.group(1).lower()
@@ -194,6 +221,7 @@ def parse_canonical_action(
             direction = swipe_m.group(1).lower()
     elif ttype in ("ON_DRAG", "DRAG", "SWIPE", "ON_SWIPE", "SWIPE_LEFT", "SWIPE_RIGHT", "SWIPE_UP", "SWIPE_DOWN") or _SWIPE_ONLY_RE.search(lbl) or act_in == "swipe":
         action = "swipe"
+        semantic_role = "user_action"
         if not direction:
             for d in ("left", "right", "up", "down"):
                 if re.search(rf"\b{d}\b", f"{lbl} {ttype}", re.IGNORECASE):
@@ -201,25 +229,55 @@ def parse_canonical_action(
                     break
         if "tap" in f"{lbl} {act_in}".lower():
             action = "swipe_or_tap"
-    elif ttype == "AFTER_TIMEOUT" or act_in == "auto" or _AUTO_TRIGGER_RE.search(lbl):
+    elif ttype == "AFTER_TIMEOUT" or act_in == "auto" or (_AUTO_TRIGGER_RE.search(lbl) and not _STATE_CHANGE_TRIGGER_RE.search(lbl)):
         action = "auto"
+        semantic_role = "automatic_transition"
         is_auto = True
-        if re.search(r"\bsucceeds?\b", lbl, re.IGNORECASE) and not re.search(r"\bauto\b", lbl, re.IGNORECASE):
-            # e.g. "Sign Up succeeds" / "Log In succeeds" is an outcome transition after submit
-            action = "conditional" if dashed else "action"
-            is_auto = False
+    elif _STATE_CHANGE_TRIGGER_RE.search(lbl):
+        # e.g. "Sign Up succeeds" / "Log In succeeds" / "Authorization succeeds"
+        semantic_role = "state_change"
+        action = "conditional" if dashed else "action"
+        is_auto = False
+        if act_in in ("tap", "click", "press", "select", "unspecified", ""):
+            override_raw_action = True
     elif _BACK_TRIGGER_RE.search(lbl) or act_in == "back":
         action = "back"
+        semantic_role = "user_action"
+    elif (outcome == "negative" or _NEGATIVE_TRIGGER_RE.search(lbl)) and not explicit_button:
+        # Conditions & validation outcomes ("Invalid email", "Email already in use",
+        # "Email not tied to an account", "Other sign up failure") must NEVER become taps.
+        outcome = "negative"
+        action = "validation_outcome"
+        semantic_role = "validation_outcome"
+        cond = cond or lbl
+        if act_in in ("tap", "click", "press", "select", "unspecified", "action", ""):
+            override_raw_action = True
+    elif _CONDITIONAL_TRIGGER_RE.search(lbl) and not explicit_button:
+        # Form-ready condition guards like "All fields filled", "All inputs valid; dismiss keyboard"
+        semantic_role = "condition"
+        action = "input" if ("field" in lbl.lower() or "input" in lbl.lower()) else "conditional"
+        cond = cond or lbl
+        if act_in in ("tap", "click", "press", "select", "unspecified", "action", ""):
+            override_raw_action = True
     elif _INPUT_TRIGGER_RE.search(lbl) or act_in == "input":
         action = "input"
+        semantic_role = "input"
+        if act_in in ("tap", "click", "press", "select", "unspecified", ""):
+            override_raw_action = True
+    elif act_in in ("conditional", "condition") or (cond and not explicit_button and act_in not in ("tap", "click", "press", "select")):
+        action = "conditional"
+        semantic_role = "condition"
+        cond = cond or lbl
     elif act_in in ("tap", "click", "press", "select") or ttype in ("ON_CLICK", "ON_PRESS") or lbl.lower().startswith(("tap ", "click ", "select ", "press ")):
         action = "tap"
-    elif act_in in ("conditional", "condition") or cond or (outcome == "positive" and _CONDITIONAL_TRIGGER_RE.search(lbl)):
-        action = "conditional"
-        cond = cond or lbl
+        semantic_role = "external_flow" if is_external else "user_action"
     elif lbl:
         # Actionable UI labels like "Get Started!", "Sign up with Email", "Show password", "Forgot Password?"
         action = "tap"
+        semantic_role = "external_flow" if is_external else "user_action"
+
+    if is_external and semantic_role not in ("validation_outcome", "condition", "automatic_transition", "state_change"):
+        semantic_role = "external_flow"
 
     if ttype == "AFTER_TIMEOUT" or _clean_space(lbl).lower().startswith("auto"):
         is_auto = True
@@ -227,11 +285,14 @@ def parse_canonical_action(
     return {
         "label": lbl,
         "action": action,
+        "semantic_role": semantic_role,
         "direction": direction,
         "platform": plat,
         "condition": cond,
         "outcome": outcome,
         "is_automatic": is_auto,
+        "is_external": is_external,
+        "override_raw_action": override_raw_action,
         "dashed": dashed,
         "semantic_resolution_status": "resolved",
         "documentation_status": "inferred" if dashed else "documented",

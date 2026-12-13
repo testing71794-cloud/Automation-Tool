@@ -3,10 +3,10 @@
   "holder_ide": null,
   "holder_agent": null,
   "branch": "feature/figma-flow-pipeline",
-  "scope": "adb-transport-recovery-global",
-  "acquired_at": "2026-12-13T23:25:00+05:30",
-  "heartbeat_at": "2026-12-13T23:30:00+05:30",
-  "released_at": "2026-12-13T23:30:00+05:30",
-  "last_holder_ide": "cursor",
-  "last_checkpoint": "docs/CHECKPOINT.md — ADB transport recovery"
+  "scope": null,
+  "acquired_at": "2026-12-14T00:05:00+05:30",
+  "heartbeat_at": "2026-12-14T00:05:00+05:30",
+  "released_at": "2026-12-14T00:08:00+05:30",
+  "last_holder_ide": "antigravity",
+  "last_checkpoint": "docs/CHECKPOINT.md — P0 DFD Semantic Generation, State-Aware Tests & Coverage Audit"
 }

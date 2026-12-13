@@ -148,13 +148,17 @@ def _finalize(
             dashed=dashed,
             target_name=dst,
             source_name=src,
+            target_box_kind=e.get("target_box_kind"),
+            source_box_kind=e.get("source_box_kind"),
         )
         dashed = bool(dashed or canon.get("dashed"))
+        resolved_action = canon["action"] if canon.get("override_raw_action") else (e.get("action") or canon["action"])
         cls = {
-            "action": e.get("action") or canon["action"],
+            "action": resolved_action,
+            "semantic_role": canon.get("semantic_role") or "user_action",
             "direction": e.get("direction") or canon["direction"],
-            "outcome": e.get("outcome") or canon["outcome"],
-            "condition": e.get("condition") if e.get("condition") is not None else canon["condition"],
+            "outcome": canon["outcome"] if canon.get("override_raw_action") else (e.get("outcome") or canon["outcome"]),
+            "condition": canon["condition"] if (canon.get("override_raw_action") and canon.get("condition")) else (e.get("condition") if e.get("condition") is not None else canon["condition"]),
             "platform": e.get("platform") or canon["platform"],
             "is_automatic": bool(e.get("is_automatic") or canon["is_automatic"]),
             "dashed": dashed,

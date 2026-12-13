@@ -475,6 +475,32 @@ def get_dfd_metrics(project: Project = Depends(current_project), db: Session = D
     return build_dfd_navigation_metrics(db, project.id)
 
 
+@router.get("/dfd/coverage-audit")
+def get_dfd_coverage_audit(
+    version_id: int | None = None,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.dfd_coverage_audit import audit_dfd_coverage
+
+    return audit_dfd_coverage(db, project.id, version_id=version_id)
+
+
+@router.post("/dfd/reconcile")
+def post_dfd_reconcile(
+    dry_run: bool = True,
+    platform: str = "android",
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.dfd_coverage_audit import reconcile_project_dfd_cases
+
+    res = reconcile_project_dfd_cases(db, project.id, dry_run=dry_run, platform=platform)
+    if not dry_run:
+        invalidate_dashboard_cache(project.id)
+    return res
+
+
 # ---------------------------------------------------------------------------
 # AI-assisted QA suggestions (Cursor only)
 # ---------------------------------------------------------------------------
