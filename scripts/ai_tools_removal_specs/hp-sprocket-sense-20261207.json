@@ -1,0 +1,41 @@
+{
+  "project_slug": "hp-sprocket-sense",
+  "actor": "qa-lead (explicit instruction 2026-12-07 20:26: AI tools removed)",
+  "reason": "AI tool removed from app per QA lead 2026-12-07",
+  "count_discrepancy": "The QA lead wrote '6 ai enable' but named 7 tools (Remove Background, Remove Object, Restore Photo, Enhance Photo, Fix Lighting, Upscale Photo, Image to Image). All 7 named tools are treated as enabled; the device AI Tools screen observed 2026-12-07 also shows exactly these 7 tiles.",
+  "removed_tools": ["AI Text to Image", "AI Generate Object", "AI Grab Object", "AI Extend Image", "AI Replace Background", "AI Video Frame picker", "AI Replace Object (ATP only, not in the developer document)"],
+  "remove_screen_ids": [],
+  "screen_decisions": [
+    {"screen_id": 294, "name": "MS_07A_Home Screen - AI Coming Soon", "decision": "KEEP", "reason": "Home screen, not an AI tool screen; its AI banner opens the AI Tools hub with kept tools. Frame content ('Coming Soon') is out of date."},
+    {"screen_id": 295, "name": "MS_07B_Print Preview - AI Coming Soon", "decision": "KEEP", "reason": "Print Preview screen, not an AI tool screen; its AI icon opens kept tools. Frame content is out of date."},
+    {"screen_id": 297, "name": "MS_07B_AI Tools - Coming Soon", "decision": "KEEP", "reason": "AI Tools hub (ai_tools_screen) hosting the 7 kept tool tiles; the removed tools' tiles on it are marked not_in_app. Frame content is out of date."},
+    {"screen_id": null, "name": "Removed-tool screens (Text to Image, Replace Background, Extend Image, Generate Object, Grab Object, Video Frame picker)", "decision": "REMOVE", "reason": "No portal or Figma screen exists for them (only developer identifiers), so there is nothing to soft-remove; their identifiers are marked not_in_app."}
+  ],
+  "identifier_judgements": {
+    "ai_tool_image_preview_screen": "KEEP — doc 'Preview before generate, Confirm -> tool'; generic step used by kept photo tools",
+    "ai_btn_back / ai_btn_generate / ai_btn_print / ai_btn_save / ai_btn_retry / ai_btn_change_photo": "KEEP — doc 'Tool screens, shared CTAs'; used by kept tools (Generate, Print, Save, Retry, Change Photo)",
+    "ai_result_preview / ai_result_thumbs / ai_result_thumb_{n}": "KEEP — doc 'Results, select variant'; Image to Image (kept) produces variants",
+    "ai_prompt_field": "REMOVE — doc 'Prompt tools'; spec owner ai_text_to_image_screen; no kept tool is documented with a prompt (restore if Image to Image takes a prompt)",
+    "ai_video_frame_picker_screen / ai_video_frame_picker_btn_confirm": "REMOVE — not documented as the entry of a kept tool; approved DFD says 'Video Frames (video selected; AI disabled)'",
+    "ai_tool_tile_photo_enhancement / ai_tool_tile_image_to_image": "KEEP — tiles of kept tools (still ambiguous: QA-0309, QA-0310)",
+    "ai_remove_object_canvas / ai_remove_object_screen / ai_remove_background_result_screen / ai_photo_enhancement_result_screen / ai_image_to_image_screen": "KEEP — kept tools"
+  },
+  "out_of_scope_case_ids": [],
+  "out_of_scope_reason": "AI tool removed from app per QA lead 2026-12-07",
+  "needs_revalidation_case_ids": ["AUTO-UI-0606", "AUTO-UI-0607", "AUTO-UI-0608", "AUTO-UI-0610", "AUTO-UI-0611", "AUTO-UI-0612"],
+  "needs_revalidation_reason": "MS_07A/MS_07B 'Coming Soon' Figma frames are out of date: AI tools are live (7 enabled tools) per QA lead 2026-12-07",
+  "case_judgements": {
+    "AUTO-ATP-0357..0387": "KEEP — AI Tools hub navigation/UI and Remove Background, Remove Object, Enhance Photo, Fix Lighting, Upscale Photo flows (all kept tools); none is only about a removed tool",
+    "AUTO-ATP-0358, AUTO-ATP-0359": "KEEP, flagged — hub layout/accessibility cases whose expected result still lists removed tools (Text-to-Image, Replace Background, Replace Object, Grab Object, Generate Object); QA should edit the expected result",
+    "AUTO-ATP-0211": "KEEP, flagged — 'Video Frame – AI Edit' checks that the AI icon is disabled for video with a toast; same behaviour as Pre-Cut AUTO-ATP-0180 and Photo ID AUTO-ATP-0354, not the removed Video Frame picker",
+    "AUTO-ATP-0223": "KEEP — AI Tools from Print Preview using Remove Object (kept)",
+    "AUTO-ATP-0004": "KEEP — onboarding 'AI Editing & Generation' screen UI",
+    "AUTO-ATP-0179, 0180, 0183 (Pre-Cut), 0202 (Video frame), 0352, 0354 (Photo ID), 0226-0232 (Print Preview), 0300-0312 (Tiles)": "KEEP — AI icon opens the AI editing module (kept tools) or AI appears only as an on-screen element",
+    "AUTO-ATP-0521": "KEEP — Tile Print Print Preview -> AI Tools hub and back (hub with kept tools)",
+    "Sign-up / log-in email cases (AUTO-ATP-0013, 0014, 0019, 0020, 0030, 0031, 0389, 0390)": "UNTOUCHED — matched only through the word 'Email'",
+    "AUTO-ATP-0406, 0160, 0338, 0339, 0171": "UNTOUCHED — no AI content; matched only through 'Details' / 'Again' substrings"
+  },
+  "affected_screen_ids": [294, 295, 297],
+  "affected_case_ids": ["AUTO-ATP-0357", "AUTO-ATP-0358", "AUTO-ATP-0359", "AUTO-ATP-0360", "AUTO-ATP-0361", "AUTO-ATP-0211", "AUTO-ATP-0223"],
+  "qa_removed_tool_question_ids": [311, 306, 310, 313, 643, 645]
+}

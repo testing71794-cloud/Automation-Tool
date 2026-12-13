@@ -16,7 +16,6 @@ export function AiConfigurationPanel({ isAdmin }: { isAdmin: boolean }) {
   const [usage, setUsage] = useState<any>(null)
   const [history, setHistory] = useState<AiRequestRow[]>([])
   const [cursorKey, setCursorKey] = useState('')
-  const [geminiKey, setGeminiKey] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
   const [msg, setMsg] = useState<{ tone: 'success' | 'error' | 'info'; text: string } | null>(null)
 
@@ -71,10 +70,10 @@ export function AiConfigurationPanel({ isAdmin }: { isAdmin: boolean }) {
       {!isAdmin && (
         <AlertBanner tone="info" message="AI credentials, model and module toggles can only be changed by an Administrator." />
       )}
-      <div className="grid lg:grid-cols-2 gap-4">
+      <div className="grid gap-4">
         <SectionCard
-          title="Cursor AI (primary provider)"
-          subtitle="Cursor SDK local agent — isolated, text-only (no tools, no repository, no shell)"
+          title="Cursor AI (sole provider)"
+          subtitle="Official Cursor SDK local agent — isolated, text-only (no tools, no repository, no shell); Composer 2.5 preferred with automatic Cursor model fallback"
           actions={
             <Badge className={cfg.cursor.configured ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}>
               {cfg.cursor.configured ? `Configured (${cfg.cursor.key_masked})` : 'Not configured'}
@@ -151,69 +150,9 @@ export function AiConfigurationPanel({ isAdmin }: { isAdmin: boolean }) {
               </div>
             )}
             <p className="text-muted leading-relaxed">
-              Test Connection checks the key identity and model catalog only — no agent run, no model tokens. Images are supported;
-              PDFs are not (they use the Gemini fallback when enabled).
+              Test Connection checks the key identity and supported Cursor models only — no agent run, no model tokens.
+              Credentials are stored encrypted at the application level and reused across all projects.
             </p>
-          </div>
-        </SectionCard>
-
-        <SectionCard
-          title="Gemini (optional fallback)"
-          subtitle="Used only when Cursor is unavailable/out of quota and the fallback is enabled"
-          actions={
-            <Badge className={cfg.gemini.configured ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-700'}>
-              {cfg.gemini.configured ? `Configured (${cfg.gemini.key_masked})` : 'Not configured'}
-            </Badge>
-          }
-        >
-          <div className="space-y-3 text-xs">
-            <label className="flex items-center gap-2">
-              <input
-                type="checkbox"
-                checked={cfg.gemini_fallback_enabled}
-                disabled={!isAdmin || !!busy}
-                onChange={(e) => run('fallback', () => api.aiUpdateConfig({ gemini_fallback_enabled: e.target.checked }), 'Fallback setting saved.')}
-              />
-              Enable Gemini fallback
-            </label>
-            {isAdmin && (
-              <div className="flex gap-2">
-                <Input
-                  type="password"
-                  autoComplete="off"
-                  placeholder="Paste Gemini API key"
-                  value={geminiKey}
-                  onChange={(e) => setGeminiKey(e.target.value)}
-                  aria-label="Gemini API key"
-                />
-                <Button
-                  size="sm"
-                  disabled={!geminiKey.trim() || !!busy}
-                  onClick={() =>
-                    run('save-gemini', async () => {
-                      await api.aiSaveKey('gemini', geminiKey.trim())
-                      setGeminiKey('')
-                    }, 'Gemini API key saved (encrypted, masked).')
-                  }
-                >
-                  Save
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={!cfg.gemini.configured || cfg.gemini.key_source !== 'portal_settings' || !!busy}
-                  onClick={() => run('clear-gemini', () => api.aiClearKey('gemini'), 'Gemini API key cleared.')}
-                >
-                  Clear
-                </Button>
-              </div>
-            )}
-            <div className="flex justify-between">
-              <span className="text-muted">Key source / model</span>
-              <span className="font-mono">
-                {cfg.gemini.key_source} / {cfg.gemini.model}
-              </span>
-            </div>
           </div>
         </SectionCard>
       </div>

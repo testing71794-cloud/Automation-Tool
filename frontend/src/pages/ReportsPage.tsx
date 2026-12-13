@@ -82,16 +82,17 @@ function PortalReports({ projectId, runCount }: { projectId?: number; runCount: 
     let current = true
     setApproved(null)
     setErr(null)
-    Promise.all([api.generationReport(), api.coverageReport(), api.locatorReport(), api.scriptReport(), api.approvedCoverageReport()])
+    Promise.allSettled([api.generationReport(), api.coverageReport(), api.locatorReport(), api.scriptReport(), api.approvedCoverageReport()])
       .then(([g, c, l, s, a]) => {
         if (!current) return
-        setApproved(a)
-        setGen(g)
-        setCov(c)
-        setLoc(l)
-        setScr(s)
+        if (g.status === 'fulfilled') setGen(g.value)
+        if (c.status === 'fulfilled') setCov(c.value)
+        if (l.status === 'fulfilled') setLoc(l.value)
+        if (s.status === 'fulfilled') setScr(s.value)
+        if (a.status === 'fulfilled') setApproved(a.value)
+        const firstErr = [g, c, l, s, a].find((x) => x.status === 'rejected') as PromiseRejectedResult | undefined
+        if (firstErr) setErr(String(firstErr.reason?.message || firstErr.reason))
       })
-      .catch((e) => { if (current) setErr(String(e.message || e)) })
     return () => { current = false }
   }, [projectId])
 

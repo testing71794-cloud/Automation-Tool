@@ -408,6 +408,8 @@ class Element(Base):
     expected_copy: Mapped[str | None] = mapped_column(Text)
     bounds: Mapped[str | None] = mapped_column(Text)
     screen_removed: Mapped[bool | None] = mapped_column(Boolean)
+    excluded_from_ui: Mapped[bool] = mapped_column(Boolean, default=False)
+    exclusion_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow

@@ -115,6 +115,14 @@ def classify_case_eligibility(
             readiness = "Design Ready"
         elif st == ScriptReadinessStatus.DRAFT:
             readiness = "Pending Runtime Validation"
+        elif st == ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE:
+            readiness = "No Automated UI Coverage"
+            blocker_reasons = raw_blockers or [
+                "No automated UI verification coverage is available (0 applicable elements with valid Figma or approved developer-provided locators)."
+            ]
+            missing_dependency = "Figma Dev Mode Automation IDs (0 locator-supported UI elements)"
+            affected_step = "Screen element verification"
+            recommended_resolution = "Informational: Excluded from executable regression suites unless Figma Automation IDs are added."
         else:
             readiness = (
                 "Pending Developer ID Implementation"

@@ -19,6 +19,8 @@ import {
   BookOpen,
   LogOut,
   Smartphone,
+  Menu,
+  X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
@@ -70,6 +72,7 @@ const NEW_PROJECT = '__new__'
 
 export function AppShell() {
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('map-sidebar') === 'collapsed')
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
   const [dark, setDark] = useState(() => localStorage.getItem('map-theme') === 'dark')
   const { project, projects, error, switchProject, createProject } = useProject()
   const { session, logout } = useAuth()
@@ -127,12 +130,21 @@ export function AppShell() {
   const activeProjects = projects.filter((p) => !p.counts?.archived)
 
   return (
-    <div className="min-h-screen flex bg-[var(--color-bg)]">
+    <div className="min-h-screen flex bg-[var(--color-bg)] overflow-x-hidden">
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/50 md:hidden"
+          onClick={() => setMobileNavOpen(false)}
+          aria-hidden="true"
+        />
+      )}
       <aside
+        id="primary-sidebar"
         aria-label="Primary navigation"
         className={cn(
-          'sticky top-0 h-screen border-r border-white/10 bg-navy-950 text-slate-100 transition-all duration-200 flex flex-col shrink-0 z-20',
-          collapsed ? 'w-[72px]' : 'w-[264px]',
+          'fixed inset-y-0 left-0 md:sticky md:top-0 h-screen border-r border-white/10 bg-navy-950 text-slate-100 transition-all duration-200 flex flex-col shrink-0 z-40 md:z-20',
+          collapsed ? 'md:w-[72px]' : 'md:w-[264px]',
+          mobileNavOpen ? 'translate-x-0 w-[264px]' : '-translate-x-full md:translate-x-0',
         )}
       >
         <div className="flex items-center gap-3 px-4 h-16 border-b border-white/10 shrink-0">
@@ -265,19 +277,32 @@ export function AppShell() {
       </aside>
 
       <main className="flex-1 min-w-0 flex flex-col">
-        <header className="h-16 border-b border-border bg-surface/90 backdrop-blur sticky top-0 z-10 flex items-center justify-between gap-4 px-6 shrink-0">
+        <header className="h-16 border-b border-border bg-surface/90 backdrop-blur sticky top-0 z-10 flex items-center justify-between gap-4 px-4 sm:px-6 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="md:hidden h-8 w-8 shrink-0"
+              aria-label={mobileNavOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              aria-expanded={mobileNavOpen}
+              aria-controls="primary-sidebar"
+              onClick={() => setMobileNavOpen((v) => !v)}
+            >
+              {mobileNavOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+            </Button>
             {project && (
               <Link
                 to="/projects"
-                className="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full border border-border bg-slate-50 dark:bg-slate-900/60 px-3 py-1.5 text-xs hover:border-accent/60 transition-colors"
+                title={`Active Project: ${project.name}`}
+                className="flex min-w-0 max-w-full items-center gap-2 overflow-hidden whitespace-nowrap rounded-full border border-border bg-slate-50 dark:bg-slate-900/60 px-3 py-1.5 text-xs hover:border-accent/60 transition-colors"
               >
-                <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                <span className="text-muted">Active Project:</span>
-                <span className="font-semibold text-navy-950 dark:text-white">{project.name}</span>
+                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                <span className="text-muted shrink-0 hidden sm:inline">Active Project:</span>
+                <span className="font-semibold text-navy-950 dark:text-white truncate">{project.name}</span>
               </Link>
             )}
-            <span className="hidden lg:inline-block text-xs text-muted truncate">
+            <span className="hidden xl:inline-block text-xs text-muted truncate shrink-0">
               Appium Python · Deterministic Figma-to-Execution QA Platform
             </span>
           </div>

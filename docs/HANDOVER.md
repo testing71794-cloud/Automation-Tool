@@ -1,8 +1,23 @@
-# Handover — Strict Figma-Based Locator Extraction & Final Portal Implementation (Schema v15)
+# Handover — Strict Figma-Based Locator Extraction & Final Portal Implementation (Schema v16)
 
 [Cursor resume handoff](../CURSOR.md) summarizes the latest Project 7 verification, developer blockers, and resume steps.
 
 [Project 7 Android developer handoff](PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md) records the three proposed locator mappings and includes a ready-to-send developer note. The eight affected cases remain blocked pending developer confirmation.
+
+## Core Logic Correction, Unified Coverage Workflow & UI/UX Upgrade — 2026-12-13 (Antigravity)
+
+- **Schema v16 (`elements.excluded_from_ui`, `elements.exclusion_reason`)** with `POST /api/elements/{element_id}/exclusion`; preserved across Figma sync/refresh and enforced canonically across generation, TC-SEQ-001, reconciliation, and scripts.
+- **`ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE`** cleanly separates 0-eligible UI cases from `Design Ready` and `Blocked` and excludes them from executable regression suites (`execution_plan_builder.py`, `script_execution_adapter.py`).
+- **Unified `Fix Coverage Gaps` (`POST /api/test-cases/fix-coverage-gaps`)** plus canonical `Review` / `Improve` / `Import` / AI-suggestion normalization (`ai/modules.py`, `ai_routes.py`, `importer.py`, `test_generator.py`), plus single unified UI control in `TestCasesPage.tsx`, structured case detail modal, `FigmaFlowPage.tsx` element UI-scope toggle, `ScriptsPage.tsx` `No UI Coverage` card, and responsive `AppShell.tsx`.
+- **Verification:** `37/37` backend `pytest` checks across 7 suites (`test_ui_loc_001_comprehensive.py`, `test_ui_verification_rules.py`, `test_validation_oracles.py`, `test_nav_path_001.py`, `test_tc_seq_001.py`, `test_final_portal_spec.py`, `test_master_portal_rules.py`); frontend `tsc`, `oxlint`, and `vite build` clean; Project 7 reconciled (`201` cases, `0` changes on repeat pass); protected engine **0 diff**. No physical device run executed.
+
+## Project 7 Consolidated Appium Integration & Live Device Execution — 2026-12-11 (Antigravity)
+
+- Integrated `Test_Demo_New_Sprocket_Live_Consolidated_Appium.zip` + `Sprocket_Live_Consolidated_Manual_Test_Cases.xlsx` into Project 7 (`test-demo-new-sprocket-live`) with DB backups in `data/backups/`.
+- Reconciled 131 cases (`21` runnable in DFD order, `13` blocked, `97` consolidated secondary retained for history without duplicate execution).
+- Improved `backend/app/services/script_helpers_v2.py` (single shared 8s polling deadline, async launch for transient Splash) and adapted `support/sprocket_runtime.py` (`hint` text extraction, keyboard-occluded button handling, clickable-child tap fallback, disabled submit exemption).
+- Live device validation on `ZA222RFQ75`: `18/21` runnable cases passed automated assertions (`run-a8a20de3d5e8`, `run-e90a31f5bdab`, `run-35a3b9c31bc2`), `2` failed on genuine APK defects (`AUTO-UI-0001` missing `launch_splash_logo_sense`, `AUTO-UI-0017` missing `onboarding_link_terms`), `1` skipped for missing controlled env vars (`AUTO-UI-0105`).
+- `backend/tests/test_batch4_scripts_adapter_reports.py`: `3 passed`; protected engine: `0 diff`.
 
 ## Project 7 editable-field approval — 2026-12-10
 

@@ -1,0 +1,183 @@
+{
+  "project_slug": "hp-sprocket-sense",
+  "description": "Mapping of 'QA_AUTOMATION_IDENTIFIERS 1.md' (HP Sprocket Flutter) to the imported Figma screens of project 1. Codes: 'CODE' = exact screen_code, 'CODE*' = every duplicate frame sharing the code. Evidence: Figma frame names/elements, approved DFD v38, device capture 2026-12-07 (labels only; build 1.0.4 exposes no Semantics identifiers).",
+  "module_aliases": {
+    "Home": "shell_home_screen",
+    "Legal": "settings_legal_privacy_screen",
+    "Dialog": "settings_account_settings_screen",
+    "Gallery": "gallery_screen",
+    "Albums / gallery": "gallery_albums_screen",
+    "Result": "print_result_screen",
+    "Results": "ai_tools_screen",
+    "Printer": "printer_screen",
+    "Scanning": "printer_screen",
+    "Offline": "printer_screen",
+    "Choose": "printer_choose_options_screen",
+    "Setup": "printer_setup_screen",
+    "Settings": "printer_settings_screen",
+    "FW ready": "printer_update_ready_screen",
+    "Layout": "creative_collage_layout_screen",
+    "Hub": "ai_tools_screen",
+    "Tool screens": "ai_tools_screen",
+    "Prompt tools": "ai_tools_screen",
+    "Frame picker": "ai_video_frame_picker_screen"
+  },
+  "identifier_screen": {
+    "shell_nav_bar": "shell_main_page",
+    "shell_nav_tab_more": "shell_main_page",
+    "shell_nav_tab_create": "shell_main_page",
+    "shell_nav_tab_printer": "shell_main_page",
+    "auth_signup_btn_continue_without_login": "auth_signup_options_screen",
+    "auth_signup_link_login": "auth_signup_options_screen",
+    "ai_btn_back": "ai_tools_screen",
+    "ai_btn_generate": "ai_text_to_image_screen",
+    "ai_btn_print": "ai_text_to_image_screen",
+    "ai_btn_save": "ai_text_to_image_screen",
+    "ai_btn_retry": "ai_text_to_image_screen",
+    "ai_btn_change_photo": "ai_text_to_image_screen",
+    "ai_prompt_field": "ai_text_to_image_screen",
+    "ai_result_preview": "ai_text_to_image_screen",
+    "ai_result_thumbs": "ai_text_to_image_screen"
+  },
+  "shared_sections": ["3.9 Common"],
+  "conditional": {
+    "auth_onboarding_btn_next": "Doc says 'Next (if present)'; device build 1.0.4 onboarding pages show only 'Swipe to continue.' (no Next button) and Figma onboarding frames have no exported elements — not attached.",
+    "auth_onboarding_btn_skip": "Doc says 'Skip (if present)'; not visible on device build 1.0.4 onboarding pages; Figma onboarding frames have no exported elements — not attached."
+  },
+  "identifier_codes": {
+    "auth_onboarding_btn_get_started": ["ON_01E", "ON_06E*"],
+    "auth_login_btn_apple": ["ON_03A"]
+  },
+  "screens": {
+    "auth_onboarding_screen": {"both": ["ON_01B", "ON_01C", "ON_01D", "ON_01E", "ON_06B*", "ON_06C*", "ON_06D*", "ON_06E*", "ON_01B.1*", "MS_07C__0:170148"], "evidence": "Onboarding step frames (standard + Sense variants); DFD v38 'Onboarding 1-4'; device: 4 onboarding pages ('Swipe to continue.', page 4 'Get Started!')."},
+    "auth_signup_options_screen": {"ios": ["ON_02A"], "android": ["ON_02B"], "evidence": "Figma 'Sign Up Options (iOS)/(Android)'; device Android labels: Sign up with Google/Facebook/Email, I already have an account, Sign Up Later."},
+    "auth_signup_email_screen": {"both": ["ON_02C", "ON_02D", "ON_02E", "ON_02F", "ON_05A*", "ON_05B*", "ON_05C*", "ON_05D*"], "evidence": "Figma 'Sign Up with Email' + form/error states; device labels: Full Name, Email, Password."},
+    "auth_privacy_policy_screen": {"both": ["ON_02G"], "evidence": "Figma 'ON_02G_Privacy Policy'; device page 4 'Privacy Policy' link."},
+    "auth_login_screen": {"ios": ["ON_03A"], "android": ["ON_03B*"], "evidence": "Figma 'Log In Options (iOS)/(Android)'; device labels: Continue with Google/Facebook/Email, I don't have an account."},
+    "auth_login_email_screen": {"both": ["ON_03C", "ON_03D", "ON_03E", "ON_03F", "ON_05F*", "ON_05G*"], "evidence": "Figma 'Log In with Email' + form/error states; device labels: Email, Password, Forgot password?, Back to Log In Options."},
+    "auth_forgot_password_screen": {"both": ["ON_04A*", "ON_04B*", "ON_04C*", "ON_04D*", "ON_05H*"], "evidence": "Figma 'Forgot Password' frames; device labels: Send Recovery Email, Back to Log In, Email."},
+    "shell_main_page": {"both": ["MS_07A", "DE_01A", "DE_01B", "DE_01C", "DE_01D", "DE_01E", "DE_01F", "DE_01G", "DE_01H", "DE_01I.1", "DE_01I.2", "DE_01I.3", "DE_01I.4", "DE_01I.5", "DE_01I.6", "DE_01I.7", "DE_01I.8", "DE_01I.9", "MS_01D"], "evidence": "Main shell hosts the Create (home) and Printer tabs (doc §2)."},
+    "shell_home_screen": {"both": ["MS_07A"], "evidence": "Figma 'MS_07A_Home Screen - AI Coming Soon' elements = doc home tiles (Sprocket AI banner, Quick Print, Collage Maker, Pre-Cut Stickers, Tile Print, Photobooth, Photo ID); device home shows the same labels."},
+    "shell_more_menu_screen": {"missing_in_figma_note": "More/Hamburger menu ([HM] section) is not in the imported Figma JSON (only in the stored Figma reference PDF '[HM] Hamburger Menu')."},
+    "gallery_screen": {"both": ["CR_02A*", "CR_02A.1", "CR_02B", "CR_02C", "CR_02D", "CR_02E", "CR_02I", "CR_02J", "CR_02K", "CR_02L", "CR_05A", "CR_05B", "CR_08A"], "android": ["MS_06A"], "evidence": "Figma gallery / select-mode / sort / fast-scroll / empty / permission frames (Quick Print gallery, doc §3.4); MS_06A is the Android bottom-panel gallery state."},
+    "gallery_albums_screen": {"both": ["CR_02F", "CR_02F.1"], "evidence": "Figma 'Select Gallery' (album/source list)."},
+    "print_result_screen": {"both": ["CR_06A", "CR_06A.1", "CR_06A.2", "CR_06A.3", "CR_06A.4", "CR_06B", "CR_06C", "CR_06D", "CR_06E", "CR_06F", "CR_06F.1", "CR_06G*", "CR_06K", "CR_06L", "CR_06M*", "CR_06N*", "CR_06P", "CR_03P", "CR_05C", "CR_08B", "CR_08C", "CR_08D", "CR_08E", "CR_08F", "CR_08G", "CR_08H", "CR_08I", "CR_08J"], "evidence": "Figma 'Print Preview' frames (+ tiles result states CR_08B-J, collage/video print previews); doc §3.5 Result / preview."},
+    "print_state_screen": {"both": ["CR_07A", "CR_07B", "CR_07B.1", "CR_07B.2", "CR_07C", "CR_07D", "CR_07E", "CR_07F", "CR_07H", "CR_07I", "CR_07K", "CR_07K.1", "CR_07K.3"], "evidence": "Figma 'Print State' frames; doc §3.5 Print state (progress / errors)."},
+    "print_queue_screen": {"both": ["DE_03A", "DE_03B", "DE_03C", "DE_03C.1", "DE_03D", "DE_03E", "DE_03F", "DE_03G", "DE_03H", "DE_03I", "DE_03J", "DE_03K", "DE_03N", "CR_07G", "CR_07K.2"], "evidence": "Figma 'Print Queue' frames."},
+    "print_history_screen": {"both": ["DE_03L"], "evidence": "Figma 'DE_03L_Recent Prints' (history list)."},
+    "printer_screen": {"both": ["DE_01A", "DE_01B", "DE_01C", "DE_01D", "DE_01E", "DE_01F", "DE_01G", "DE_01H", "DE_01I.1", "DE_01I.2", "DE_01I.3", "DE_01I.4", "DE_01I.5", "DE_01I.6", "DE_01I.7", "DE_01I.8", "DE_01I.9", "MS_01D"], "evidence": "Figma Devices tab frames (printer status/list); doc §3.6 Printer tab."},
+    "printer_help_screen": {"both": ["DE_04A", "DE_04A.1", "DE_04A.2"], "evidence": "Figma 'Printer Help' frames."},
+    "printer_paper_details_screen": {"both": ["DE_04D", "DE_04D.1", "DE_04D.2", "DE_04D.3", "DE_04D.4", "DE_04D.5", "DE_04D.6", "DE_04D.7", "DE_04D.8"], "evidence": "Figma 'Paper Size / Paper & Cartridge Details' frames."},
+    "printer_reset_screen": {"both": ["DE_04F", "DE_04F.1", "DE_04F.2", "DE_04F.3", "DE_04F.4", "DE_04F.5", "DE_04F.6", "DE_04F.7", "DE_04F.8"], "evidence": "Figma 'Reset Printer' frames."},
+    "creative_collage_screen": {"both": ["CR_03B", "CR_03C*", "CR_03D", "CR_03E", "CR_03F", "CR_03G", "CR_03G.1", "CR_03G.2", "CR_03H", "CR_03I", "CR_03J", "CR_03K", "CR_03L", "CR_03L.1", "CR_03L.2", "CR_03M", "CR_03N", "CR_03O"], "evidence": "Figma 'Collage' frames."},
+    "creative_precut_screen": {"both": ["CR_04A", "CR_04B", "CR_04B.1", "CR_04C", "CR_04C.1", "CR_04D", "CR_04E", "CR_04F", "CR_04G", "CR_04H", "CR_04I", "CR_04J", "CR_04K"], "evidence": "Figma 'PreCut' frames."},
+    "creative_photo_id_screen": {"both": ["CR_10A", "CR_10B", "CR_10C", "CR_10D", "CR_10F", "CR_10G", "CR_10L", "CR_10M", "CR_09E"], "evidence": "Figma 'Photo ID' capture frames (CR_09E exact = 'Photo ID - Timer Submenu')."},
+    "creative_photo_booth_screen": {"both": ["CR_09A", "CR_09B", "CR_09C", "CR_09D", "CR_09E__26:16408", "CR_09F", "CR_09F.1", "CR_09H", "CR_09I"], "evidence": "Figma 'Photobooth' capture frames."},
+    "creative_photo_booth_result_screen": {"both": ["CR_09G*"], "evidence": "Figma 'CR_09G_Photobooth Result'."},
+    "ai_tools_screen": {"both": ["MS_07B__0:170147"], "evidence": "Figma 'MS_07B_AI Tools - Coming Soon'; device AI tools screen shows the same tiles (Remove Background, Remove Object, Restore Photo, Enhance Photo, Fix Lighting, Upscale Photo, Image-to-Image)."}
+  },
+  "elements": {
+    "shell_nav_bar": [{"name": "Navbar"}],
+    "shell_nav_tab_more": [{"name": "More", "type": "text"}],
+    "shell_nav_tab_create": [{"name": "Create", "type": "text"}],
+    "shell_nav_tab_printer": [{"name": "Printer", "type": "text"}],
+    "shell_home_banner_ai_tools": [{"name": "Home Screen AI Button"}],
+    "shell_home_tile_quick_print": [{"name": "Quick Print"}],
+    "shell_home_tile_collage": [{"name": "Collage Maker"}],
+    "shell_home_tile_precut": [{"name": "Pre-Cut Stickers"}],
+    "shell_home_tile_tiles": [{"name": "Tile Print"}],
+    "shell_home_tile_photo_booth": [{"name": "Photobooth"}],
+    "shell_home_tile_photo_id": [{"name": "Photo ID"}],
+    "gallery_btn_albums": [{"name": "Image Source Dropdown"}],
+    "print_result_btn_print": [{"name": "Print", "type": "text"}],
+    "print_state_btn_done": [{"name": "Button", "type": "button", "text": "Done"}],
+    "printer_btn_add": [{"text": "Add a new Printer"}],
+    "printer_btn_settings": [{"name": "Menu Button", "text": "Printer Settings"}],
+    "printer_btn_help": [{"name": "Menu Button", "text": "Printer Help"}],
+    "creative_photo_id_btn_capture": [{"name": "Shutter"}],
+    "creative_photo_booth_btn_capture": [{"name": "Shutter"}],
+    "ai_tool_tile_remove_background": [{"text": "Remove Background"}],
+    "ai_tool_tile_remove_object": [{"text": "Remove Object"}]
+  },
+  "element_everywhere": {
+    "shell_nav_bar": {"requires_element": "Navbar"},
+    "shell_nav_tab_more": {"requires_element": "Navbar"},
+    "shell_nav_tab_create": {"requires_element": "Navbar"},
+    "shell_nav_tab_printer": {"requires_element": "Navbar"}
+  },
+  "ambiguous": [
+    {"identifier": "figma:ON_05I", "kind": "screen", "question": "Which developer screen does Figma 'ON_05I_Invalid Email Format' (2 frames) belong to — Log in with email (auth_login_email_screen), Sign up with email (auth_signup_email_screen) or Forgot password (auth_forgot_password_screen)?", "reason": "Frame name does not say which form shows the error; never assumed.", "candidates": [{"label": "auth_login_email_screen", "doc_screen": "auth_login_email_screen", "codes": ["ON_05I*"]}, {"label": "auth_signup_email_screen", "doc_screen": "auth_signup_email_screen", "codes": ["ON_05I*"]}, {"label": "auth_forgot_password_screen", "doc_screen": "auth_forgot_password_screen", "codes": ["ON_05I*"]}]},
+    {"identifier": "figma:ON_05E", "kind": "screen", "question": "Figma 'ON_05E_Sign Up - Verify Email Resend Failure' (2 frames): is this the Sign up with email screen (auth_signup_email_screen) or a separate verify-email screen that has no identifier in the developer document?", "reason": "The developer document has no verify-email screen ID.", "candidates": [{"label": "auth_signup_email_screen", "doc_screen": "auth_signup_email_screen", "codes": ["ON_05E*"]}, {"label": "Separate verify-email screen (no developer ID yet)", "doc_screen": null, "codes": ["ON_05E*"]}]},
+    {"identifier": "figma:PR_01A", "kind": "screen", "question": "Figma 'PR_01A_Home Dashboard & Printer Status' (no exported elements): is it the Create home (shell_home_screen), the Printer tab (printer_screen) or an obsolete design?", "reason": "Name mixes home and printer status; MS_07A is the current home design.", "candidates": [{"label": "shell_home_screen", "doc_screen": "shell_home_screen", "codes": ["PR_01A"]}, {"label": "printer_screen", "doc_screen": "printer_screen", "codes": ["PR_01A"]}]},
+    {"identifier": "gallery_facebook_albums_screen", "kind": "screen", "question": "Which Figma frame is the developer's Facebook albums screen (gallery_facebook_albums_screen): 'CR_02G_Social Media Second Level' or 'CR_02H_Using Facebook Gallery'?", "reason": "Two plausible frames; never assumed.", "candidates": [{"label": "CR_02G_Social Media Second Level", "doc_screen": "gallery_facebook_albums_screen", "codes": ["CR_02G"]}, {"label": "CR_02H_Using Facebook Gallery", "doc_screen": "gallery_facebook_albums_screen", "codes": ["CR_02H"]}]},
+    {"identifier": "creative_collage_layout_screen", "kind": "screen", "question": "Is the developer's collage layout screen (creative_collage_layout_screen) the Figma frame 'CR_03K_Layout Changed', or is the layout picker not drawn in Figma?", "reason": "No Figma frame is named as a layout picker.", "candidates": [{"label": "CR_03K_Layout Changed", "doc_screen": "creative_collage_layout_screen", "codes": ["CR_03K"]}, {"label": "Not in Figma", "doc_screen": null, "codes": []}]},
+    {"identifier": "figma:CR_10H", "kind": "screen", "question": "Figma 'Photo ID Print Preview' frames (CR_10H, CR_10I, CR_10J, CR_10K): do they use the Photo ID screen identifiers (creative_photo_id_screen) or the shared print preview (print_result_screen)?", "reason": "Doc flow says Photo ID goes 'country/size/capture -> print' without a result screen.", "candidates": [{"label": "creative_photo_id_screen", "doc_screen": "creative_photo_id_screen", "codes": ["CR_10H", "CR_10I", "CR_10J", "CR_10K"]}, {"label": "print_result_screen", "doc_screen": "print_result_screen", "codes": ["CR_10H", "CR_10I", "CR_10J", "CR_10K"]}]},
+    {"identifier": "figma:CR_05D", "kind": "screen", "question": "Figma video-frame frames (CR_05D, CR_05D.1, CR_05E, CR_05F): print preview (print_result_screen) or the video frame picker (ai_video_frame_picker_screen)?", "reason": "Names say 'Video Frames Print Preview'; the doc has a separate video frame picker.", "candidates": [{"label": "print_result_screen", "doc_screen": "print_result_screen", "codes": ["CR_05D", "CR_05D.1", "CR_05E", "CR_05F"]}, {"label": "ai_video_frame_picker_screen", "doc_screen": "ai_video_frame_picker_screen", "codes": ["CR_05D", "CR_05D.1", "CR_05E", "CR_05F"]}]},
+    {"identifier": "figma:DE_03M", "kind": "screen", "question": "Figma 'DE_03M_Recent Print Queued': print history (print_history_screen) or print queue (print_queue_screen)?", "reason": "Name mixes 'Recent' (history) and 'Queued' (queue).", "candidates": [{"label": "print_history_screen", "doc_screen": "print_history_screen", "codes": ["DE_03M"]}, {"label": "print_queue_screen", "doc_screen": "print_queue_screen", "codes": ["DE_03M"]}]},
+    {"identifier": "figma:MS_07D", "kind": "screen", "question": "Figma 'MS_07D_Select Device (Sense Only)' and 'MS_07E_Printers Found (Sense Only)': which developer screen IDs apply — printer_setup_screen, printer_choose_options_screen, or the printer tab scanning overlay (printer_screen + printer_scanning_widget / printer_list)?", "reason": "No developer screen is named 'select device' or 'printers found'.", "candidates": [{"label": "printer_setup_screen", "doc_screen": "printer_setup_screen", "codes": ["MS_07D", "MS_07E"]}, {"label": "printer_choose_options_screen", "doc_screen": "printer_choose_options_screen", "codes": ["MS_07D", "MS_07E"]}, {"label": "printer_screen (scanning overlay)", "doc_screen": "printer_screen", "codes": ["MS_07D", "MS_07E"]}]},
+    {"identifier": "ai_tool_tile_photo_enhancement", "kind": "element", "question": "On 'MS_07B_AI Tools - Coming Soon', which tile is ai_tool_tile_photo_enhancement — 'Enhance Photo', 'Restore Photo', 'Upscale Photo' or 'Fix Lighting'? (The other three have no developer identifier.)", "reason": "Doc label 'Enhancement' does not match one Figma/device tile label exactly.", "candidates": [{"label": "Enhance Photo", "doc_screen": "ai_tools_screen", "codes": ["MS_07B__0:170147"]}, {"label": "Restore Photo", "doc_screen": "ai_tools_screen", "codes": ["MS_07B__0:170147"]}, {"label": "Upscale Photo", "doc_screen": "ai_tools_screen", "codes": ["MS_07B__0:170147"]}, {"label": "Fix Lighting", "doc_screen": "ai_tools_screen", "codes": ["MS_07B__0:170147"]}]},
+    {"identifier": "ai_tool_tile_image_to_image", "kind": "element", "question": "On 'MS_07B_AI Tools - Coming Soon' the Figma tile layer is named 'Text-to-Image' but shows the copy 'Image-to-Image' (device shows 'Image-to-Image'). Is it ai_tool_tile_image_to_image or ai_tool_tile_text_to_image?", "reason": "Figma layer name and copy disagree.", "candidates": [{"label": "ai_tool_tile_image_to_image", "doc_screen": "ai_tools_screen", "codes": ["MS_07B__0:170147"]}, {"label": "ai_tool_tile_text_to_image", "doc_screen": "ai_tools_screen", "codes": ["MS_07B__0:170147"]}]},
+    {"identifier": "ai_tool_tile_text_to_image", "kind": "element", "question": "Same tile as the image-to-image question: the developer document lists ai_tool_tile_text_to_image, but the device/Figma copy shows only 'Image-to-Image'. Is a Text-to-Image tile present in this release?", "reason": "Figma layer name and copy disagree; never assumed.", "candidates": [{"label": "Present (same tile as Figma layer 'Text-to-Image')", "doc_screen": "ai_tools_screen", "codes": ["MS_07B__0:170147"]}, {"label": "Not present in this release", "doc_screen": null, "codes": []}]},
+    {"identifier": "figma:popups-common-dialog", "kind": "screen", "question": "Do the Figma pop-ups 'MS_03A_Rate App Pop Up', 'MS_03C_Optional App Update', 'MS_03C.1_Required App Update', 'MS_03B_Reset Tab Warning Pop Up', 'CR_07J_Resume Queue Pop Up' and 'CR_06F_Print Preview - Error Pop Up' use the generic dialog identifiers (common_dialog / _btn_primary / _btn_secondary / _btn_close)? The shorthand values also need confirmation (see the shorthand question).", "reason": "The doc lists the generic dialog only under 'Common' without saying which pop-ups use it.", "candidates": [{"label": "Yes — generic common_dialog identifiers", "doc_screen": null, "codes": ["MS_03A", "MS_03C", "MS_03C.1", "MS_03B", "CR_07J", "CR_06F"]}, {"label": "No — pop-up specific identifiers needed", "doc_screen": null, "codes": []}]}
+  ],
+  "direction_answers": [
+    {"question_key": "behavior:onboarding:20", "candidates": {
+      "Approved DFD": {"answer": "swipe_left", "swipe_direction": "left", "evidence": "Approved DFD v38: master flow edges #393-#395 'Onboarding 1 -> 2 -> 3 -> 4: Swipe left'; node-exact edge #493 for the same-named frame ON_06B_Onboarding Step 1 (Sense) [5458:34166] 'ON_DRAG_LEFT: Swipe Right-to-Left (Forward)'; name-level register row #537 'Swipe Right-to-Left (Forward)'. Destination frame for this duplicate copy stays a screen-mapping question."},
+      "Device Navigation Observation": {"answer": "swipe_left", "evidence": "Device walk 2026-12-07 16:28 (ZA222RFQ75, app 1.0.4): pages 1-3 show 'Swipe to continue.'; three left swipes advanced page 1 -> 4 (manual_path.json, S001-S004)."}}},
+    {"question_key": "behavior:onboarding:44", "candidates": {
+      "Approved DFD": {"answer": "swipe_left", "swipe_direction": "left", "evidence": "Approved DFD v38 master flow edges #393-#395 'Onboarding 1 -> 2 -> 3 -> 4: Swipe left' (ON_01B.1 is an 'Onboarding Step 1 (Sense)' frame; DFD row #508 Splash (Sense) -> ON_01B.1). Destination frame stays a screen-mapping question."},
+      "Device Navigation Observation": {"answer": "swipe_left", "evidence": "Device walk 2026-12-07 16:28: 'Swipe to continue.' + three left swipes page 1 -> 4 (manual_path.json)."}}},
+    {"question_key": "behavior:onboarding:45", "candidates": {
+      "Approved DFD": {"answer": "swipe_left", "swipe_direction": "left", "evidence": "Approved DFD v38 master flow edges #393-#395 'Onboarding 1 -> 2 -> 3 -> 4: Swipe left' (duplicate frame of ON_01B.1 Onboarding Step 1 (Sense)). Destination frame stays a screen-mapping question."},
+      "Device Navigation Observation": {"answer": "swipe_left", "evidence": "Device walk 2026-12-07 16:28: 'Swipe to continue.' + three left swipes page 1 -> 4 (manual_path.json)."}}},
+    {"question_key": "behavior:onboarding:46", "candidates": {
+      "Approved DFD": {"answer": "swipe_left", "swipe_direction": "left", "evidence": "Approved DFD v38: master edges #393-#395 swipe left; node-exact edge #494 for the same-named frame ON_06C_Onboarding Step 2 (Sense) [5458:34167] 'ON_DRAG_LEFT: Swipe Right-to-Left (Forward)'; register row #538. Destination frame for this duplicate copy stays a screen-mapping question."},
+      "Device Navigation Observation": {"answer": "swipe_left", "evidence": "Device walk 2026-12-07 16:28: page 2 'Swipe to continue.', left swipe advanced (manual_path.json, S002->S003)."}}},
+    {"question_key": "behavior:onboarding:47", "candidates": {
+      "Approved DFD": {"answer": "swipe_left", "swipe_direction": "left", "evidence": "Approved DFD v38: master edges #393-#395 swipe left; node-exact edge #495 for the same-named frame ON_06D_Onboarding Step 3 (Sense) [5458:34168]; register row #539. Destination frame for this duplicate copy stays a screen-mapping question."},
+      "Device Navigation Observation": {"answer": "swipe_left", "evidence": "Device walk 2026-12-07 16:28: page 3 'Swipe to continue.', left swipe advanced to page 4 (manual_path.json, S003->S004)."}}},
+    {"question_key": "behavior:onboarding:48", "candidates": {
+      "Approved DFD": {"answer": "button_tap", "evidence": "Approved DFD v38: node-exact edge #502 for the same-named frame ON_06E_Onboarding Step 4 (Sense) [5458:34169] 'ON_CLICK: Get Started Button (Sense)' -> ON_02A Sign Up Options; name-level rows #540/#545 'Tap Get Started'. Step 4 is the last onboarding page (no further swipe)."},
+      "Device Navigation Observation": {"answer": "button_tap", "evidence": "Device walk 2026-12-07 16:28: page 4 shows 'Get Started!' (no 'Swipe to continue.'); tapping it opened Sign up options (manual_path.json, S004->S005)."}}},
+    {"question_key": "behavior:onboarding:298", "candidates": {
+      "Approved DFD": {"answer": "swipe_left", "swipe_direction": "left", "evidence": "Approved DFD v38 master flow edge #394 'Onboarding 2 -> Onboarding 3: Swipe left' (MS_07C is a modified Onboarding Step 2 design). Destination frame stays a screen-mapping question."},
+      "Device Navigation Observation": {"answer": "swipe_left", "evidence": "Device walk 2026-12-07 16:28: page 2 'Swipe to continue.', left swipe advanced (manual_path.json)."}}},
+    {"question_key": "nav-path:launch-screen", "candidates": {
+      "Approved DFD": {"answer": "22", "to_screen_id": 22, "evidence": "Approved DFD v38 start edge #391 'Clean-state launch -> Splash (Sense)' (is_start) and #392 'Splash (Sense) -> Onboarding 1: Automatic transition'. 'Splash (Sense)' matches 4 Figma frames (22, 41, 42, 43); frame 22 ON_06A_Splash Screen (Sense) [5458:34165] is recommended because DFD node-exact edge #492 (AFTER_TIMEOUT) continues to the node-exact onboarding chain #493-#495. QA must confirm the frame."},
+      "Figma": null,
+      "Device Navigation Observation": null}},
+    {"question_key": "dfd:conflict:16:6:8", "candidates": {
+      "Approved DFD": {"answer": "8", "conflict": true, "evidence": "DFD edge: 'Tap I Already Have an Account' -> ON_03C_Log In with Email (conflicts with Figma)."},
+      "Figma": {"answer": "6", "to_screen_id": 6, "evidence": "Figma prototype: on ON_02A_Sign Up Options (iOS) 'Tap I Already Have an Account' -> ON_03A_Log In Options (iOS) (Android equivalent ON_03B_Log In Options (Android))."},
+      "Device Navigation Observation": {"answer": "Log In Options", "evidence": "Device ZA222RFQ75 2026-12-07 17:08 (app 1.0.4, Android): Sign up options (labels: I already have an account, Sign Up Later, Sign up with Email/Facebook/Google) -> tap content-desc 'I already have an account' -> Log In options (labels: Continue with Email/Facebook/Google, Continue without Logging In, I don't have an account). Screenshots: data/device_evidence/hp-sprocket-sense/20261207-170811/03_BEFORE_signup_options.png, 04_AFTER_tap_I_already_have_an_account.png."},
+      "Developer Locator Document": {"answer": "auth_login_screen", "evidence": "QA_AUTOMATION_IDENTIFIERS 1.md §3.1: auth_signup_link_login 'Log in link' -> Login (auth_login_screen = Log In options; Log In with Email is the separate auth_login_email_screen)."}}}
+  ],
+  "not_in_app": {
+    "label": "not in app (removed by QA decision 2026-12-07)",
+    "decided_by": "qa-lead",
+    "decided_at": "2026-12-07T20:26:00+05:30",
+    "resolution_source": "Manual QA Approval",
+    "statement": "ai has only 6 ai enable now: remove background, remove object, restore photo, enhance photo, fix lighting, upscale photo, image to image. Rest ai is deleted.",
+    "enabled_tools": ["Remove Background", "Remove Object", "Restore Photo", "Enhance Photo", "Fix Lighting", "Upscale Photo", "Image to Image"],
+    "identifiers": {
+      "ai_text_to_image_screen": "AI Text to Image removed from app",
+      "ai_tool_tile_text_to_image": "AI Text to Image removed from app",
+      "ai_prompt_field": "Prompt input of the removed prompt tools (doc owner ai_text_to_image_screen); no kept tool is documented with a prompt",
+      "ai_replace_background_preview_screen": "AI Replace Background removed from app",
+      "ai_tool_tile_replace_background": "AI Replace Background removed from app",
+      "ai_extend_image_screen": "AI Extend Image removed from app",
+      "ai_tool_tile_extend_image": "AI Extend Image removed from app",
+      "ai_generate_object_screen": "AI Generate Object removed from app",
+      "ai_tool_tile_generate_object": "AI Generate Object removed from app",
+      "ai_grab_object_screen": "AI Grab Object removed from app",
+      "ai_tool_tile_grab_object": "AI Grab Object removed from app",
+      "ai_video_frame_picker_screen": "AI Video Frame picker removed from app (not documented as the entry of a kept tool; approved DFD 'Video Frames (video selected; AI disabled)')",
+      "ai_video_frame_picker_btn_confirm": "AI Video Frame picker removed from app"
+    }
+  },
+  "doc_gaps": [
+    {"key": "login-guest-continue", "codes": ["ON_03B*", "ON_03A"], "question": "Log In Options shows 'Continue without Logging In' (device, Android) but the developer document only lists auth_signup_btn_continue_without_login (Sign up options, device label 'Sign Up Later'). What identifier does the Log In guest button use?", "device_evidence": "Device capture S007 / 2026-12-07 17:08 labels on Log In Options."},
+    {"key": "signup-email-back", "codes": ["ON_02C"], "question": "Sign up with Email shows a back button 'Back to Sign Up Options' (device) but the developer document has no auth_signup_* back identifier (login and forgot-password have one). What is its identifier?", "device_evidence": "Device capture S006 labels."},
+    {"key": "onboarding-privacy-link", "codes": ["ON_01E", "ON_06E*"], "question": "Onboarding page 4 shows 'Privacy Policy' / Terms link (device) — which identifier opens auth_privacy_policy_screen?", "device_evidence": "Device capture S004 labels."}
+  ]
+}

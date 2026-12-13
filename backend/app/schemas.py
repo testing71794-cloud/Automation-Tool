@@ -839,6 +839,8 @@ class ElementOut(BaseModel):
     preview_url: str | None = None
     preview_field: str | None = None
     text: str | None = None
+    excluded_from_ui: bool = False
+    exclusion_reason: str | None = None
     created_at: datetime
     updated_at: datetime
 

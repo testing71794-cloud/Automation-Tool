@@ -41,10 +41,9 @@ def get_dfd_state(
     project: Project = Depends(current_project), db: Session = Depends(get_db), user: User = Depends(get_current_user)
 ) -> dict[str, Any]:
     from app.services.ai.config_store import module_availability
-    from app.services.gemini_client import gemini_status
 
     return {
-        **list_dfd_state(db, project.id), "gemini": gemini_status(), "ai": module_availability(db, "dfd_analysis"),
+        **list_dfd_state(db, project.id), "ai": module_availability(db, "dfd_analysis"),
         "can_approve": user_can(db, user, "dfd:approve", project_id=project.id),
         "can_suggest": user_can(db, user, "ai:suggest", project_id=project.id),
     }
@@ -113,6 +112,86 @@ async def post_dfd_upload(
     if auto_run:
         out["pipeline"] = _run_pipeline(db, project, user, v.id, approve=approve_as_source, request_ai=request_ai,
                                         background=background)
+    return out
+
+
+@router.get("/dfd/fetch-url/progress")
+def get_dfd_fetch_url_progress(
+    project: Project = Depends(current_project),
+) -> dict[str, Any]:
+    """Real-time stage-by-stage progress of the active or most recent DFD URL fetch."""
+    from app.services.dfd_figma_fetch import get_dfd_fetch_progress
+
+    return get_dfd_fetch_progress(project.id)
+
+
+@router.post("/dfd/fetch-url")
+def post_dfd_fetch_url(
+    payload: dict[str, Any] = Body(...),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Fetch DFD navigation & QA Clarification Node from a Figma file or node URL."""
+    from app.services.dfd_figma_fetch import fetch_dfd_from_figma_url
+
+    figma_url = str(payload.get("figma_url") or "").strip()
+    document_name = payload.get("document_name")
+    approve_as_source = bool(payload.get("approve_as_source", False))
+    auto_run = bool(payload.get("auto_run", True))
+    request_ai = bool(payload.get("request_ai", True))
+    background = bool(payload.get("background", True))
+
+    if approve_as_source and not user_can(db, user, "dfd:approve", project_id=project.id):
+        raise HTTPException(
+            403,
+            "Approving a DFD as the navigation source requires QA Lead / Administrator (dfd:approve).",
+        )
+    try:
+        res = fetch_dfd_from_figma_url(
+            db,
+            project,
+            figma_url=figma_url,
+            actor=user.email,
+            document_name=str(document_name).strip() if document_name else None,
+        )
+    except DfdValidationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    invalidate_dashboard_cache(project.id)
+    v = res["version"]
+    qa_info = res["qa_clarification_node"]
+    msg = (
+        f"Unchanged Figma DFD — version v{v.version_no} reused (SHA-256 match)."
+        if res["unchanged"]
+        else f"Fetched Figma DFD ({res['edges_found']} edges, {res['screens_found']} screens) as version v{v.version_no}."
+    )
+    if qa_info.get("extracted"):
+        msg += (
+            f" QA Clarification / Gaps & Questions: {qa_info['extracted']} item(s) "
+            f"({qa_info['created']} new, {qa_info.get('naming_corrections', 0)} naming correction(s), "
+            f"{qa_info['updated_from_doc']} resolved, {qa_info['preserved']} preserved)."
+        )
+    out: dict[str, Any] = {
+        "version": serialize_version(v),
+        "unchanged": res["unchanged"],
+        "file_key": res["file_key"],
+        "node_id": res["node_id"],
+        "fetched_node_ids": res.get("fetched_node_ids") or [],
+        "edges_found": res["edges_found"],
+        "screens_found": res["screens_found"],
+        "qa_clarification_node": qa_info,
+        "message": msg,
+    }
+    if auto_run:
+        out["pipeline"] = _run_pipeline(
+            db,
+            project,
+            user,
+            v.id,
+            approve=approve_as_source,
+            request_ai=request_ai,
+            background=background,
+        )
     return out
 
 
@@ -188,12 +267,11 @@ def get_dfd_file(version_id: int, project: Project = Depends(current_project), d
 
 @router.post("/dfd/versions/{version_id}/analyse")
 def post_dfd_analyse(version_id: int, project: Project = Depends(current_project), db: Session = Depends(get_db)) -> dict[str, Any]:
-    """Pre-extraction analysis: chosen method, cache hits and whether Gemini would be needed (no AI call)."""
+    """Pre-extraction analysis: chosen method, cache hits and whether Cursor AI vision would be needed (no AI call)."""
     from sqlalchemy import select
 
     from app.models import DfdVersion
     from app.services.dfd_extraction import _kb_record_for_image
-    from app.services.gemini_client import gemini_status
 
     v = _version_or_404(db, project, version_id)
     deterministic = {"json": "deterministic_json", "drawio": "deterministic_drawio", "svg": "deterministic_svg"}
@@ -216,10 +294,9 @@ def post_dfd_analyse(version_id: int, project: Project = Depends(current_project
             plan.update(method="ai_vision", requires_ai=True)
     from app.services.ai.config_store import module_availability
 
-    plan["gemini"] = gemini_status()
     plan["ai"] = module_availability(db, "dfd_analysis")
     if plan["requires_ai"] and v.file_type == "pdf":
-        plan["ai"]["note"] = "Cursor SDK accepts images only; PDF analysis needs the Gemini fallback."
+        plan["ai"]["note"] = "Cursor SDK accepts PNG/JPG images only; upload an image, SVG, draw.io, or JSON DFD."
     plan["message"] = (
         f"Extraction method: {plan['method']}"
         + (" — AI vision required" + ("" if plan["ai"]["available"] else f" but unavailable: {plan['ai']['reason']}") if plan["requires_ai"] else " — zero AI tokens")
@@ -383,17 +460,17 @@ def get_dfd_metrics(project: Project = Depends(current_project), db: Session = D
 
 
 # ---------------------------------------------------------------------------
-# AI-assisted QA suggestions (Gemini only)
+# AI-assisted QA suggestions (Cursor only)
 # ---------------------------------------------------------------------------
 
 
 @router.get("/ai/status")
 def get_ai_status(project: Project = Depends(current_project), db: Session = Depends(get_db)) -> dict[str, Any]:
-    from app.services.ai.config_store import module_availability
-    from app.services.gemini_client import gemini_status
+    from app.services.ai.config_store import module_availability, public_config
     from app.services.qa_ai_suggestions import ai_usage
 
-    return {**gemini_status(), "usage": ai_usage(db, project.id), "ai": module_availability(db, "qa_suggestions")}
+    pub = public_config(db)
+    return {"provider": "cursor", **pub["cursor"], "usage": ai_usage(db, project.id), "ai": module_availability(db, "qa_suggestions")}
 
 
 @router.get("/ai/suggestions")

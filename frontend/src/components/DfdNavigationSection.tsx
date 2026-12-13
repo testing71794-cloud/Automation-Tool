@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api } from '@/lib/api'
+import { api, type FigmaFetchProgress } from '@/lib/api'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
 import { AiActionButton } from '@/components/AiActionButton'
 import { Button } from '@/components/ui/button'
@@ -449,6 +449,18 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
   const [approveOnUpload, setApproveOnUpload] = useState(false)
   const [requestAi, setRequestAi] = useState(true)
   const [job, setJob] = useState<any | null>(null)
+  const [dfdFigmaUrl, setDfdFigmaUrl] = useState('')
+  const [dfdProgress, setDfdProgress] = useState<(FigmaFetchProgress & { eta_seconds?: number | null }) | null>(null)
+  const dfdPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+
+  const stopDfdPoll = useCallback(() => {
+    if (dfdPollRef.current !== null) {
+      clearInterval(dfdPollRef.current)
+      dfdPollRef.current = null
+    }
+  }, [])
+
+  useEffect(() => () => stopDfdPoll(), [stopDfdPoll])
 
   const versions: DfdVersion[] = useMemo(
     () => (state?.documents || []).flatMap((d: any) => d.versions as DfdVersion[]),
@@ -512,6 +524,108 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
     })
   }
 
+  const fetchDfdFromUrl = async () => {
+    if (busy) return
+    const url = dfdFigmaUrl.trim()
+    if (!url) {
+      setError('Paste a Figma DFD file or node URL before fetching.')
+      return
+    }
+    setBusy('fetch-url')
+    setError(null)
+    setMessage(null)
+    stopDfdPoll()
+    const startedAt = Date.now()
+    setDfdProgress({
+      project_id: 0,
+      status: 'running',
+      stage: 'validating',
+      label: 'Validating Figma DFD URL & universal token…',
+      detail: null,
+      percent: 10,
+      file_key: null,
+      scope_node_id: null,
+      bytes_received: 0,
+      elapsed_ms: 0,
+      eta_seconds: null,
+      updated_at: null,
+    })
+    dfdPollRef.current = setInterval(async () => {
+      try {
+        const snap = await api.dfdFetchProgress()
+        if (snap && snap.status !== 'idle') {
+          setDfdProgress(snap)
+        } else {
+          setDfdProgress((prev) =>
+            prev ? { ...prev, elapsed_ms: Date.now() - startedAt } : prev,
+          )
+        }
+      } catch {
+        // Non-fatal while primary fetch request is active
+      }
+    }, 600)
+
+    try {
+      const r = await api.dfdFetchUrl({
+        figma_url: url,
+        approve_as_source: approveOnUpload,
+        request_ai: requestAi,
+      })
+      stopDfdPoll()
+      const finalSnap = await api.dfdFetchProgress().catch(() => null)
+      setDfdProgress(
+        finalSnap && finalSnap.status === 'completed'
+          ? finalSnap
+          : {
+              project_id: r.version?.project_id ?? 0,
+              status: 'completed',
+              stage: 'completed',
+              label: r.message || 'DFD persisted to database',
+              detail: null,
+              percent: 100,
+              file_key: r.file_key ?? null,
+              scope_node_id: r.node_id ?? null,
+              bytes_received: null,
+              elapsed_ms: Date.now() - startedAt,
+              eta_seconds: 0,
+              updated_at: new Date().toISOString(),
+            },
+      )
+      setSelectedId(r.version.id)
+      if (r.pipeline?.job) setJob(r.pipeline.job)
+      setMessage(
+        `${r.message} Automatic navigation resolution started${approveOnUpload ? ' (approved as navigation source)' : ' (pending approval — nothing will be resolved until approved)'}.`,
+      )
+      await loadState()
+      await loadDetail()
+    } catch (e: unknown) {
+      stopDfdPoll()
+      const errMsg = String((e as Error)?.message || e)
+      const failSnap = await api.dfdFetchProgress().catch(() => null)
+      setDfdProgress(
+        failSnap && failSnap.status === 'failed'
+          ? failSnap
+          : {
+              project_id: 0,
+              status: 'failed',
+              stage: 'failed',
+              label: 'DFD fetch failed',
+              detail: errMsg,
+              percent: 0,
+              file_key: null,
+              scope_node_id: null,
+              bytes_received: null,
+              elapsed_ms: Date.now() - startedAt,
+              eta_seconds: null,
+              updated_at: new Date().toISOString(),
+            },
+      )
+      setError(errMsg)
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const onPipelineDone = useCallback(() => {
     loadState()
     loadDetail()
@@ -535,7 +649,7 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
         title="DFD & Navigation"
         subtitle={
           <>
-            Upload the navigation DFD; deterministic extraction for JSON / draw.io / SVG, AI vision (Cursor primary, Gemini fallback) only for PNG/JPG/PDF.
+            Upload the navigation DFD or fetch from a Figma URL; deterministic extraction for JSON / draw.io / SVG, Cursor AI vision only for PNG/JPG.
             Resolution priority: Figma → approved DFD → requirements → QA answers → KB rules → AI suggestions (QA approval).
             Figma remains the only locator source.
           </>
@@ -560,6 +674,96 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
         <div className="space-y-4">
           {error && <AlertBanner tone="error" message={error} />}
           {message && <AlertBanner tone="success" message={message} />}
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-slate-50/70 px-3 py-2.5 dark:bg-slate-900/30">
+            <Input
+              aria-label="DFD Figma URL"
+              value={dfdFigmaUrl}
+              onChange={(e) => setDfdFigmaUrl(e.target.value)}
+              placeholder="Paste Figma DFD file or node URL (uses universal Figma token)…"
+              className="h-8 min-w-[260px] flex-1 text-xs font-mono"
+              disabled={!!busy}
+            />
+            <Button
+              size="sm"
+              variant="accent"
+              disabled={!!busy || dfdProgress?.status === 'running' || !dfdFigmaUrl.trim()}
+              onClick={fetchDfdFromUrl}
+            >
+              {busy === 'fetch-url' ? 'Fetching DFD…' : 'Fetch DFD'}
+            </Button>
+          </div>
+          {dfdProgress && dfdProgress.status !== 'idle' && (
+            <div
+              className="rounded-lg border border-border bg-slate-50 px-4 py-3 text-xs space-y-2 dark:bg-slate-900/40"
+              data-testid="dfd-fetch-progress"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={dfdProgress.percent}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-medium text-navy-900 dark:text-slate-100">
+                  <span
+                    className={cn(
+                      'inline-block h-2 w-2 rounded-full',
+                      dfdProgress.status === 'running'
+                        ? 'animate-pulse bg-accent'
+                        : dfdProgress.status === 'completed'
+                          ? 'bg-pass'
+                          : 'bg-fail',
+                    )}
+                  />
+                  <span>{dfdProgress.label}</span>
+                  {dfdProgress.scope_node_id ? (
+                    <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-muted border border-border dark:bg-slate-800">
+                      node {dfdProgress.scope_node_id}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-3 font-mono text-[11px] text-muted">
+                  {typeof dfdProgress.bytes_received === 'number' && dfdProgress.bytes_received > 0 ? (
+                    <span>
+                      {dfdProgress.bytes_received >= 1024 * 1024
+                        ? `${(dfdProgress.bytes_received / (1024 * 1024)).toFixed(1)} MB`
+                        : `${Math.max(1, Math.round(dfdProgress.bytes_received / 1024))} KB`}
+                    </span>
+                  ) : null}
+                  <span>{(dfdProgress.elapsed_ms / 1000).toFixed(1)}s</span>
+                  {dfdProgress.status === 'running' && typeof dfdProgress.eta_seconds === 'number' ? (
+                    <span>ETA ~{dfdProgress.eta_seconds}s</span>
+                  ) : null}
+                  <span className="font-semibold text-navy-900 dark:text-slate-100">{dfdProgress.percent}%</span>
+                  {dfdProgress.status !== 'running' ? (
+                    <button
+                      type="button"
+                      className="text-muted hover:text-navy-900 underline"
+                      onClick={() => setDfdProgress(null)}
+                    >
+                      Dismiss
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                <div
+                  className={cn(
+                    'h-full rounded-full transition-all duration-300',
+                    dfdProgress.status === 'completed'
+                      ? 'bg-pass'
+                      : dfdProgress.status === 'failed'
+                        ? 'bg-fail'
+                        : 'bg-accent',
+                  )}
+                  style={{ width: `${Math.max(0, Math.min(100, dfdProgress.percent))}%` }}
+                />
+              </div>
+              {dfdProgress.detail && (
+                <div className={cn('text-[11px]', dfdProgress.status === 'failed' ? 'text-fail' : 'text-muted')}>
+                  {dfdProgress.detail}
+                </div>
+              )}
+            </div>
+          )}
           <div
             onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
             onDragLeave={() => setDragOver(false)}

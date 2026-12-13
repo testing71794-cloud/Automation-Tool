@@ -246,8 +246,6 @@ def sync_qa_clarifications(db: Session, project_id: int) -> dict[str, Any]:
     for item in graph.get("unresolved_connections") or []:
         fid = item.get("id")
         fk = str(item.get("flow_key") or "")
-        if fk:
-            active_unresolved_keys.add(f"nav:unresolved:{fk}")
         from_sid = item.get("from_screen_id")
         to_sid = item.get("to_screen_id")
         from_sc = screens.get(from_sid) if from_sid in screens else None
@@ -262,7 +260,7 @@ def sync_qa_clarifications(db: Session, project_id: int) -> dict[str, Any]:
             for c in (item.get("candidates") or [])
             if str(c).isdigit() and int(c) in screens
         ]
-        human_action = (
+        raw_action = (
             item.get("action_label")
             or (
                 item.get("locator_id")
@@ -270,8 +268,15 @@ def sync_qa_clarifications(db: Session, project_id: int) -> dict[str, Any]:
                 else None
             )
             or item.get("connector_name")
-            or "this user action"
         )
+        has_action_ctx = bool(raw_action and str(raw_action).strip() and str(raw_action).strip().lower() != "this user action")
+        has_screen_ctx = bool(from_sc or to_sc or cand_screens)
+        # Never generate generic unactionable questions without source, destination, action, or connector context.
+        if not has_screen_ctx and not has_action_ctx:
+            continue
+        if fk:
+            active_unresolved_keys.add(f"nav:unresolved:{fk}")
+        human_action = str(raw_action).strip() if has_action_ctx else str(item.get("trigger_type") or "navigation transition")
         kind = str(item.get("kind") or "unresolved")
         direction = item.get("direction")
         is_gesture = (
@@ -350,15 +355,20 @@ def sync_qa_clarifications(db: Session, project_id: int) -> dict[str, Any]:
         if not qk.startswith("nav:unresolved:"):
             continue
         if qrow.status in {"open", "answered"} and qk not in active_unresolved_keys:
+            is_generic = qrow.screen_id is None and "this user action" in (qrow.question or "").lower()
             qrow.status = "dismissed"
             qrow.reason = (
-                "Automatically resolved: covered by an explicit resolved Figma prototype reaction or approved navigation edge."
+                "Dismissed as invalid generic clarification: lacks identifiable source, destination, action, or connector context (unresolved navigation record retained)."
+                if is_generic
+                else "Automatically resolved: covered by an explicit resolved Figma prototype reaction or approved navigation edge."
             )
             _append_history(
                 qrow,
                 "auto_dismissed",
                 "system",
-                "Underlying unresolved navigation flow is now deterministically covered by Figma/QA navigation evidence.",
+                "Invalid generic navigation clarification dismissed; unresolved navigation record retained."
+                if is_generic
+                else "Underlying unresolved navigation flow is now deterministically covered by Figma/QA navigation evidence.",
             )
             updated += 1
 
@@ -382,31 +392,9 @@ def sync_qa_clarifications(db: Session, project_id: int) -> dict[str, Any]:
         )
 
     # 3. Missing identifiers on interactive elements (grouped per screen to avoid noise)
-    missing = discover_missing_locators(db, project_id, platform="android")
-    missing_by_screen: dict[int, list[dict[str, Any]]] = {}
-    for m in missing.get("missing_elements") or []:
-        sid = m.get("screen_id")
-        if sid is not None:
-            missing_by_screen.setdefault(int(sid), []).append(m)
-    figma_locator_screens = figma_locator_screen_ids(db, project_id)
-    for sid, els in missing_by_screen.items():
-        sname = screens[sid].name if sid in screens else f"Screen #{sid}"
-        sample_names = ", ".join(str(e.get("element_name") or e.get("element_key")) for e in els[:5])
-        _upsert(
-            f"locator:missing_screen:{sid}",
-            category="locator",
-            question=f"On '{sname}', {len(els)} element(s) lack TestID/accessibility IDs ({sample_names}). Which elements are testable vs decorative, and what are their app locators?",
-            reason="Figma node IDs cannot be used as verified Appium locators.",
-            screen_id=sid,
-            figma_node_id=screens[sid].figma_node_id if sid in screens else None,
-            evidence={"missing_count": len(els), "elements": els[:10],
-                      **locator_block_evidence(sid in figma_locator_screens)},
-            options=[
-                {"label": "Provide accessibility IDs for testable controls", "value": "provide_locators"},
-                {"label": "Mark remaining unlabelled layers as decorative", "value": "mark_decorative"},
-            ],
-            priority="medium",
-        )
+    # 3. RULE 2: Ordinary missing UI verification locators must NOT generate unnecessary QA questions.
+    # Critical missing action/functional/validation locators still fail closed via script readiness &
+    # validation_oracles. Existing approved locator clarifications are preserved untouched.
 
     # 4. Splash / onboarding behavior questions ONLY when Figma lacks explicit AFTER_TIMEOUT / DRAG evidence
     resolved_edges = graph.get("edges") or []
@@ -464,6 +452,12 @@ def sync_qa_clarifications(db: Session, project_id: int) -> dict[str, Any]:
     if launch_row is not None and not had_launch_question:
         existing_rows[LAUNCH_SCREEN_QUESTION_KEY] = launch_row
         created += 1
+
+    from app.services.validation_oracles import ensure_validation_oracle_clarifications
+
+    val_oracle_res = ensure_validation_oracle_clarifications(db, project_id, platform="android")
+    created += val_oracle_res.get("created_count", 0)
+    updated += val_oracle_res.get("updated_count", 0)
 
     db.commit()
 
@@ -714,6 +708,11 @@ def answer_clarification(
         propagation = {
             "status": "applied",
             "message": "Branch order saved for TC-SEQ-001 — use Test Cases → Apply Sequence to re-sequence the cases.",
+        }
+    elif approve and key.startswith("validation:"):
+        propagation = {
+            "status": "applied",
+            "message": "Validation oracle approved — regenerate impacted scripts or run Validate/Reconcile Validation Oracles to unblock them.",
         }
     elif approve and key.startswith(MAPPING_QUESTION_PREFIX):
         mapping_plan, propagation = _plan_mapping_answer(db, project_id, row, meta)

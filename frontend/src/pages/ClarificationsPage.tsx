@@ -501,7 +501,7 @@ export function ClarificationsPage() {
               title={
                 aiStatus?.ai?.available === false
                   ? aiStatus.ai.reason
-                  : 'Deterministic auto-resolution runs first (0 AI tokens); configured Gemini AI is used only for genuinely ambiguous questions (batched, cached).'
+                  : 'Deterministic auto-resolution runs first (0 AI tokens); Cursor AI is used only for genuinely ambiguous questions (batched, cached).'
               }
             >
               <Sparkles className="h-3.5 w-3.5" />

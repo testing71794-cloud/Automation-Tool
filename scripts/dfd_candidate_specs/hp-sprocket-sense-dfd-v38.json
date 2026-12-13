@@ -1,0 +1,82 @@
+{
+  "project_id": 1,
+  "dfd_version_id": 38,
+  "note": "Agent-picked candidate Figma screens for DFD screen nodes that have no single exact Figma match. Candidates only: mapping status stays 'ambiguous' and QA must confirm one (or 'Not a Figma screen'). Nothing is confirmed or approved by this file.",
+  "picks": [
+    {"mapping_id": 15, "dfd_screen_name": "More / Hamburger Menu", "candidates": [
+      {"screen_id": 455, "confidence": "high", "reason": "Hamburger menu, logged-in state"},
+      {"screen_id": 456, "confidence": "high", "reason": "Hamburger menu, logged-out state"}]},
+    {"mapping_id": 27, "dfd_screen_name": "Feature editor (exact intermediate state varies)", "candidates": [
+      {"screen_id": 36, "confidence": "medium", "reason": "Photo Editor & Print Preview"},
+      {"screen_id": 158, "confidence": "low", "reason": "Edit tip shown inside the editor"}]},
+    {"mapping_id": 29, "dfd_screen_name": "Camera permissions / capture countdown / retake", "candidates": [
+      {"screen_id": 215, "confidence": "high", "reason": "Camera permission required"},
+      {"screen_id": 206, "confidence": "medium", "reason": "Countdown before capture"}]},
+    {"mapping_id": 30, "dfd_screen_name": "Select AI feature / process result edit or save", "candidates": [
+      {"screen_id": 297, "confidence": "medium", "reason": "AI Tools hub (kept tools)"},
+      {"screen_id": 295, "confidence": "low", "reason": "Print Preview with AI entry"}]},
+    {"mapping_id": 31, "dfd_screen_name": "Custom SDK / Edit save or discard", "candidates": [
+      {"screen_id": 150, "confidence": "high", "reason": "Print Preview save pop-up (save or discard)"},
+      {"screen_id": 126, "confidence": "low", "reason": "Pre-Cut save as new photo"}]},
+    {"mapping_id": 33, "dfd_screen_name": "Connection / compatibility prompt", "candidates": [
+      {"screen_id": 421, "confidence": "high", "reason": "Quit connection warning pop-up"},
+      {"screen_id": 443, "confidence": "medium", "reason": "Different printer connected"},
+      {"screen_id": 431, "confidence": "low", "reason": "Printer offline (same Wi-Fi)"}]},
+    {"mapping_id": 35, "dfd_screen_name": "Printer setup charge / power / load paper", "candidates": [
+      {"screen_id": 392, "confidence": "low", "reason": "Bluetooth setup screen; no charge/load screen named in Figma"}]},
+    {"mapping_id": 36, "dfd_screen_name": "Get Connected / Bluetooth permission", "candidates": [
+      {"screen_id": 392, "confidence": "high", "reason": "Bluetooth screen"}]},
+    {"mapping_id": 37, "dfd_screen_name": "Discover printers", "candidates": [
+      {"screen_id": 393, "confidence": "high", "reason": "Printers found"},
+      {"screen_id": 394, "confidence": "medium", "reason": "Printers not found"}]},
+    {"mapping_id": 39, "dfd_screen_name": "No Printers Found", "candidates": [
+      {"screen_id": 394, "confidence": "high", "reason": "Printers not found"},
+      {"screen_id": 228, "confidence": "medium", "reason": "No printers added"}]},
+    {"mapping_id": 40, "dfd_screen_name": "Bluetooth unresponsive alert", "candidates": [
+      {"screen_id": 317, "confidence": "high", "reason": "Sprocket not responding (AD_33)"},
+      {"screen_id": 336, "confidence": "high", "reason": "Sprocket not responding (AD_33A)"},
+      {"screen_id": 392, "confidence": "low", "reason": "Bluetooth screen"}]},
+    {"mapping_id": 41, "dfd_screen_name": "Connection successful / ready", "candidates": [
+      {"screen_id": 395, "confidence": "high", "reason": "Connected"},
+      {"screen_id": 446, "confidence": "medium", "reason": "Switch successful"}]},
+    {"mapping_id": 42, "dfd_screen_name": "Account settings / login / logout / password", "candidates": [
+      {"screen_id": 457, "confidence": "high", "reason": "Account Settings"},
+      {"screen_id": 468, "confidence": "medium", "reason": "API Account Settings"},
+      {"screen_id": 465, "confidence": "medium", "reason": "Log Out pop-up"},
+      {"screen_id": 458, "confidence": "low", "reason": "Change Password"}]},
+    {"mapping_id": 43, "dfd_screen_name": "App Settings / permissions / hints / low data", "candidates": [
+      {"screen_id": 469, "confidence": "high", "reason": "App Settings"},
+      {"screen_id": 471, "confidence": "low", "reason": "Data Collection Settings"}]},
+    {"mapping_id": 44, "dfd_screen_name": "Printer Help / Legal & Privacy", "candidates": [
+      {"screen_id": 470, "confidence": "high", "reason": "Legal & Privacy"},
+      {"screen_id": 241, "confidence": "high", "reason": "Printer Help"},
+      {"screen_id": 243, "confidence": "medium", "reason": "Printer Help (Sprocket Sense)"}]},
+    {"mapping_id": 49, "dfd_screen_name": "Error / disconnected popup", "candidates": [
+      {"screen_id": 163, "confidence": "high", "reason": "Print Queue error state pop-up"},
+      {"screen_id": 162, "confidence": "high", "reason": "Print Queue printer disconnected"},
+      {"screen_id": 226, "confidence": "medium", "reason": "Printer error state"}]},
+    {"mapping_id": 50, "dfd_screen_name": "Home / Printer Settings", "candidates": [
+      {"screen_id": 40, "confidence": "high", "reason": "Home dashboard and printer status"},
+      {"screen_id": 397, "confidence": "high", "reason": "Printer Settings full view"}]},
+    {"mapping_id": 52, "dfd_screen_name": "Update Available popup", "candidates": [
+      {"screen_id": 380, "confidence": "high", "reason": "Firmware Update Available pop-up"},
+      {"screen_id": 377, "confidence": "medium", "reason": "Update Available (printer settings)"},
+      {"screen_id": 227, "confidence": "low", "reason": "Update Available (printer tile)"}]},
+    {"mapping_id": 53, "dfd_screen_name": "Download firmware", "candidates": [
+      {"screen_id": 382, "confidence": "high", "reason": "Downloading Update"},
+      {"screen_id": 379, "confidence": "medium", "reason": "Update Downloading (settings)"}]},
+    {"mapping_id": 54, "dfd_screen_name": "Block or warning state", "candidates": [
+      {"screen_id": 453, "confidence": "high", "reason": "Battery Too Low (required update)"},
+      {"screen_id": 387, "confidence": "medium", "reason": "Update fail - paper empty"},
+      {"screen_id": 454, "confidence": "medium", "reason": "Battery Too Low (optional update)"}]},
+    {"mapping_id": 55, "dfd_screen_name": "Download / installation error", "candidates": [
+      {"screen_id": 385, "confidence": "high", "reason": "Couldn't install (required update)"},
+      {"screen_id": 386, "confidence": "medium", "reason": "Couldn't install (optional update)"},
+      {"screen_id": 388, "confidence": "medium", "reason": "Update fail - printer disconnected"}]},
+    {"mapping_id": 56, "dfd_screen_name": "Install firmware", "candidates": [
+      {"screen_id": 383, "confidence": "high", "reason": "Installing Update"}]},
+    {"mapping_id": 57, "dfd_screen_name": "Reconnect printer / updated status", "candidates": [
+      {"screen_id": 384, "confidence": "high", "reason": "Update Complete"},
+      {"screen_id": 398, "confidence": "medium", "reason": "Printer Status"}]}
+  ]
+}

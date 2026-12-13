@@ -19,12 +19,20 @@ Local-first **Intelligent Mobile Automation Portal** — React/Vite UI (`:5173`)
 ```text
 Figma ingest → screens/elements → figma_extracted locators (repo sync)
             → nav_flows (+ unresolved clarification)
-            → test_cases (nav/functional/ui/additional)
+            → test_cases (TC-GEN-UNIV-001: 1 consolidated UI/screen/platform + nav + independent functional/pos/neg/boundary/edge)
             → generated_scripts (Draft until verified locators)
             → executions → reports
 ```
 
 Locator rule (**Figma defines. Appium verifies. QA clarifies discrepancies.**): All locators originate strictly from Figma ancestry (`services/figma_locator_sync.py`, `POST /api/locators/sync-figma`) preserving exact capitalization/spaces/special characters and full node provenance (`figma_file_key`, `figma_version_id`, `figma_screen_node_id`, `figma_element_node_id`, `figma_element_name`, `provenance_status`). Identical values are allowed across different screens; same-screen duplicates are flagged and raise `qa_clarifications`. Statuses: `figma_extracted` / `verified` / `unverified` / `missing` / `duplicate` / `stale` / `invalid` — Figma IDs are never Appium-verified. `verified` ("Runtime Verified") is set only by verify-only `POST /api/locators/verify` when unique & visible on a device (`match_count == 1`); mismatches never overwrite Figma values and instead log `LocatorEvidence(kind="runtime_mismatch")` + a `qa_clarifications` item surfaced at `GET /api/locators/differences`. `script_readiness.py` enforces `validate_script_figma_provenance()`. Knowledge records sit beside this chain — inform, do not replace runtime evidence.
+
+**Universal Runtime Locator Discovery (`services/runtime_locator_discovery.py`, `GET /api/locators/runtime-discovery/targets`, `POST /api/locators/runtime-discovery/run`):**
+- Complements Figma across all existing and future projects (Android & iOS kept strictly separate) without ever modifying or overwriting authoritative Figma Automation IDs.
+- Reads missing/unverified target-screen & intermediate `NAV-PATH-001` targets from active cases and scripts, skips non-interactive validation/system triggers (`_is_non_interactive_trigger_label`), and caches verified mappings per `(platform, app_version)`.
+- Extracts `resource-id`, `content-desc`, `text`, `hint`/`placeholderValue`, `class`, `clickable`, `enabled`, `displayed`, `bounds`, and parent context from Appium/UiAutomator2 XML.
+- Strict selector priority: `ID` → `ACCESSIBILITY_ID` → `TEXT` / `HINT` (`IOS_PREDICATE` on iOS) → validated compound selector (parent context + class + attribute; **never coordinates or index-based absolute XPath**).
+- Enforces uniqueness (`count == 1`), visibility, confidence (`>= 0.72`), and ambiguity margin (`>= 0.10`). Refuses to interfere with active runs (`device_busy`).
+- Saves discovered alternatives separately (`source='runtime_discovered'`, `provenance_status='runtime_verified_alternative'`, `element_key='{base}__runtime'`), persists the full hierarchy XML snapshot under `data/locator_evidence/<project_id>/<platform>/`, attaches `LocatorEvidence`, refreshes affected scripts, and reports before/after readiness (`readiness_changes[]`). Unresolved items retain `Pending Developer ID Implementation` with exact `missing_attributes`.
 
 **DFD & AI-assisted QA (Schema v12, `api/dfd_routes.py`):**
 

@@ -154,6 +154,7 @@ def collect_independent_adb_artifacts(
     case_id: str,
     failed_step: str | None = None,
     failed_locator: str | None = None,
+    failure_category: str | None = None,
     capabilities: dict[str, Any] | None = None,
     adb_path: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
@@ -171,6 +172,7 @@ def collect_independent_adb_artifacts(
         "case_id": case_id,
         "captured_at": ts,
         "screenshot_path": None,
+        "xml_path": None,
         "logcat_path": None,
         "instrumentation_path": None,
         "metadata_path": None,
@@ -188,6 +190,17 @@ def collect_independent_adb_artifacts(
             artifacts["errors"].append(f"screencap rc={res.returncode}")
     except Exception as exc:
         artifacts["errors"].append(f"screencap error: {exc}")
+
+    # 1b. UI XML hierarchy dump (independent of Appium)
+    xml_file = artifact_dir / f"{prefix}_page_source.xml"
+    try:
+        runner([adb, "-s", udid, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"], capture_output=True, text=True, timeout=10)
+        res = runner([adb, "-s", udid, "exec-out", "cat", "/sdcard/window_dump.xml"], capture_output=True, text=True, timeout=10)
+        if res.returncode == 0 and (res.stdout or "").strip():
+            xml_file.write_text(res.stdout, encoding="utf-8", errors="replace")
+            artifacts["xml_path"] = str(xml_file)
+    except Exception as exc:
+        artifacts["errors"].append(f"xml dump error: {exc}")
 
     # 2. Android logcat (recent 400 lines including crash buffer)
     logcat_file = artifact_dir / f"{prefix}_logcat.txt"
@@ -219,9 +232,11 @@ def collect_independent_adb_artifacts(
         "captured_at": ts,
         "failed_step": failed_step,
         "failed_locator": failed_locator,
+        "failure_category": failure_category,
         "capabilities": redact_capabilities(capabilities),
         "artifacts": {
             "screenshot_path": artifacts["screenshot_path"],
+            "xml_path": artifacts["xml_path"],
             "logcat_path": artifacts["logcat_path"],
             "instrumentation_path": artifacts["instrumentation_path"],
         },

@@ -112,12 +112,10 @@ def cache_key_for(module: str, task: str, payload_json: str, schema: type[BaseMo
 
 
 def cursor_model_chain(provider: CursorProvider, selected: str) -> list[str]:
-    """Selected model first; for "auto" let the server pick, then fall back to listed models on quota."""
-    if selected and selected != config_store.AUTO_MODEL:
-        return [selected]
-    chain = [config_store.AUTO_MODEL]
+    """Prefer selected/Composer 2.5 first, then fall back to other available Cursor-native models on quota/error."""
     now = time.monotonic()
-    cached = _MODEL_CACHE.get("cursor")
+    cache_key = f"cursor:{getattr(provider, 'api_key', '') or ''}:{id(provider) if type(provider).__name__ != 'CursorProvider' else 'real'}"
+    cached = _MODEL_CACHE.get(cache_key)
     ids: list[str]
     if cached and now - cached[0] < _MODEL_CACHE_TTL_S:
         ids = cached[1]
@@ -126,11 +124,19 @@ def cursor_model_chain(provider: CursorProvider, selected: str) -> list[str]:
             ids = [m["id"] for m in provider.list_models()]
         except AiError:
             ids = list(AUTO_FALLBACK_MODELS)
-        _MODEL_CACHE["cursor"] = (now, ids)
+        _MODEL_CACHE[cache_key] = (now, ids)
+
+    chain: list[str] = []
+    if selected and selected != config_store.AUTO_MODEL:
+        chain.append(selected)
+    else:
+        if config_store.PREFERRED_MODEL in ids or not ids:
+            chain.append(config_store.PREFERRED_MODEL)
+        chain.append(config_store.AUTO_MODEL)
     for mid in ids:
         if mid not in chain and mid not in ("auto-smart", "default") and len(chain) < MAX_AUTO_CHAIN:
             chain.append(mid)
-    return chain
+    return chain or [config_store.PREFERRED_MODEL]
 
 
 def _sanitize(msg: str, secrets: Iterable[str]) -> str:
@@ -142,13 +148,10 @@ def _sanitize(msg: str, secrets: Iterable[str]) -> str:
 
 
 def _providers(db: Session) -> tuple[CursorProvider, GeminiProvider | None, list[str]]:
-    """Enforce Gemini-only live portal AI routing (never invoke Cursor SDK during live runtime)."""
-    gemini_key, gemini_src = config_store.provider_key(db, "gemini")
-    cfg = config_store.get_config(db)
-    # Cursor provider disabled in live factory so the portal runs strictly Gemini-only
-    cursor = CursorProvider(None, timeout_s=settings.cursor_timeout_s)
-    gemini = GeminiProvider(gemini_key, key_source=gemini_src) if cfg["gemini_fallback_enabled"] and gemini_key else None
-    return cursor, gemini, [k for k in (gemini_key,) if k]
+    """Enforce Cursor-only live portal AI routing (never fall back to Gemini or other external providers)."""
+    cursor_key, _ = config_store.provider_key(db, "cursor")
+    cursor = CursorProvider(cursor_key, timeout_s=settings.cursor_timeout_s)
+    return cursor, None, [k for k in (cursor_key,) if k]
 
 
 # Test hook: replace provider construction (mock Cursor / Gemini) without touching real SDKs.
@@ -205,10 +208,8 @@ def run_ai_task(
     if cursor.configured():
         for model in cursor_model_chain(cursor, config_store.get_config(db)["cursor_model"]):
             attempts.append((cursor, model))
-    if gemini is not None:
-        attempts.append((gemini, None))
     if not attempts:
-        out.status, out.message = "not_configured", "No AI provider configured."
+        out.status, out.message = "not_configured", "Cursor API key is not configured."
         return out
 
     started = time.monotonic()

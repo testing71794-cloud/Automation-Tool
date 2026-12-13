@@ -1,5 +1,84 @@
 # Validation Results
 
+## Fix Automation Execution Hang & Failure Isolation — 2026-12-11 (Antigravity)
+
+- **Physical device `ZA222RFQ75` (`com.caglobal.hp.sprocket`, Appium `http://127.0.0.1:4723`)**:
+  - `run-9d672be6ee54` (`AUTO-UI-0003` solo): `completed` (`failed`, `assertion`, `50.705s`, screenshot + XML captured; fails on missing APK Automation ID `launch_splash_logo_sense`).
+  - `run-56e07a70bf16` (5-case DFD sequence `AUTO-UI-0003`, `0001`, `0002`, `0004`, `0007`): `completed` (`total=5`, `passed=0`, `failed=5`, `blocked=0`, `skipped=0`, `err=0`, `0` pending; `adapter.log`, screenshots, and XML dumps persisted).
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+
+## Create Script Test Case Selection & Direct Script Conversion — 2026-12-11 (Antigravity)
+
+- **Frontend type-check & production build (`npx tsc --noEmit -p tsconfig.app.json; npm run build`)**: **0 errors** (`built in 4.09s`).
+- **Backend `list_test_cases` on Project 7**: verified `131` cases returned with `has_platform_script` and `blocking_reasons`.
+- **Backend health (`http://127.0.0.1:8000/api/health`)**: `{"status":"ok","app":"Mobile Automation Portal"}`.
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+
+## Dismiss Invalid Generic Clarifications (`QA-1471`–`1477`) & Fix Question Generation — 2026-12-11 (Antigravity)
+
+- **Project 7 (`Test demo New Sprocket Live`, backup `data/backups/portal.db.before_dismiss_1471_1477_20261211_163110.bak`)**:
+  - `auto_resolve_clarifications`: `QA-1471`–`1477` all `status='dismissed'` (`Automatic Audit`, `invalid_generic_clarification`), `history_json` retained, underlying `NavFlow` rows (`8959, 8966, 8967, 8968, 8969, 8971, 8976`) preserved.
+- **Backend tests (`test_nav_path_and_sequence_resolution.py`, `test_dfd_figma_url_and_qa_node.py`, `test_signup_later_qa.py`)**: **8 passed, 0 failed**.
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+
+## Fix NAV-PATH-001 & TC-SEQ-001 for `AUTO-UI-0121`..`AUTO-UI-0127` — 2026-12-11 (Antigravity)
+
+- **Project 7 (`Test demo New Sprocket Live`, backup `data/backups/portal.db.before_nav_0121_0127_20261211_151642.bak`)**:
+  - `reapply_approved_version` on DFD v46 (`accept_suggested=True`): documented edge `1168` (`866 -> 1261`) `approved` (`nav_flow_id=8980`); inferred/dashed edges `1170`, `1204` remain `pending_qa` (`nav_flow_id=None`).
+  - `auto_resolve_clarifications`: `QA-1357`, `QA-1358`, `QA-1368`, `QA-1480` are `approved` (`revalidation_required=None`, `Approved DFD`); `QA-1457` remains `open`.
+  - `AUTO-UI-0121`..`AUTO-UI-0127`: revalidated in place (`total_cases: 131 -> 131`, all 7 remain `draft`, `nav=complete`, `seq=complete`, `nav_blockers=[]`, `seq_blockers=[]`).
+- **Backend tests (`test_nav_path_and_sequence_resolution.py`, `test_dfd_figma_url_and_qa_node.py`, `test_signup_later_qa.py`)**: **7 passed, 0 failed**.
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+
+## Fix `KeyError: 1259` in DFD Automatic Navigation Question Resolution — 2026-12-11 (Antigravity)
+
+- **Project 7 (`Test demo New Sprocket Live`, DFD v46) dry-run**: `run_dfd_pipeline` completed cleanly (`status='completed'`, stages `['validate', 'extract', 'map', 'compare', 'resolve', 'regenerate']`, `0` exceptions).
+- **Backend tests (`pytest backend/tests/test_dfd_figma_url_and_qa_node.py -q`)**: **3 passed, 0 failed** (including `test_dfd_auto_resolve_handles_stale_deleted_screen_id` verifying idempotent re-runs with stale `screen_id=999999`).
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+
+## Permanent Fix for Figma Fetch HTTP 404/500 & Progress Reporting — 2026-12-11 (Antigravity)
+
+- **Backend tests (`test_figma_fetch_errors.py`, `test_universal_figma_token.py`, `test_figma_rate_limit.py`, `test_ingest_project_scoping.py`)**: **17 passed, 0 failed** (verified `nav_error_kb_rule.py` list `path` handling without 500, HTTP `401`/`403`/`404`/`500` structured errors, `percent < 100` on failure, and preservation of prior valid `figma_file_url`/`figma_file_key`).
+- **Frontend build (`npx tsc --noEmit -p tsconfig.app.json; npm run build`)**: **0 errors** (built in 4.63s).
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+
+## DFD Fetch Progress & QA Clarification Resolution — 2026-12-11 (Antigravity)
+
+- **Backend tests (`pytest backend/tests/test_dfd_figma_url_and_qa_node.py -q`)**: **2 passed, 0 failed** (verified real-time DFD fetch progress `100%`/`0s ETA`/failed state, auto-dismissal of 5 invalid/system-keyboard questions, `CR_01A` exact screen code resolution, and duplicate-free re-fetch).
+- **Frontend build (`npx tsc --noEmit -p tsconfig.app.json; npm run build`)**: **0 errors** (built in 4.06s).
+- **Project 7 (`data/portal.db`) QA reprocessing**: `QA-1460`, `QA-1461` preserved (`approved`); `QA-1465`, `1468`, `1469`, `1470` auto-dismissed (`Automatic Audit`); `8` genuinely open (`QA-1457`, `1458`, `1459`, `1462`, `1463`, `1464`, `1466`, `1467`).
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+
+## DFD Visual Geometry, Sibling Gaps & Questions, and HTTP 405 Resolution — 2026-12-11 (Antigravity)
+
+- **Live HTTP 405 check**: Restarted `:8000` backend (`uvicorn app.main:app`); `http://127.0.0.1:8000/api/health` → `200`, `POST http://127.0.0.1:5173/api/dfd/fetch-url` → `401 Authentication required` (HTTP 405 resolved).
+- **Backend regression (`pytest backend/tests/test_dfd_figma_url_and_qa_node.py -q`)**: **1 passed, 0 failed** (mocked Figma REST API against `[ON] Onboarding – User Flow` + `Gaps & questions` structure: 2 fetched nodes `10:1` & `10:90`, 3 visual edges with 2 solid / 1 dashed, 6 open questions + 2 `naming_correction` items, cross-file `screen_code` mapping, duplicate-free re-fetch, and 403 preservation).
+- **Frontend build (`npx tsc --noEmit -p tsconfig.app.json; npm run build`)**: **0 errors**.
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+
+## Cursor-Only AI Provider (Composer 2.5 Preferred) — 2026-12-11 (Antigravity)
+
+- **Backend tests (`backend/tests/test_ai_service.py`)**: **30 passed, 0 failed**.
+  - Verified Cursor-only routing (no Gemini fallback), `composer-2.5` preferred model + automatic Cursor model fallback on quota, `cursor-sdk` isolated text-only agent execution, `Cursor.me()` + `Cursor.models.list()` connection check, Fernet-encrypted credential storage, cache hits, schema & locator-fabrication guards, and quota pause/resume/cancel.
+- **Frontend build (`npx tsc --noEmit -p tsconfig.app.json; npm run build`)**: **0 errors** (built in 2.38s).
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+- **Live Cursor SDK check (`Cursor.me()` + `Cursor.models.list()`, unsandboxed, 0 model tokens)**: Connected (`api_key_name: NITESH`), `58` models listed, `composer_2_5_available: True`. Live `Agent.create()` run was not triggered to preserve user Cursor credits.
+
+## Separate DFD Fetching from URL & QA Clarification Node — 2026-12-11 (Antigravity)
+
+- **Backend tests (`test_dfd_figma_url_and_qa_node.py`, `test_universal_figma_token.py`)**: **3 passed, 0 failed**.
+  - Verified Figma node URL DFD fetch using universal token, DFD version/edge/mapping population, SHA-256 reuse on unchanged re-fetch, `v2` creation on change, QA Clarification Node extraction (Q&A pairs, open questions, notes), preservation of existing approved manual answers, and automatic resolution of matching open `nav:unresolved:*` flows.
+- **Frontend build (`npx tsc --noEmit -p tsconfig.app.json; npm run build`)**: **0 errors** (built in 4.90s).
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+
+## Universal Figma Token Management — 2026-12-11 (Antigravity)
+
+- **Backend tests (`test_universal_figma_token.py`, `test_figma_rate_limit.py`, `test_ingest_project_scoping.py`, `test_projects_and_db_health.py`, `test_clear_module_data.py`)**: **26 passed, 0 failed**.
+  - Verified Fernet encryption in `ai_settings`, reuse across existing and newly created projects, replacement/removal via `PUT /api/figma/config`, survival across `POST /api/projects/{id}/clear-module-data` and `DELETE /api/projects/{id}`, lazy migration from legacy `app_configs`, and mocked `401`/`403`/missing-token errors.
+- **Frontend build (`npx tsc --noEmit -p tsconfig.app.json; npm run build`)**: **0 errors** (built in 4.65s).
+- **Local `data/portal.db` verification**: Backed up to `data/backups/portal_before_universal_figma_token_20261211_124547.db`; verified projects `4`, `7`, `8` all resolve `source=universal`, `masked=••••••••Wtbf`, `ai_settings encrypted: True`.
+- **Protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`)**: **0 lines modified**.
+
 ## Independent Validation & Offline Simulation Fix — 2026-12-10 (Antigravity)
 
 - **Confirmed defects fixed (`0` production DB writes, `0` device runs, `0` live Figma calls):**

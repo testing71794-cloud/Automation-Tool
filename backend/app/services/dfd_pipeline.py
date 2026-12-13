@@ -254,7 +254,14 @@ def start_pipeline_job(project_id: int, version_id: int, **kwargs: Any) -> dict[
             job["status"], job["message"] = "cancelled", f"Cancelled before stage '{exc}'. Completed stages were kept."
         except Exception as exc:  # surfaced to the UI, never swallowed
             db.rollback()
-            job["status"], job["message"] = "failed", f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, KeyError):
+                job["status"] = "failed"
+                job["message"] = (
+                    f"DFD resolution failed due to a missing or stale reference (ID {exc}). "
+                    "Re-run DFD comparison/auto-resolution or verify screen mappings."
+                )
+            else:
+                job["status"], job["message"] = "failed", f"{type(exc).__name__}: {exc}"
         finally:
             job["finished_at"] = _now()
             from app.services.dashboard_cache import invalidate_dashboard_cache

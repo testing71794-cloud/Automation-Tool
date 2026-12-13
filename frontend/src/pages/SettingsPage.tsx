@@ -345,7 +345,7 @@ export function SettingsPage() {
                 <span className="font-mono">{figmaCfg?.figma_file_key || 'Not set'}</span>
               </div>
               <div className="text-muted pt-1">
-                Raw Figma access tokens are stored encrypted/masked in SQLite <code>app_configs</code> and are never exposed in logs or API payloads.
+                Universal Figma access tokens are stored encrypted at the application level (reused across all projects) and are never exposed in logs or API payloads.
               </div>
             </div>
           </SectionCard>

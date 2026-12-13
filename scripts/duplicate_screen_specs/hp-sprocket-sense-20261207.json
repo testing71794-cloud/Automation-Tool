@@ -1,0 +1,14 @@
+[
+  "ON_04A_Forgot Password",
+  "ON_04B_Forgot Password - Entering Password",
+  "ON_04C_Forgot Password Email Input",
+  "ON_05A_Sign Up - Invalid Email",
+  "ON_05B_Sign Up - Email already in use",
+  "ON_05C_Sign Up - Invalid Password",
+  "ON_05D_Sign Up - Error Toast Message",
+  "ON_05E_Sign Up - Verify Email Resend Failure",
+  "ON_05F_Log In - Invalid Email and/or Password",
+  "ON_05G_Log In - Error Toast Message",
+  "ON_05H_Forgot Password Invalid Email",
+  "ON_05I_Invalid Email Format"
+]

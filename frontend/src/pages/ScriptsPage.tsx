@@ -17,7 +17,7 @@ import {
   ShieldAlert,
   Sparkles,
 } from 'lucide-react'
-import { api, withProject } from '@/lib/api'
+import { api, withProject, type TestCase } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -122,10 +122,18 @@ function HighlightedPython({ code }: { code: string }) {
 }
 
 export function ScriptsPage() {
-  const { project } = useProject()
+  const { project, refresh: refreshProjects } = useProject()
   const navigate = useNavigate()
   const [platform, setPlatform] = useState<'android' | 'ios'>('android')
   const [scripts, setScripts] = useState<any[]>([])
+  const [allCases, setAllCases] = useState<TestCase[]>([])
+  const [loadingCases, setLoadingCases] = useState(false)
+  const [caseSearch, setCaseSearch] = useState('')
+  const [caseModuleFilter, setCaseModuleFilter] = useState('')
+  const [caseApprovalFilter, setCaseApprovalFilter] = useState('')
+  const [caseEligibilityFilter, setCaseEligibilityFilter] = useState('')
+  const [casePage, setCasePage] = useState(1)
+  const CASE_PAGE_SIZE = 25
   const [summary, setSummary] = useState<any | null>(null)
   const [selected, setSelected] = useState<any | null>(null)
   const [checkedIds, setCheckedIds] = useState<Set<number>>(new Set())
@@ -138,28 +146,56 @@ export function ScriptsPage() {
   const [module, setModule] = useState('')
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [scriptsLoadState, setScriptsLoadState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [busy, setBusy] = useState(false)
   const [genProgress, setGenProgress] = useState<{ label: string; detail?: string } | null>(null)
   const [validation, setValidation] = useState<any | null>(null)
 
+  const fetchAllProjectCases = async (plat: 'android' | 'ios') => {
+    setLoadingCases(true)
+    try {
+      const collected: TestCase[] = []
+      let page = 1
+      let total = 0
+      do {
+        const res = await api.testCases({ platform: plat, page, page_size: 200 })
+        collected.push(...(res.items || []))
+        total = res.total || 0
+        if (!(res.items || []).length) break
+        page += 1
+      } while (collected.length < total && page <= 50)
+      setAllCases(collected)
+    } finally {
+      setLoadingCases(false)
+    }
+  }
+
   const load = async (plat = platform) => {
     setError(null)
-    const [rows, sum] = await Promise.all([
-      api.scripts({ platform: plat }),
-      api.scriptsSummary().catch(() => null),
-    ])
-    setScripts(rows)
-    setSummary(sum)
-    if (rows.length > 0) {
-      setSelected((prev: any | null) => {
-        const match = prev ? rows.find((r) => r.id === prev.id) : null
-        const next = match || rows[0]
-        setContent(next.content || '')
-        return next
-      })
-    } else {
-      setSelected(null)
-      setContent('')
+    setScriptsLoadState('loading')
+    try {
+      const [rows, sum] = await Promise.all([
+        api.scripts({ platform: plat }),
+        api.scriptsSummary().catch(() => null),
+        fetchAllProjectCases(plat),
+      ])
+      setScripts(rows)
+      setSummary(sum)
+      setScriptsLoadState('ready')
+      if (rows.length > 0) {
+        setSelected((prev: any | null) => {
+          const match = prev ? rows.find((r) => r.id === prev.id) : null
+          const next = match || rows[0]
+          setContent(next.content || '')
+          return next
+        })
+      } else {
+        setSelected(null)
+        setContent('')
+      }
+    } catch (e: unknown) {
+      setScriptsLoadState('error')
+      throw e
     }
   }
 
@@ -172,6 +208,12 @@ export function ScriptsPage() {
     setReadinessFilter('')
     setSearch('')
     setModule('')
+    setCaseSearch('')
+    setCaseModuleFilter('')
+    setCaseApprovalFilter('')
+    setCaseEligibilityFilter('')
+    setCasePage(1)
+    setAllCases([])
     setValidation(null)
     setMessage(null)
     const stored = localStorage.getItem(selectedCasesKey(project?.id))
@@ -193,13 +235,81 @@ export function ScriptsPage() {
     for (const s of scripts) {
       if (s.module) mods.add(String(s.module))
     }
+    for (const c of allCases) {
+      if (c.module) mods.add(String(c.module))
+    }
     return [...mods].sort()
-  }, [scripts])
+  }, [scripts, allCases])
+
+  const isCaseEligible = (tc: TestCase) =>
+    (tc.approval_status || '').toLowerCase() === 'approved' && !tc.is_manual_only
+
+  const selectedCaseIdSet = useMemo(
+    () => new Set(caseIds.split(',').map((s) => s.trim()).filter(Boolean)),
+    [caseIds],
+  )
+
+  const setSelectedCaseIdList = (ids: string[]) => {
+    const unique = [...new Set(ids.map((s) => s.trim()).filter(Boolean))]
+    setCaseIds(unique.join(','))
+    if (project?.id) {
+      localStorage.setItem(selectedCasesKey(project.id), JSON.stringify(unique))
+    }
+  }
+
+  const toggleCaseSelection = (cid: string) => {
+    const next = new Set(selectedCaseIdSet)
+    if (next.has(cid)) next.delete(cid)
+    else next.add(cid)
+    setSelectedCaseIdList([...next])
+  }
+
+  const filteredProjectCases = useMemo(() => {
+    const q = caseSearch.trim().toLowerCase()
+    return allCases.filter((tc) => {
+      if (caseModuleFilter && tc.module !== caseModuleFilter) return false
+      if (caseApprovalFilter && (tc.approval_status || 'draft').toLowerCase() !== caseApprovalFilter) return false
+      const elig = isCaseEligible(tc)
+      if (caseEligibilityFilter === 'eligible' && !elig) return false
+      if (caseEligibilityFilter === 'blocked' && elig && !(tc.blocking_reasons || []).length) return false
+      if (!q) return true
+      return (
+        tc.case_id.toLowerCase().includes(q) ||
+        (tc.title || '').toLowerCase().includes(q) ||
+        (tc.module || '').toLowerCase().includes(q) ||
+        (tc.screen_name || '').toLowerCase().includes(q)
+      )
+    })
+  }, [allCases, caseSearch, caseModuleFilter, caseApprovalFilter, caseEligibilityFilter])
+
+  const allEligibleFilteredIds = useMemo(
+    () => filteredProjectCases.filter(isCaseEligible).map((tc) => tc.case_id),
+    [filteredProjectCases],
+  )
+
+  const caseTotalPages = Math.max(1, Math.ceil(filteredProjectCases.length / CASE_PAGE_SIZE))
+  const safeCasePage = Math.min(casePage, caseTotalPages)
+  const pagedProjectCases = useMemo(
+    () => filteredProjectCases.slice((safeCasePage - 1) * CASE_PAGE_SIZE, safeCasePage * CASE_PAGE_SIZE),
+    [filteredProjectCases, safeCasePage],
+  )
+
+  const selectAllEligibleAcrossPages = () => {
+    if (!allEligibleFilteredIds.length) return
+    const allSelected = allEligibleFilteredIds.every((id) => selectedCaseIdSet.has(id))
+    if (allSelected) {
+      const next = [...selectedCaseIdSet].filter((id) => !allEligibleFilteredIds.includes(id))
+      setSelectedCaseIdList(next)
+    } else {
+      setSelectedCaseIdList([...selectedCaseIdSet, ...allEligibleFilteredIds])
+    }
+  }
 
   const isScriptExecutable = (s: any) =>
     Boolean(s?.syntax_valid) &&
     !s?.manual_only &&
     s?.readiness_status !== 'Blocked' &&
+    s?.readiness_status !== 'No Automated UI Coverage' &&
     (s?.readiness_status === 'Design Ready / Pending Runtime Validation' ||
       s?.readiness_status === 'Ready for Execution' ||
       s?.readiness_status === 'Runtime Verified')
@@ -210,16 +320,18 @@ export function ScriptsPage() {
     let draft = 0
     let pendingDevId = 0
     let blocked = 0
+    let noUiCoverage = 0
     let runtimeVerified = 0
     for (const s of scripts) {
       if (s.readiness_status === 'Runtime Verified') runtimeVerified += 1
       else if (s.readiness_status === 'Ready for Execution') ready += 1
       else if (s.readiness_status === 'Design Ready / Pending Runtime Validation') designReady += 1
+      else if (s.readiness_status === 'No Automated UI Coverage') noUiCoverage += 1
       else if (s.readiness_status === 'Pending Developer ID Implementation') pendingDevId += 1
       else if (s.readiness_status === 'Blocked' || !s.syntax_valid) blocked += 1
       else draft += 1
     }
-    return { total: scripts.length, designReady, ready, draft, pendingDevId, blocked, runtimeVerified }
+    return { total: scripts.length, designReady, ready, draft, pendingDevId, blocked, noUiCoverage, runtimeVerified }
   }, [scripts])
 
   const filteredScripts = useMemo(() => {
@@ -355,14 +467,14 @@ export function ScriptsPage() {
       setGenProgress({ label, detail })
       const rows = await api.generateScripts(body)
       if (rows.length) {
-        const report = await api.scriptValidation({ ids: rows.map((row) => row.id) })
+        const report = await api.scriptValidation({ ids: rows.map((row) => row.id), simulate: false })
         setValidation(report)
         const valid = (report.items || []).filter((item: { syntax_valid: boolean }) => item.syntax_valid).length
         setMessage(`Checked ${report.total} script(s). ${valid} passed static validation.`)
       } else {
         setMessage('No eligible scripts matched the generation request.')
       }
-      await load(platform)
+      await Promise.all([load(platform), refreshProjects()])
       if (rows[0]) {
         setSelected(rows[0])
         setContent(rows[0].content || '')
@@ -528,7 +640,14 @@ export function ScriptsPage() {
             <Button
               size="sm"
               variant={checkedIds.size > 0 ? 'secondary' : 'accent'}
-              disabled={busy || scripts.length === 0}
+              disabled={busy || scriptsLoadState !== 'ready' || scripts.length === 0}
+              title={
+                scriptsLoadState === 'error'
+                  ? 'Scripts failed to load — retry before executing'
+                  : scripts.length === 0
+                    ? 'No generated scripts yet — click Generate All first'
+                    : undefined
+              }
               onClick={() => executeHandoff('all')}
             >
               <Play className="h-3.5 w-3.5" />
@@ -547,18 +666,18 @@ export function ScriptsPage() {
       {message && <AlertBanner tone="info" message={message} />}
 
       {/* Readiness KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
         <KpiCard
           label="Total Scripts"
-          value={counts.total}
-          hint={`${platform.toUpperCase()} Appium Python`}
+          value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.total}
+          hint={scriptsLoadState === 'error' ? 'Load failed — retry' : `${platform.toUpperCase()} Appium Python`}
           icon={<FileCode2 className="h-4 w-4" />}
           onClick={() => setReadinessFilter('')}
           active={readinessFilter === ''}
         />
         <KpiCard
           label="Design Ready"
-          value={counts.designReady}
+          value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.designReady}
           hint="Pending runtime validation (no device needed)"
           tone="accent"
           onClick={() =>
@@ -572,7 +691,7 @@ export function ScriptsPage() {
         />
         <KpiCard
           label="Ready for Execution"
-          value={counts.ready}
+          value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.ready}
           hint="Syntax OK + runtime-verified locators"
           tone="pass"
           onClick={() => setReadinessFilter(readinessFilter === 'Ready for Execution' ? '' : 'Ready for Execution')}
@@ -580,7 +699,7 @@ export function ScriptsPage() {
         />
         <KpiCard
           label="Runtime Verified"
-          value={counts.runtimeVerified}
+          value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.runtimeVerified}
           hint="Passed on physical device"
           tone="pass"
           onClick={() => setReadinessFilter(readinessFilter === 'Runtime Verified' ? '' : 'Runtime Verified')}
@@ -588,7 +707,7 @@ export function ScriptsPage() {
         />
         <KpiCard
           label="Pending Dev ID"
-          value={counts.pendingDevId}
+          value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.pendingDevId}
           hint={counts.draft > 0 ? `${counts.draft} draft · awaiting Figma IDs` : 'Awaiting developer Automation IDs'}
           tone={counts.pendingDevId > 0 ? 'blocked' : 'default'}
           onClick={() =>
@@ -602,11 +721,22 @@ export function ScriptsPage() {
         />
         <KpiCard
           label="Blocked"
-          value={counts.blocked}
+          value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.blocked}
           hint="Missing Figma IDs, path, or syntax error"
           tone={counts.blocked > 0 ? 'fail' : 'default'}
           onClick={() => setReadinessFilter(readinessFilter === 'Blocked' ? '' : 'Blocked')}
           active={readinessFilter === 'Blocked'}
+        />
+        <KpiCard
+          label="No UI Coverage"
+          value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.noUiCoverage}
+          hint="0 locator-supported UI elements"
+          onClick={() =>
+            setReadinessFilter(
+              readinessFilter === 'No Automated UI Coverage' ? '' : 'No Automated UI Coverage',
+            )
+          }
+          active={readinessFilter === 'No Automated UI Coverage'}
         />
       </div>
 
@@ -647,7 +777,11 @@ export function ScriptsPage() {
                 placeholder="e.g. AUTO-UI-0001, AUTO-UI-0002"
               />
             </div>
-            <Button disabled={busy || !caseIds.trim()} onClick={() => generate('selected')}>
+            <Button
+              disabled={busy || !caseIds.trim()}
+              title={!caseIds.trim() ? 'Enter or select at least one case ID' : undefined}
+              onClick={() => generate('selected')}
+            >
               Generate Selected
             </Button>
           </div>
@@ -671,17 +805,238 @@ export function ScriptsPage() {
                 ))}
               </select>
             </div>
-            <Button variant="secondary" disabled={busy || !module} onClick={() => generate('module')}>
+            <Button
+              variant="secondary"
+              disabled={busy || !module}
+              title={!module ? 'Select a specific module to generate module scripts' : undefined}
+              onClick={() => generate('module')}
+            >
               Generate Module
             </Button>
             <Button
               variant="accent"
               disabled={busy || !module}
+              title={!module ? 'Select a specific module to execute module scripts' : undefined}
               onClick={() => executeHandoff('module', { module })}
             >
               <Play className="h-3.5 w-3.5" />
               Execute Module
             </Button>
+          </div>
+        </div>
+
+        {/* Create Script — Test Case Selection across all pages */}
+        <div className="mt-4 pt-4 border-t border-border space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-semibold text-navy-950 dark:text-white">
+                Create Script — Test Case Selection ({filteredProjectCases.length} of {allCases.length} case(s))
+              </h4>
+              <p className="text-[11px] text-muted">
+                All approved, automation-eligible cases are selectable across every page. Blocked cases display exact blocking reasons.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy || loadingCases || allEligibleFilteredIds.length === 0}
+                onClick={selectAllEligibleAcrossPages}
+              >
+                {allEligibleFilteredIds.length > 0 && allEligibleFilteredIds.every((id) => selectedCaseIdSet.has(id))
+                  ? `Deselect All Eligible (${allEligibleFilteredIds.length})`
+                  : `Select All Eligible (${allEligibleFilteredIds.length})`}
+              </Button>
+              {selectedCaseIdSet.size > 0 && (
+                <Button size="sm" variant="ghost" onClick={() => setSelectedCaseIdList([])}>
+                  Clear ({selectedCaseIdSet.size})
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={loadingCases}
+                onClick={() => fetchAllProjectCases(platform)}
+              >
+                <RefreshCw className={cn('h-3.5 w-3.5', loadingCases && 'animate-spin')} />
+                Sync
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+            <Input
+              className="h-8 text-xs"
+              placeholder="Search case ID, title, screen…"
+              value={caseSearch}
+              onChange={(e) => {
+                setCaseSearch(e.target.value)
+                setCasePage(1)
+              }}
+            />
+            <select
+              aria-label="Filter create-script test cases by module"
+              className="h-8 rounded-lg border border-border bg-surface px-2.5 text-xs"
+              value={caseModuleFilter}
+              onChange={(e) => {
+                setCaseModuleFilter(e.target.value)
+                setCasePage(1)
+              }}
+            >
+              <option value="">All modules ({availableModules.length})</option>
+              {availableModules.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Filter create-script test cases by approval"
+              className="h-8 rounded-lg border border-border bg-surface px-2.5 text-xs"
+              value={caseApprovalFilter}
+              onChange={(e) => {
+                setCaseApprovalFilter(e.target.value)
+                setCasePage(1)
+              }}
+            >
+              <option value="">All approvals</option>
+              <option value="approved">Approved</option>
+              <option value="draft">Draft</option>
+              <option value="rejected">Rejected</option>
+            </select>
+            <select
+              aria-label="Filter create-script test cases by eligibility"
+              className="h-8 rounded-lg border border-border bg-surface px-2.5 text-xs"
+              value={caseEligibilityFilter}
+              onChange={(e) => {
+                setCaseEligibilityFilter(e.target.value)
+                setCasePage(1)
+              }}
+            >
+              <option value="">All eligibility</option>
+              <option value="eligible">Eligible (Approved + Automatable)</option>
+              <option value="blocked">Blocked / Ineligible</option>
+            </select>
+          </div>
+
+          <div className="overflow-x-auto rounded-lg border border-border max-h-72 overflow-y-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="sticky top-0 bg-surface-muted/95 backdrop-blur border-b border-border text-[11px] text-muted">
+                <tr>
+                  <th className="py-2 pl-3 pr-2 w-8">Sel</th>
+                  <th className="py-2 pr-3">Case ID</th>
+                  <th className="py-2 pr-3">Title</th>
+                  <th className="py-2 pr-3">Module</th>
+                  <th className="py-2 pr-3">Approval</th>
+                  <th className="py-2 pr-3">Script</th>
+                  <th className="py-2 pr-3">Eligibility / Blocking Reasons</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {loadingCases && pagedProjectCases.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-6 text-center text-muted">
+                      Loading project test cases…
+                    </td>
+                  </tr>
+                ) : pagedProjectCases.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-6 text-center text-muted">
+                      No test cases match these filters.
+                    </td>
+                  </tr>
+                ) : (
+                  pagedProjectCases.map((tc) => {
+                    const eligible = isCaseEligible(tc)
+                    const reasons = tc.blocking_reasons || []
+                    const checked = selectedCaseIdSet.has(tc.case_id)
+                    return (
+                      <tr
+                        key={tc.case_id}
+                        className={cn(
+                          'hover:bg-slate-50/70 dark:hover:bg-slate-900/40',
+                          !eligible && 'opacity-75',
+                        )}
+                      >
+                        <td className="py-2 pl-3 pr-2">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${tc.case_id}`}
+                            disabled={!eligible}
+                            checked={checked}
+                            onChange={() => toggleCaseSelection(tc.case_id)}
+                            title={
+                              eligible
+                                ? `Select ${tc.case_id} for script generation`
+                                : reasons.join('; ') || 'Only approved, automation-eligible cases can be selected'
+                            }
+                          />
+                        </td>
+                        <td className="py-2 pr-3 font-mono font-semibold whitespace-nowrap">{tc.case_id}</td>
+                        <td className="py-2 pr-3 max-w-xs truncate" title={tc.title || ''}>
+                          {tc.title || 'Untitled case'}
+                        </td>
+                        <td className="py-2 pr-3 text-muted whitespace-nowrap">{tc.module || '—'}</td>
+                        <td className="py-2 pr-3 whitespace-nowrap">
+                          <Badge
+                            className={statusBadge(
+                              tc.approval_status === 'approved'
+                                ? 'passed'
+                                : tc.approval_status === 'rejected'
+                                  ? 'failed'
+                                  : 'pending',
+                            )}
+                          >
+                            {tc.approval_status || 'draft'}
+                          </Badge>
+                        </td>
+                        <td className="py-2 pr-3 whitespace-nowrap">
+                          <Badge className={statusBadge(tc.has_platform_script ? 'passed' : 'skipped')}>
+                            {tc.has_platform_script ? 'Scripted' : 'None'}
+                          </Badge>
+                        </td>
+                        <td className="py-2 pr-3 text-[11px]">
+                          {reasons.length > 0 ? (
+                            <span className="text-amber-700 dark:text-amber-300 font-medium">
+                              {reasons.join(' · ')}
+                            </span>
+                          ) : (
+                            <span className="text-emerald-700 dark:text-emerald-300 font-medium">
+                              Eligible for script generation
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    )
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="flex items-center justify-between text-[11px] text-muted">
+            <span>
+              Page {safeCasePage} of {caseTotalPages} · {filteredProjectCases.length} case(s) ·{' '}
+              {selectedCaseIdSet.size} selected
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={safeCasePage <= 1}
+                onClick={() => setCasePage((p) => Math.max(1, p - 1))}
+              >
+                Prev
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={safeCasePage >= caseTotalPages}
+                onClick={() => setCasePage((p) => Math.min(caseTotalPages, p + 1))}
+              >
+                Next
+              </Button>
+            </div>
           </div>
         </div>
       </SectionCard>

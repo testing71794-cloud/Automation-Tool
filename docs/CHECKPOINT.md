@@ -4,6 +4,71 @@
 
 [Project 7 Android developer handoff](PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md) records the three proposed locator mappings and includes a ready-to-send developer note. The eight affected cases remain blocked pending developer confirmation.
 
+## Master Core Logic Upgrade, UI-LOC-001/NAV-PATH-001 Alignment & UI/UX Polish — 2026-12-13 (Antigravity)
+
+- **Core Architecture (`NAVIGATE -> ACT -> VERIFY`, Schema v16):**
+  - Added persistent explicit UI element exclusions (`Element.excluded_from_ui`, `Element.exclusion_reason` in `entities.py`, `schemas.py`, `migrations.py` v16 with backup `portal.pre-figma-pipeline-20261213-131644.db`), `POST /api/elements/{element_id}/exclusion` (`routes.py`, `permissions.py`), preserved across Figma sync (`figma_ingest.py`, `figma_screen_refresh.py`) and enforced in `element_coverage_breakdown()` & `classify_ui_element()`.
+  - Added `ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE = "No Automated UI Coverage"` across `script_readiness.py`, `script_generator.py`, `execution_plan_builder.py`, `script_execution_adapter.py`, `automation_eligibility.py`, `portal_reports.py`, `readiness.py`, `script_validator.py`, and `test_case_export.py` (excludes 0-eligible UI cases from executable suites and Design Ready).
+  - Consolidated `Review Test Cases`, `Improve Test Cases`, and unified `Fix Coverage Gaps` (`POST /api/test-cases/fix-coverage-gaps` + `ai/modules.py` + `ai_routes.py`), enforcing `UI-LOC-001` & `NAV-PATH-001` normalization on AI suggestions (`decide_module_suggestion`), imported suites (`importer.py`), and sibling visual-state form deduplication (`test_generator.py`).
+  - Fixed UI exact-text assertions (`assert_text_equals` on `screen_verification`), prevented empty passing functional/negative scripts (`assertion_count == 0` fails closed), and cleaned ambiguous Figma label removal in `ui_verification_rules.py`.
+  - Synchronized rules in `AGENTS.md`, `.cursor/rules/portal-core.mdc`, `.agents/rules/portal-core.md`, and `knowledge.py`.
+- **Production UI/UX Upgrade:**
+  - Removed duplicate `Fix Coverage Gaps` button in `TestCasesPage.tsx`, replacing both with one unified split-mode workflow (`Deterministic Resolution` + optional `Deterministic + AI Assist`).
+  - Redesigned `TestCasesPage.tsx` toolbar into clear purpose-grouped controls (Primary / Quality / Data & Approval / Separated Destructive `Clear Data`), structured Test Case Detail modal (`Navigation Path`, `Test Actions & Verification`, `Expected Result`, `Not Applicable` TC-SEQ-001 badge on non-UI cases, neutral informational exclusions).
+  - Added `UI Scope` exclusion toggle in `FigmaFlowPage.tsx`, `No UI Coverage` KPI card/badge in `ScriptsPage.tsx` & `utils.ts`, and responsive mobile drawer + ARIA landmarks in `AppShell.tsx`.
+- **Project 7 Reconciliation & Verification (no runtime device execution run):**
+  - Case discrepancy (`238/249 -> 201`) verified from `data/backups/portal.pre-cleanup-retain-p7-20261212_205757.db` (`removed=105`, `added=68`, cleanup/consolidated dedup + `73` accepted `gap_case`s). Final DB inventory: `201` cases (`198 approved`, `3 draft`), `201` Android + `2` iOS scripts (`172` Design Ready, `1` `No Automated UI Coverage` [`AUTO-UI-0027`], remaining failed-closed without behavioral outcome oracles).
+  - Ref A (`AUTO-UI-0018` / `ON_02D`): `45` extracted, `7` eligible, `38` informational exclusions, `0` nav wait-and-verify assertions, `7` target assertions (`assert_text_equals` / `assert_visible` / `assert_enabled`).
+  - Ref C (`AUTO-UI-0087` / `ON_06B`): `onboarding_step_1_description` excluded via `excluded_from_ui=True`; `3` exact target assertions (`progression`, `title`, `swipe_hint`).
+  - Idempotency verified: second `reconcile_project_ui_verification_rules` = `0` changes (`0.14s`); second `fix_coverage_gaps` = `0` inserted (`1.46s`, `"No coverage gaps found. Existing test coverage is up to date."`).
+  - Tests: `pytest` (7 suites) **37/37 passed**; frontend `npx tsc --noEmit`, `npm run lint` (`0` errors), `npm run build` (`vite build`) passed; protected execution engine (`executor.py`, `session.py`, `nav.py`, `devices.py`) **0 diff**.
+
+## Fix `Generate All` `Internal Server Error` (`script_validator.py` + `ScriptsPage.tsx`) — 2026-12-12 (Antigravity)
+
+- **Exact root cause:** Immediately after `POST /api/scripts/generate` finished on `Generate All`, `ScriptsPage.tsx:459` called `api.scriptValidation({ ids: ... })` with `simulate=true` (default). In `backend/app/services/script_validator.py`, `simulate_script_offline()` caught only `pytest.skip.Exception` when checking `is_skipped_script` rows — so `AUTO-UI-0017`'s `AssertionError: Auto-transition 'auto_transition' did not complete within 7.0s` escaped uncaught and crashed `/api/scripts/validation` with HTTP `500 Internal Server Error`.
+- **Fixes:**
+  - `backend/app/services/script_validator.py`: Added `except Exception as exc:` inside the `is_skipped_script` simulation branch to record structured `SIM_SKIP_ERROR` defects instead of crashing the HTTP request.
+  - `frontend/src/pages/ScriptsPage.tsx`: Passed `simulate: false` on the immediate post-generate static check (keeping full `simulate: true` on **Validate Scripts**).
+- **Verification:** `AUTO-UI-0017` offline simulation exits cleanly with zero uncaught exception; frontend `tsc -b && vite build` **0 errors (`4.48s`)**; protected engine **0 diff**.
+
+## Universal Automation-Script Blocker Fixes — 2026-12-12 (Antigravity)
+
+- **Shared backend fixes (`backend/app/services/script_generator.py`, zero Project 7 hardcoding):**
+  - Extended `_is_non_interactive_trigger_label()` with universal state/navigation prose (`All fields filled`, `Form filled`, `Fields entered`, `Navigate`, `User enters`).
+  - Added `_is_form_focus_trigger_label()` + `_resolve_form_focus_input_locator()` to map generic field-focus labels (`Tap form field`, `Tap email field`, etc.) to actual active `_input_` locators.
+  - Upgraded `_find_alt_nav_trigger_locator()` for slash-separated compound triggers with platform-aware filtering (skips iOS-only `Apple` on Android) and sibling pool fallback.
+  - Added verified/active anchor fallback in `NAV-PATH-001` `verify_screen` steps so verified `runtime_discovered` locators (e.g. `ON_02G`) satisfy screen verification.
+  - Added `_domain_prefix_for_screen_locs()` + `_resolve_flow_error_locators()` to resolve `no_validation_error`, `validation_error_displayed`, and `boundary_rejected` across sibling error-state screens sharing the same locator prefix (still fails closed when no matching oracle exists — never invents messages/locators).
+- **Project 7 regeneration (backup `data/backups/portal.pre-script-regen-20261212_214814.db`, `120` affected scripts regenerated, `0` deletions):**
+  - **Before:** `Automatable = 109`, `Partially Automatable = 9`, **`Blocked = 120`** (`50.4%`).
+  - **After:** **`Automatable = 170` (+61)**, **`Partially Automatable = 37` (+28)**, **`Blocked = 31` (-89)**.
+  - Remaining honest `31` blocks: `23` `empty_required_field` (needs approved QA empty-field oracle), `4` `approved_invalid_credential` (recovery screens without credential-error ID), `4` `missing_at_and_domain` (login screens without `invalid_email` ID).
+- **Verification:** `pytest` **17/17 passed** (`test_universal_script_blockers.py`, `test_universal_tc_gen_rules.py`, `test_test_generator.py`, `test_runtime_locator_discovery.py`); protected engine (`executor.py`, `session.py`, `nav.py`, `devices.py`) **0 diff**.
+
+## Fix Last 2 Missing-Locator Entries (`AUTO-UI-0006`, `AUTO-UI-0081`) — 2026-12-12 (Antigravity)
+
+- Updated `backend/app/services/runtime_locator_discovery.py`:
+  1. `_find_authoritative_trigger_matches()`: skips iOS-only `Apple` token inside slash-separated compound triggers on Android (`Google / Facebook / Apple` → `auth_signup_btn_google`, `auth_signup_btn_facebook`).
+  2. `find_missing_locator_targets()`: resolves screen-code anchor targets (e.g. `ON_02G`) when the screen already has verified/approved anchor locators (`ACCESSIBILITY_ID: Privacy Policy`, `XPATH: //android.webkit.WebView`).
+- Live Project 7 check: **`remaining missing: 0`**, open QA clarifications: **`0`**. Protected engine **0 diff**.
+
+## Apply Live Android XML Evidence (`ON_06E` & `ON_02G`) — 2026-12-12 (Antigravity)
+
+- Backup: `data/backups/portal.pre-device-xml-apply-20261212_213501.db`.
+- **`ON_06E`** (`app-source-2026-12-12T15_56_05.033Z.xml`): Re-enabled `Locator #4375` (`onboarding_link_privacy_policy`) as `verification_status='verified'`, `provenance_status='figma_authoritative'` with `LocatorEvidence` (`kind='runtime_discovery'`, `result='verified'`). Note: `onboarding_link_terms` was **not** exposed in the live APK XML.
+- **`ON_02G`** (`app-source-2026-12-12T16_00_50.791Z.xml`): Added runtime-discovered alternatives **without inventing Figma IDs**:
+  - `#4378` `privacy_policy_title__runtime`: `ACCESSIBILITY_ID = 'Privacy Policy'` (`verified`, `runtime_verified_alternative`)
+  - `#4379` `privacy_policy_webview__runtime`: `XPATH = '//android.webkit.WebView'` (`verified`, `runtime_verified_alternative`)
+  - Back button (`ImageView` `[40,174][120,254]`) has no `resource-id` or `content-desc` in APK (needs developer ID).
+- Verification: Project 7 open QA clarifications = **`0`** (`QA-1747` is `approved`); `AUTO-UI-0021` (`ON_06E`) resolved; remaining `1` screen-level missing-anchor entry: `AUTO-UI-0081 | ON_02G`. Protected engine **0 diff**.
+
+## Portal Cleanup — Retain Only Project 7 (`Test demo New Sprocket Live`) — 2026-12-12 (Antigravity)
+
+- **Backup:** `data/backups/portal.pre-cleanup-retain-p7-20261212_205757.db` (`93,675,520` B, `PRAGMA quick_check = ok`).
+- **Deleted:** Projects `4` (`demo-sprocket-sense`) and `8` (`new-sprocket-demo`) via `hard_delete_project(..., delete_files=True)`; `189` non-P7/pytest dirs in `data/figma/`; `49` non-P7 dirs in `data/reports/`; `43` non-P7 dirs in `data/artifacts/`; `9` root temp/junk files (`--counts`, `tmp-preflight.json`, `tmp_*.py`, `tmp_els.txt`); `42` `scripts/_tmp_*.py` scratch scripts.
+- **Preserved 100%:** Project `7` (`Test demo New Sprocket Live`, `BEFORE == AFTER diffs: {}` across every `project_id` table, `25` active `run_id`s, `2` hierarchy modules loaded cleanly) + global KB rules (`31`), `ai_requests` (`5`), `ai_settings` (`9`), `roles` (`5`), `users` (`1`), and uncertain items (`.agents.zip`, `backend/app/services/test_case_preview.py`, `data/dfd/_staging/`, `data/device_evidence/`, `data/imports/`, `data/suite_build/`, `data/portal.db.bak_stale_sync_20261204_131212`).
+- **Verification:** `PRAGMA quick_check = ok`, `PRAGMA foreign_key_check = 0 violations`; remaining projects: `[(7, 'Test demo New Sprocket Live', 'test-demo-new-sprocket-live', 1)]`; backend `pytest` **14/14 passed**; frontend `tsc -b && vite build` **0 errors (`3.62s`)**; protected engine **0 diff**.
+
 ## Debug & Fix Irrelevant QA Clarification Questions (Universal) — 2026-12-12 (Antigravity)
 
 - **Root causes traced (`dfd_navigation.py`, `navigation_resolver.py`, `qa_ai_suggestions.py`):**

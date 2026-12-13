@@ -6,9 +6,10 @@ import {
   FolderTree,
   GitBranch,
   Layers,
+  RefreshCw,
   Smartphone,
 } from 'lucide-react'
-import type { FigmaHierarchyResponse, HierarchyScreenNode } from '@/lib/api'
+import { api, type FigmaHierarchyResponse, type HierarchyScreenNode } from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -21,6 +22,7 @@ type Props = {
   onSelectScreen: (screenId: number) => void
   onToggleScreenCheck: (screenId: number) => void
   onSelectFlowScreens: (screenIds: number[]) => void
+  onScreenRefreshed?: (screenId: number, result: any) => void
 }
 
 export function FigmaHierarchyTree({
@@ -30,10 +32,31 @@ export function FigmaHierarchyTree({
   onSelectScreen,
   onToggleScreenCheck,
   onSelectFlowScreens,
+  onScreenRefreshed,
 }: Props) {
   const [search, setSearch] = useState('')
+  const [refreshingScreenId, setRefreshingScreenId] = useState<number | null>(null)
+  const [refreshMsg, setRefreshMsg] = useState<{ screenId: number; ok: boolean; text: string } | null>(null)
   const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>({})
   const [expandedFlows, setExpandedFlows] = useState<Record<string, boolean>>({})
+
+  const handleRefreshScreen = async (screenId: number) => {
+    setRefreshingScreenId(screenId)
+    setRefreshMsg(null)
+    try {
+      const res = await api.refreshScreenFromFigma(screenId, { platform: 'android' })
+      setRefreshMsg({
+        screenId,
+        ok: Boolean(res.ok),
+        text: res.message || (res.ok ? 'Refreshed from live Figma.' : 'Refresh failed.'),
+      })
+      if (res.ok && onScreenRefreshed) onScreenRefreshed(screenId, res)
+    } catch (e: unknown) {
+      setRefreshMsg({ screenId, ok: false, text: String((e as Error).message || e) })
+    } finally {
+      setRefreshingScreenId(null)
+    }
+  }
 
   useEffect(() => {
     if (!hierarchy) return
@@ -98,6 +121,18 @@ export function FigmaHierarchyTree({
 
   return (
     <div className="rounded-xl border border-border bg-card p-4 space-y-3">
+      {refreshMsg && (
+        <div
+          className={cn(
+            'rounded-md border px-3 py-1.5 text-xs',
+            refreshMsg.ok
+              ? 'border-emerald-200 bg-emerald-50/60 text-emerald-900 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-200'
+              : 'border-red-200 bg-red-50/60 text-red-900 dark:border-red-900/50 dark:bg-red-950/30 dark:text-red-200',
+          )}
+        >
+          {refreshMsg.text}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <FolderTree className="h-4 w-4 text-primary" />
@@ -270,6 +305,18 @@ export function FigmaHierarchyTree({
                                     <span className="text-[11px] text-muted-foreground">
                                       {sc.element_count}e · {sc.locator_count}id
                                     </span>
+                                    <button
+                                      type="button"
+                                      title="Refresh this screen from live Figma"
+                                      disabled={refreshingScreenId === sc.id}
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        handleRefreshScreen(sc.id)
+                                      }}
+                                      className="p-1 rounded hover:bg-muted/60 text-muted-foreground hover:text-primary disabled:opacity-50"
+                                    >
+                                      <RefreshCw className={cn('h-3 w-3', refreshingScreenId === sc.id && 'animate-spin')} />
+                                    </button>
                                   </div>
                                 </div>
                               )

@@ -46,6 +46,76 @@ _PROGRESS_LOCK = threading.Lock()
 _PROGRESS: dict[str, dict[str, Any]] = {}
 _UDID_LOCKS_GUARD = threading.Lock()
 _UDID_LOCKS: dict[str, threading.Lock] = {}
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: dict[str, subprocess.Popen[str]] = {}
+_CANCELLED_RUNS: set[str] = set()
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Force-terminate a running pytest/Appium subprocess and its children."""
+    try:
+        if proc.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        else:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def cancel_active_adapter_run(run_id: str, db: Session | None = None) -> bool:
+    """Immediately mark a run cancelled and terminate any active pytest/Appium subprocess."""
+    with _ACTIVE_PROCS_LOCK:
+        _CANCELLED_RUNS.add(run_id)
+        proc = _ACTIVE_PROCS.get(run_id)
+    killed = False
+    if proc is not None:
+        _kill_process_tree(proc)
+        _append_log(run_id, f"[CANCELLED] Force-stopped active test process (pid={proc.pid})")
+        killed = True
+    # Also ensure DB status transitions immediately even if no subprocess is currently registered
+    if db is not None:
+        ex = db.scalar(select(Execution).where(Execution.run_id == run_id))
+        if ex is not None and ex.status in {"queued", "pending", "running", "cancelling"}:
+            ex.cancel_requested = True
+            ex.status = "cancelled"
+            ex.finished_at = _utcnow()
+            for rem in db.scalars(
+                select(ExecutionResult).where(
+                    ExecutionResult.execution_id == ex.id,
+                    ExecutionResult.status.in_(["pending", "queued", "running"]),
+                )
+            ).all():
+                rem.status = "skipped"
+                rem.message = "Cancelled by user"
+                rem.finished_at = _utcnow()
+            # Reconcile execution summary totals from persisted result rows so every selected case is accounted for.
+            all_rows = list(
+                db.scalars(select(ExecutionResult).where(ExecutionResult.execution_id == ex.id)).all()
+            )
+            if all_rows:
+                ex.passed = sum(1 for row in all_rows if row.status == "passed")
+                ex.failed = sum(1 for row in all_rows if row.status == "failed")
+                ex.blocked = sum(1 for row in all_rows if row.status == "blocked")
+                ex.skipped = sum(1 for row in all_rows if row.status in {"skipped", "aborted", "cancelled"})
+                ex.error_infra = sum(1 for row in all_rows if row.status in {"error", "error_infra"})
+            db.commit()
+    _set_progress(run_id, status="cancelled")
+    return killed
 
 
 @contextmanager
@@ -377,6 +447,30 @@ def validate_script_run_plan(
                 }
             )
             continue
+        if tc and (tc.automation_readiness or "").startswith("superseded|"):
+            blocked.append(
+                {
+                    "script_id": s.id,
+                    "case_id": s.case_id,
+                    "module": tc.module,
+                    "case_title": tc.title,
+                    "sequence_index": tc.sequence_index,
+                    "reason": "Source test case was superseded by TC-GEN-UNIV-001; regenerate before execution",
+                }
+            )
+            continue
+        if (s.syntax_message or "").startswith("stale_superseded:"):
+            blocked.append(
+                {
+                    "script_id": s.id,
+                    "case_id": s.case_id,
+                    "module": tc.module if tc else None,
+                    "case_title": tc.title if tc else None,
+                    "sequence_index": tc.sequence_index if tc else None,
+                    "reason": "Script is semantically outdated (stale_superseded); regenerate before execution",
+                }
+            )
+            continue
         readiness = compute_script_readiness(db, s)
         file_exists = Path(s.file_path).is_file()
         item = {
@@ -393,7 +487,11 @@ def validate_script_run_plan(
         if (
             not file_exists
             or not s.syntax_valid
-            or readiness in {ScriptReadinessStatus.BLOCKED, ScriptReadinessStatus.PENDING_DEVELOPER_ID}
+            or readiness in {
+                ScriptReadinessStatus.BLOCKED,
+                ScriptReadinessStatus.PENDING_DEVELOPER_ID,
+                ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE,
+            }
         ):
             item["reason"] = (
                 "Script file missing on disk"
@@ -402,9 +500,13 @@ def validate_script_run_plan(
                     s.syntax_message
                     if not s.syntax_valid
                     else (
-                        "Pending Developer ID Implementation: Figma Automation ID missing for a navigation trigger or screen anchor"
-                        if readiness == ScriptReadinessStatus.PENDING_DEVELOPER_ID
-                        else "Script readiness is Blocked (unsupported steps or missing locators)"
+                        "No Automated UI Coverage: 0 applicable elements with valid locators (excluded from executable suites)"
+                        if readiness == ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE
+                        else (
+                            "Pending Developer ID Implementation: Figma Automation ID missing for a navigation trigger or screen anchor"
+                            if readiness == ScriptReadinessStatus.PENDING_DEVELOPER_ID
+                            else "Script readiness is Blocked (unsupported steps or missing locators)"
+                        )
                     )
                 )
             )
@@ -626,6 +728,53 @@ def _parse_junit_case(junit_path: Path) -> tuple[str, str | None, str | None, fl
     return "passed", None, "Passed", duration
 
 
+def get_project_skip_splash_verification(db: Session, project_id: int) -> bool:
+    row = db.scalar(
+        select(AppConfig).where(
+            AppConfig.project_id == project_id,
+            AppConfig.key == "SKIP_SPLASH_VERIFICATION",
+        )
+    )
+    if row is None or row.value is None:
+        return False
+    return str(row.value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def set_project_skip_splash_verification(db: Session, project_id: int, enabled: bool) -> dict[str, Any]:
+    project = db.get(Project, project_id)
+    if not project:
+        raise LookupError(f"Project {project_id} not found")
+    row = db.scalar(
+        select(AppConfig).where(
+            AppConfig.project_id == project_id,
+            AppConfig.key == "SKIP_SPLASH_VERIFICATION",
+        )
+    )
+    val = "true" if enabled else "false"
+    if row is None:
+        db.add(AppConfig(project_id=project_id, key="SKIP_SPLASH_VERIFICATION", value=val))
+    else:
+        row.value = val
+    db.commit()
+    synced_files: list[str] = []
+    for plat in ("android", "ios"):
+        plat_dir = settings.scripts_dir / "projects" / project.slug / plat
+        if plat_dir.is_dir():
+            cfg_file = plat_dir / "project_settings.json"
+            existing: dict[str, Any] = {}
+            if cfg_file.is_file():
+                try:
+                    existing = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    if not isinstance(existing, dict):
+                        existing = {}
+                except Exception:
+                    existing = {}
+            existing["SKIP_SPLASH_VERIFICATION"] = bool(enabled)
+            cfg_file.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+            synced_files.append(str(cfg_file))
+    return {"project_id": project_id, "SKIP_SPLASH_VERIFICATION": bool(enabled), "synced_files": synced_files}
+
+
 def _default_pytest_runner(
     script_path: Path,
     junit_path: Path,
@@ -639,6 +788,8 @@ def _default_pytest_runner(
     bundle_id: str | None,
     timeout_s: int = 180,
     preserve_state: bool = False,
+    skip_splash_verification: bool | None = None,
+    log_cb: Callable[[str], None] | None = None,
 ) -> tuple[int, str, str]:
     from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER
     from app.services.clean_state_lifecycle import prepare_clean_app_state
@@ -647,10 +798,12 @@ def _default_pytest_runner(
         raise ValueError("An explicit device UDID is required for execution")
     cmd = [
         sys.executable,
+        "-u",
         "-m",
         "pytest",
         str(script_path),
         "-v",
+        "-s",
         "--tb=short",
         f"--junitxml={junit_path}",
         f"--platform={platform}",
@@ -701,17 +854,70 @@ def _default_pytest_runner(
                 env["MAP_PRE_SESSION_CLEAN_STATE"] = "1"
             else:
                 env["MAP_REUSE_VERIFIED_STATE"] = "1"
-        proc = subprocess.run(
+        env["PYTHONUNBUFFERED"] = "1"
+        if skip_splash_verification is not None:
+            env["SKIP_SPLASH_VERIFICATION"] = "true" if skip_splash_verification else "false"
+        with _ACTIVE_PROCS_LOCK:
+            if run_id in _CANCELLED_RUNS:
+                return -1, "", f"Run {run_id} cancelled before pytest launch"
+        proc = subprocess.Popen(
             cmd,
             cwd=str(script_path.parent.parent),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
             text=True,
-            timeout=timeout_s,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
             env=env,
         )
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS[run_id] = proc
+            if run_id in _CANCELLED_RUNS:
+                _kill_process_tree(proc)
+        out_lines: list[str] = []
+
+        def _drain() -> None:
+            if proc.stdout is None:
+                return
+            for line in iter(proc.stdout.readline, ""):
+                out_lines.append(line)
+                if log_cb is not None:
+                    stripped = line.rstrip("\r\n")
+                    if stripped:
+                        try:
+                            log_cb(stripped)
+                        except Exception:
+                            pass
+
+        reader = threading.Thread(target=_drain, daemon=True)
+        reader.start()
+        deadline = time.monotonic() + timeout_s
+        try:
+            while True:
+                rc_poll = proc.poll()
+                if rc_poll is not None:
+                    rc = rc_poll
+                    break
+                with _ACTIVE_PROCS_LOCK:
+                    is_cancelled = run_id in _CANCELLED_RUNS
+                if is_cancelled:
+                    _kill_process_tree(proc)
+                    reader.join(timeout=2)
+                    return -1, "".join(out_lines), f"Run {run_id} cancelled by user"
+                if time.monotonic() >= deadline:
+                    _kill_process_tree(proc)
+                    reader.join(timeout=3)
+                    return -1, "".join(out_lines), f"Pytest timed out after {timeout_s}s"
+                time.sleep(0.25)
+        finally:
+            with _ACTIVE_PROCS_LOCK:
+                if _ACTIVE_PROCS.get(run_id) is proc:
+                    _ACTIVE_PROCS.pop(run_id, None)
+        reader.join(timeout=3)
     finally:
         GLOBAL_SLOT_MANAGER.release_slot(device_udid, run_id)
-    return proc.returncode, proc.stdout or "", proc.stderr or ""
+    return rc, "".join(out_lines), ""
 
 
 def start_script_adapter_execution(
@@ -855,6 +1061,7 @@ def start_script_adapter_execution(
         current_case=None,
     )
 
+    skip_splash = get_project_skip_splash_verification(db, project_id)
     worker_args = (
         execution.id,
         run_id,
@@ -864,7 +1071,7 @@ def start_script_adapter_execution(
         app_activity,
         app_build_path,
         eff_bundle,
-        runner or partial(_default_pytest_runner, preserve_state=strategy == "preserve_state"),
+        runner or partial(_default_pytest_runner, preserve_state=strategy == "preserve_state", skip_splash_verification=skip_splash),
         runner is None,
         strategy,
     )
@@ -974,37 +1181,52 @@ def _execute_adapter_run(
                 error_infra=error_infra,
             )
 
-            # Inspect whether the supplied runner accepts `preserve_state` kwarg
+            # Inspect whether the supplied runner accepts `preserve_state` / `log_cb` kwargs
             try:
                 _runner_sig = inspect.signature(runner)
-                _runner_accepts_preserve = "preserve_state" in _runner_sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in _runner_sig.parameters.values()
-                )
+                _has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _runner_sig.parameters.values())
+                _runner_accepts_preserve = "preserve_state" in _runner_sig.parameters or _has_varkw
+                _runner_accepts_log_cb = "log_cb" in _runner_sig.parameters or _has_varkw
+                _runner_accepts_run_id = "run_id" in _runner_sig.parameters or _has_varkw
             except (TypeError, ValueError):
                 _runner_accepts_preserve = False
+                _runner_accepts_log_cb = False
+                _runner_accepts_run_id = False
 
             last_screen_id: int | None = None
             last_case_passed = False
 
             for item in plan["executable"]:
                 db.refresh(execution)
-                if execution.cancel_requested:
+                with _ACTIVE_PROCS_LOCK:
+                    is_cancelled_now = bool(execution.cancel_requested) or (run_id in _CANCELLED_RUNS)
+                if is_cancelled_now:
                     cancel_msg = f"[CANCELLED] Run {run_id} cancelled before {item['case_id']}"
                     log_lines.append(cancel_msg)
                     _append_log(run_id, cancel_msg)
+                    for rem_r in results_by_case.values():
+                        if rem_r.status in {"pending", "queued", "running"}:
+                            rem_r.status = "skipped"
+                            rem_r.message = "Cancelled by user"
+                            rem_r.finished_at = _utcnow()
+                    db.commit()
                     break
                 cid = item["case_id"]
-                _set_progress(run_id, current_case=cid)
-                _append_log(run_id, f"[RUNNING] {cid} ({Path(item['file_path']).name})")
                 r = results_by_case.get(cid)
                 if not r:
                     continue
+                r.status = "running"
+                r.started_at = _utcnow()
+                db.commit()
+                _set_progress(run_id, current_case=cid, status="running")
+                run_line = f"[RUNNING] {cid} ({Path(item['file_path']).name})"
+                log_lines.append(run_line)
+                _append_log(run_id, run_line)
                 tc = db.scalar(
                     select(TestCase).where(
                         TestCase.project_id == execution.project_id, TestCase.case_id == cid
                     )
                 )
-                r.started_at = _utcnow()
                 case_dir = run_dir / cid
                 case_dir.mkdir(parents=True, exist_ok=True)
                 junit_path = case_dir / "junit.xml"
@@ -1043,6 +1265,10 @@ def _execute_adapter_run(
                             run_kwargs["preserve_state"] = use_preserve
                         elif _runner_accepts_preserve and use_preserve:
                             run_kwargs["preserve_state"] = True
+                        if _runner_accepts_log_cb:
+                            run_kwargs["log_cb"] = lambda ln, _cid=cid: _append_log(run_id, f"[{_cid}] {ln}")
+                        if _runner_accepts_run_id:
+                            run_kwargs["run_id"] = run_id
                         rc_local, stdout, stderr = runner(Path(item["file_path"]), junit_path, **run_kwargs)
                         (case_dir / f"pytest_attempt_{attempt_idx}.log").write_text(
                             f"EXIT={rc_local}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n",
@@ -1077,13 +1303,18 @@ def _execute_adapter_run(
                                 udid=execution.device_udid,
                                 artifact_dir=case_dir,
                                 case_id=f"case-{r.id}-a{attempt_idx}",
+                                failed_step=cid,
+                                failed_locator=str(attempt_res.get("error") or "")[:300] or None,
                                 failure_category=(attempt_res.get("failure_kind") or "error"),
                             )
-                        except OSError as exc:
+                        except Exception as exc:  # noqa: BLE001
                             return {"errors": [str(exc)]}
                     return {}
 
                 def _recover_attempt(next_attempt: int) -> bool:
+                    with _ACTIVE_PROCS_LOCK:
+                        if run_id in _CANCELLED_RUNS:
+                            return False
                     _append_log(run_id, f"[RECOVERY] {cid}: attempting bounded clean-state recovery #{next_attempt}")
                     if collect_device_artifacts and execution.device_udid:
                         try:
@@ -1099,19 +1330,39 @@ def _execute_adapter_run(
                             return False
                     return True
 
-                recovery = run_with_automatic_recovery(
-                    execute_fn=_exec_attempt,
-                    capture_artifacts_fn=_capture_attempt_artifacts,
-                    recover_device_fn=_recover_attempt,
-                    case_title=(tc.title if tc else cid) or cid,
-                    case_steps=(tc.steps if tc else "") or "",
-                    max_recovery_attempts=2,
-                )
-                last_attempt = recovery["attempts"][-1]
-                dur = round(sum(float(a.get("duration_s") or 0.0) for a in recovery["attempts"]), 3)
-                diagnostics = (recovery.get("artifacts") or [{}])[-1] if recovery.get("artifacts") else {}
-                if isinstance(diagnostics, dict) and diagnostics.get("screenshot_path"):
-                    r.screenshot_path = diagnostics.get("screenshot_path")
+                try:
+                    recovery = run_with_automatic_recovery(
+                        execute_fn=_exec_attempt,
+                        capture_artifacts_fn=_capture_attempt_artifacts,
+                        recover_device_fn=_recover_attempt,
+                        case_title=(tc.title if tc else cid) or cid,
+                        case_steps=(tc.steps if tc else "") or "",
+                        max_recovery_attempts=2,
+                    )
+                    last_attempt = recovery["attempts"][-1]
+                    dur = round(sum(float(a.get("duration_s") or 0.0) for a in recovery["attempts"]), 3)
+                    diagnostics = (recovery.get("artifacts") or [{}])[-1] if recovery.get("artifacts") else {}
+                    if isinstance(diagnostics, dict):
+                        if diagnostics.get("screenshot_path"):
+                            r.screenshot_path = diagnostics.get("screenshot_path")
+                        if diagnostics.get("xml_path"):
+                            r.page_source_path = diagnostics.get("xml_path")
+                except Exception as case_exc:  # noqa: BLE001
+                    diagnostics = _capture_attempt_artifacts(0, {"failure_kind": "infra", "error": str(case_exc)})
+                    if isinstance(diagnostics, dict):
+                        if diagnostics.get("screenshot_path"):
+                            r.screenshot_path = diagnostics.get("screenshot_path")
+                        if diagnostics.get("xml_path"):
+                            r.page_source_path = diagnostics.get("xml_path")
+                    recovery = {
+                        "final_result": "error_infra",
+                        "failure_category": "adapter_exception",
+                        "recovery_attempts": 0,
+                        "attempts": [{"status": "error", "failure_kind": "infra", "error": str(case_exc), "duration_s": 0.0}],
+                        "artifacts": [diagnostics] if diagnostics else [],
+                    }
+                    last_attempt = recovery["attempts"][0]
+                    dur = 0.0
 
                 final_res = recovery["final_result"]
                 if final_res == "passed":
@@ -1200,7 +1451,10 @@ def _execute_adapter_run(
         execution.error_infra = error_infra
         execution.finished_at = _utcnow()
         execution.duration_s = round(time.monotonic() - started, 3)
-        execution.status = "cancelled" if execution.cancel_requested else "completed"
+        with _ACTIVE_PROCS_LOCK:
+            was_cancelled = bool(execution.cancel_requested) or (run_id in _CANCELLED_RUNS)
+            _CANCELLED_RUNS.discard(run_id)
+        execution.status = "cancelled" if was_cancelled else "completed"
         done_msg = f"[{execution.status.upper()}] Completed {completed} case(s): {passed} passed, {failed} failed, {blocked} blocked, {skipped} skipped, {error_infra} infra."
         log_lines.append(done_msg)
         _append_log(run_id, done_msg)
@@ -1225,10 +1479,21 @@ def _execute_adapter_run(
         )
     except Exception as exc:  # noqa: BLE001
         db.rollback()
+        err_line = f"[ERROR] Execution aborted: {exc}"
+        try:
+            _append_log(run_id, err_line)
+        except Exception:
+            pass
         ex = db.get(Execution, execution_id)
         if ex:
             ex.status = "failed"
             ex.finished_at = _utcnow()
+            if ex.log_path:
+                try:
+                    Path(ex.log_path).parent.mkdir(parents=True, exist_ok=True)
+                    Path(ex.log_path).write_text(err_line + "\n", encoding="utf-8")
+                except Exception:
+                    pass
             db.commit()
         _set_progress(run_id, status="failed", error=str(exc))
     finally:
@@ -1395,6 +1660,8 @@ def start_unified_execution(
         if runner is not None:
             preflight_by_device[key] = {"ok": True, "device_udid": tgt, "appium_url": dev_appium, "checks": []}
         else:
+            from app.services.preflight_reconcile import reconcile_preflight_result
+
             pf = preflight(
                 platform=platform,
                 device_udid=tgt,
@@ -1404,6 +1671,7 @@ def start_unified_execution(
                 case_ids=exec_case_ids,
                 locator_ready=plan["executable_count"] > 0,
             )
+            pf = reconcile_preflight_result(pf, platform=platform, appium_url=dev_appium)
             pf_dump = pf.model_dump()
             pf_dump["device_udid"] = tgt
             pf_dump["appium_url"] = dev_appium

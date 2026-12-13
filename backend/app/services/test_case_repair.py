@@ -268,7 +268,7 @@ def _screen_controls_spec(screen: Screen, evidence: dict[str, Any], *, variant: 
             if sample_str
             else f"Verify documented controls on '{sname}' are visible",
         ]
-        expected = [f"All documented interactive controls on '{sname}' are visible and match Figma design evidence"]
+        expected = [f"All applicable locator-supported controls on '{sname}' are visible and match Figma design evidence"]
         test_type = "Screen Verification"
     return {
         "title": title,

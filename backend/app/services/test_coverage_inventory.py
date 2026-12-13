@@ -117,7 +117,22 @@ def _flatten_nav_steps(steps_payload: Any, *, max_items: int = 24) -> list[str]:
             unique.append(line)
     return unique
 
-CATEGORIES = ("navigation", "functional", "ui", "additional")
+CATEGORIES = (
+    "ui",
+    "navigation",
+    "functional",
+    "positive",
+    "negative",
+    "boundary",
+    "edge",
+    "error_handling",
+    "state_transition",
+    "alternate_path",
+    "interruption",
+    "permission",
+    "platform",
+    "additional",
+)
 
 _FUNCTIONAL_TYPES = frozenset(
     {"button", "checkbox", "dropdown", "gesture_region", "input", "link", "list_item", "tab", "toggle", "control", "component"}
@@ -182,28 +197,71 @@ def _roots(edges: list[dict[str, Any]]) -> set[int]:
     return roots if roots else from_ids
 
 
+_ERROR_EDGE_RE = re.compile(
+    r"\b(invalid|error|wrong|fail(?:ed|ure)?|incorrect|bad|expired|denied|mismatch|reject(?:ed)?)\b",
+    re.IGNORECASE,
+)
+_SKIP_EDGE_RE = re.compile(
+    r"\b(skip|sign\s*up\s*later|cancel|dismiss|close|back\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+def _edge_routing_cost(e: dict[str, Any], *, target_id: int) -> int:
+    """Universal Dijkstra cost so launch paths avoid routing through error/skip edges."""
+    if e["to_screen_id"] == target_id:
+        return 1
+    blob = f"{e.get('action') or ''} {e.get('flow_key') or ''}"
+    if _ERROR_EDGE_RE.search(blob):
+        return 1000
+    if _SKIP_EDGE_RE.search(blob):
+        return 100
+    return 1
+
+
 def _shortest_path(
-    edges: list[dict[str, Any]], *, roots: set[int], target_id: int
+    edges: list[dict[str, Any]],
+    *,
+    roots: set[int],
+    target_id: int,
+    allow_error_intermediates: bool = False,
 ) -> list[dict[str, Any]] | None:
+    """Condition-aware shortest path (Dijkstra).
+
+    Hard-excludes error/invalid edges as *intermediate* hops when routing to a non-error
+    target screen so an invalid transition is NEVER used merely because no alternative
+    path exists. Returns None if no valid condition-compliant path exists.
+    """
+    import heapq
+    import itertools
+
     adj: dict[int, list[dict[str, Any]]] = {}
     for e in edges:
         adj.setdefault(e["from_screen_id"], []).append(e)
-    from collections import deque
 
-    queue: deque[tuple[int, list[dict[str, Any]]]] = deque((r, []) for r in sorted(roots))
-    visited: set[int] = set()
-    while queue:
-        node, path = queue.popleft()
-        if node in visited:
+    counter = itertools.count()
+    heap: list[tuple[int, int, int, int, list[dict[str, Any]]]] = []
+    for r in sorted(roots):
+        heapq.heappush(heap, (0, 0, r, next(counter), []))
+    best_cost: dict[int, tuple[int, int]] = {}
+    while heap:
+        cost, hops, node, _seq, path = heapq.heappop(heap)
+        if node in best_cost and best_cost[node] <= (cost, hops):
             continue
-        visited.add(node)
+        best_cost[node] = (cost, hops)
         if node == target_id:
             return path
         for e in adj.get(node, []):
             nxt = e["to_screen_id"]
-            if nxt in visited:
+            ec = _edge_routing_cost(e, target_id=target_id)
+            if not allow_error_intermediates and nxt != target_id and ec >= 1000:
+                # Never traverse error/invalid edges as intermediate hops!
                 continue
-            queue.append((nxt, [*path, e]))
+            nc = cost + ec
+            nh = hops + 1
+            if nxt in best_cost and best_cost[nxt] <= (nc, nh):
+                continue
+            heapq.heappush(heap, (nc, nh, nxt, next(counter), [*path, e]))
     return None
 
 
@@ -279,7 +337,7 @@ def _category_from_case(row: TestCase) -> str | None:
     title = _norm_title(row.title)
     if title.startswith("navigate to") or title.startswith("verify navigation"):
         return "navigation"
-    if title.startswith("verify ui presentation"):
+    if title.startswith("verify ui presentation") or title.startswith("verify consolidated ui elements"):
         return "ui"
     if title.startswith("verify interactive elements") or title.startswith("verify all documented elements"):
         return "functional"

@@ -13,7 +13,7 @@ from app.database import get_db
 from app.models import AiJob, AiRequest, Project, User
 from app.services.ai import config_store
 from app.services.ai.errors import AiError
-from app.services.ai.providers import CursorProvider, GeminiProvider
+from app.services.ai.providers import CursorProvider
 from app.services.dashboard_cache import invalidate_dashboard_cache
 
 router = APIRouter(dependencies=[Depends(enforce_route_auth)])
@@ -46,8 +46,8 @@ def put_ai_credential(provider: str, payload: dict[str, Any] = Body(...), db: Se
 
 @router.delete("/ai/credentials/{provider}")
 def delete_ai_credential(provider: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> dict[str, Any]:
-    if provider not in ("cursor", "gemini"):
-        raise HTTPException(400, "provider must be cursor or gemini")
+    if provider != "cursor":
+        raise HTTPException(400, "Only Cursor is supported as the AI provider.")
     config_store.clear_provider_key(db, provider, user.email)
     return get_ai_config(db)
 
@@ -55,35 +55,29 @@ def delete_ai_credential(provider: str, db: Session = Depends(get_db), user: Use
 @router.post("/ai/test-connection")
 def post_ai_test_connection(payload: dict[str, Any] = Body(default_factory=dict), db: Session = Depends(get_db),
                             user: User = Depends(get_current_user)) -> dict[str, Any]:
-    """Cursor: identity + model catalog (no agent run, no model tokens). Gemini: key presence only."""
+    """Cursor: identity + model catalog (no agent run, no model tokens)."""
     provider = str(payload.get("provider") or "cursor")
-    key, source = config_store.provider_key(db, provider)
-    row = AiRequest(project_id=None, module="settings", task=f"test_connection_{provider}", provider=provider,
+    if provider != "cursor":
+        raise HTTPException(400, "Only Cursor is supported as the AI provider.")
+    key, source = config_store.provider_key(db, "cursor")
+    row = AiRequest(project_id=None, module="settings", task="test_connection_cursor", provider="cursor",
                     status="pending", actor=user.email)
-    if provider == "cursor":
-        try:
-            info = CursorProvider(key).test_connection()
-            row.status = "ok"
-            result = {"ok": True, "provider": "cursor", "key_source": source, "api_key_name": info["api_key_name"],
-                      "models": info["models"], "tokens_consumed": 0,
-                      "message": f"Connected to Cursor ({len(info['models'])} models available to this key)."}
-        except AiError as exc:
-            row.status, row.error_code, row.error_message = "failed", exc.code, str(exc)[:500]
-            result = {"ok": False, "provider": "cursor", "key_source": source, "error_code": exc.code, "message": str(exc)[:500]}
-        except Exception as exc:  # noqa: BLE001 — never surface raw SDK exceptions or the key
-            from app.services.ai.guard import scrub_text
+    try:
+        info = CursorProvider(key).test_connection()
+        row.status = "ok"
+        result = {"ok": True, "provider": "cursor", "key_source": source, "api_key_name": info["api_key_name"],
+                  "models": info["models"], "tokens_consumed": 0,
+                  "message": f"Connected to Cursor ({len(info['models'])} models available to this key)."}
+    except AiError as exc:
+        row.status, row.error_code, row.error_message = "failed", exc.code, str(exc)[:500]
+        result = {"ok": False, "provider": "cursor", "key_source": source, "error_code": exc.code, "message": str(exc)[:500]}
+    except Exception as exc:  # noqa: BLE001 — never surface raw SDK exceptions or the key
+        from app.services.ai.guard import scrub_text
 
-            msg = scrub_text(str(exc).replace(key or "\x00", "<redacted>"), 300)
-            msg = f"Cursor SDK call failed ({type(exc).__name__}): {msg}"
-            row.status, row.error_code, row.error_message = "failed", "provider_error", msg
-            result = {"ok": False, "provider": "cursor", "key_source": source, "error_code": "provider_error", "message": msg}
-    elif provider == "gemini":
-        ok = GeminiProvider(key, source).configured()
-        row.status = "ok" if ok else "failed"
-        result = {"ok": ok, "provider": "gemini", "key_source": source,
-                  "message": "Gemini key present (not validated live, to avoid consuming quota)." if ok else "Gemini key not configured."}
-    else:
-        raise HTTPException(400, "provider must be cursor or gemini")
+        msg = scrub_text(str(exc).replace(key or "\x00", "<redacted>"), 300)
+        msg = f"Cursor SDK call failed ({type(exc).__name__}): {msg}"
+        row.status, row.error_code, row.error_message = "failed", "provider_error", msg
+        result = {"ok": False, "provider": "cursor", "key_source": source, "error_code": "provider_error", "message": msg}
     db.add(row)
     db.commit()
     return result
@@ -92,15 +86,25 @@ def post_ai_test_connection(payload: dict[str, Any] = Body(default_factory=dict)
 @router.get("/ai/models")
 def get_ai_models(db: Session = Depends(get_db)) -> dict[str, Any]:
     key, _ = config_store.provider_key(db, "cursor")
-    auto = {"id": config_store.AUTO_MODEL, "display_name": "Auto — Best Available Model",
-            "description": "Server picks the model; on quota the portal switches to the next listed model."}
+    preferred = {
+        "id": config_store.PREFERRED_MODEL,
+        "display_name": "Composer 2.5 (Preferred)",
+        "description": "Preferred Cursor-native model; automatically falls back to other available Cursor models on limit.",
+    }
+    auto = {
+        "id": config_store.AUTO_MODEL,
+        "display_name": "Auto — Composer 2.5 / Best Available Cursor Model",
+        "description": "Prefers Composer 2.5 when available and switches to the next listed Cursor model on quota.",
+    }
     if not key:
-        return {"source": "unavailable", "models": [auto], "message": "Configure a Cursor API key to list models."}
+        return {"source": "unavailable", "models": [preferred, auto], "message": "Configure a Cursor API key to list models."}
     try:
         models = CursorProvider(key).list_models()
     except AiError as exc:
-        return {"source": "error", "models": [auto], "message": str(exc)[:300]}
-    models = [m for m in models if m["id"] != "auto-smart"]
+        return {"source": "error", "models": [preferred, auto], "message": str(exc)[:300]}
+    models = [m for m in models if m["id"] not in ("auto-smart", "default")]
+    if not any(m["id"] == config_store.PREFERRED_MODEL for m in models):
+        models = [preferred, *models]
     return {"source": "Cursor.models.list()", "models": [auto, *models]}
 
 
@@ -160,9 +164,22 @@ def post_ai_analyse_cancel(payload: dict[str, Any] = Body(...), project: Project
 
 def _run_ai_action(m: Any, action: str, payload: dict[str, Any], project: Project, db: Session, user: User) -> dict[str, Any]:
     try:
-        if action in ("review_test_cases", "improve_test_cases", "fix_coverage_gaps"):
+        if action == "review_test_cases":
             sid = payload.get("screen_id")
             res = m.review_test_cases(db, project.id, screen_id=int(sid) if sid else None, actor=user.email)
+        elif action == "improve_test_cases":
+            sid = payload.get("screen_id")
+            res = m.improve_test_cases(db, project.id, screen_id=int(sid) if sid else None, actor=user.email)
+        elif action == "fix_coverage_gaps":
+            sid = payload.get("screen_id")
+            res = m.fix_coverage_gaps(
+                db,
+                project.id,
+                screen_id=int(sid) if sid else None,
+                use_ai=bool(payload.get("use_ai", True)),
+                platform=str(payload.get("platform") or "android"),
+                actor=user.email,
+            )
         elif action == "validate_script":
             res = m.validate_script(db, project.id, int(payload["script_id"]), actor=user.email)
         elif action == "analyse_failure":

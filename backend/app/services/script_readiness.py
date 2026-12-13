@@ -21,6 +21,7 @@ class ScriptReadinessStatus(str, Enum):
     READY_FOR_EXECUTION = "Ready for Execution"
     RUNTIME_VERIFIED = "Runtime Verified"
     PENDING_DEVELOPER_ID = "Pending Developer ID Implementation"
+    NO_AUTOMATED_UI_COVERAGE = "No Automated UI Coverage"
     # Legacy aliases kept for callers/tests that still reference prior names
     GENERATED = "Draft"
     SYNTAX_VALID = "Draft"
@@ -28,112 +29,90 @@ class ScriptReadinessStatus(str, Enum):
     READY = "Ready for Execution"
 
 
+def _project_readiness_cache(db: Session, project_id: int, platform: str) -> dict:
+    """Session-scoped bulk cache eliminating per-script N+1 SQLite queries (100% live per request)."""
+    key = (int(project_id), str(platform or "android"))
+    store: dict = db.info.setdefault("_script_readiness_bulk_cache", {})
+    cached = store.get(key)
+    if cached is not None:
+        return cached
+    tc_map = {
+        tc.case_id: tc
+        for tc in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all()
+    }
+    locs = list(
+        db.scalars(
+            select(Locator).where(Locator.project_id == project_id, Locator.platform == platform)
+        ).all()
+    )
+    locs_by_case: dict[str, list[Locator]] = {}
+    locs_by_screen: dict[int, list[Locator]] = {}
+    for l in locs:
+        if l.case_id:
+            locs_by_case.setdefault(l.case_id, []).append(l)
+        if l.screen_id is not None:
+            locs_by_screen.setdefault(l.screen_id, []).append(l)
+    cached = {
+        "tc_map": tc_map,
+        "locs": locs,
+        "locs_by_case": locs_by_case,
+        "locs_by_screen": locs_by_screen,
+        "design_rows_by_case": {},
+        "runtime_issues_by_case": {},
+    }
+    store[key] = cached
+    return cached
+
+
 def _locator_requirement_met(
     db: Session, project_id: int, case_id: str, platform: str
 ) -> tuple[bool, bool]:
     """Return (requirement_met, not_applicable). Only verified/imported count as execution-ready."""
-    tc = db.scalar(
-        select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id)
-    )
+    cache = _project_readiness_cache(db, project_id, platform)
+    tc = cache["tc_map"].get(case_id)
     if tc and _is_manual_only(tc.automation_tag, tc.automation_readiness):
         return True, True
     readiness = (tc.automation_readiness or "").lower() if tc else ""
     if "hardware" in readiness:
         return True, True
-    verified = db.scalar(
-        select(Locator.id)
-        .where(
-            Locator.project_id == project_id,
-            Locator.case_id == case_id,
-            Locator.platform == platform,
-            Locator.verification_status == "verified",
-        )
-        .limit(1)
-    )
-    if verified:
+    case_locs = cache["locs_by_case"].get(case_id, [])
+    if any(l.verification_status == "verified" for l in case_locs):
         return True, False
-    imported = db.scalar(
-        select(Locator.id)
-        .where(
-            Locator.project_id == project_id,
-            Locator.case_id == case_id,
-            Locator.platform == platform,
-            Locator.verification_status == "imported",
-        )
-        .limit(1)
-    )
-    if imported:
+    if any(l.verification_status == "imported" for l in case_locs):
         return True, False
     from app.services.device_capture import PROV_APPROVED, SOURCE as DEVICE_SOURCE, STATUS_APPROVED
 
-    device_approved = db.scalar(
-        select(Locator.id)
-        .where(
-            Locator.project_id == project_id,
-            Locator.case_id == case_id,
-            Locator.platform == platform,
-            Locator.source == DEVICE_SOURCE,
-            Locator.provenance_status == PROV_APPROVED,
-            Locator.verification_status == STATUS_APPROVED,
-        )
-        .limit(1)
-    )
-    if device_approved:
+    if any(
+        l.source == DEVICE_SOURCE and l.provenance_status == PROV_APPROVED and l.verification_status == STATUS_APPROVED
+        for l in case_locs
+    ):
         return True, False
     from app.services.developer_locators import PROV as DEV_PROV, SOURCE as DEV_SOURCE, STATUS as DEV_STATUS
 
-    dev_filters = [Locator.case_id == case_id]
-    if tc and tc.screen_id:
-        dev_filters.append(Locator.screen_id == tc.screen_id)
-    developer = db.scalar(
-        select(Locator.id)
-        .where(
-            Locator.project_id == project_id,
-            Locator.platform == platform,
-            Locator.source == DEV_SOURCE,
-            Locator.provenance_status == DEV_PROV,
-            Locator.verification_status == DEV_STATUS,
-            or_(*dev_filters),
-        )
-        .limit(1)
-    )
-    if developer:
+    if any(
+        l.source == DEV_SOURCE and l.provenance_status == DEV_PROV and l.verification_status == DEV_STATUS
+        for l in case_locs
+    ):
         return True, False
+    if tc and tc.screen_id is not None:
+        if any(
+            l.source == DEV_SOURCE and l.provenance_status == DEV_PROV and l.verification_status == DEV_STATUS
+            for l in cache["locs_by_screen"].get(tc.screen_id, [])
+        ):
+            return True, False
     return False, False
 
 
 def _has_figma_or_unverified_locators(
     db: Session, project_id: int, case_id: str, platform: str
 ) -> bool:
-    tc = db.scalar(
-        select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id)
-    )
-    if tc and tc.screen_id:
-        row = db.scalar(
-            select(Locator.id)
-            .where(
-                Locator.project_id == project_id,
-                Locator.platform == platform,
-                Locator.screen_id == tc.screen_id,
-                Locator.verification_status.in_(
-                    ("figma_extracted", "unverified", "duplicate", "discovered")
-                ),
-            )
-            .limit(1)
-        )
-        if row:
+    cache = _project_readiness_cache(db, project_id, platform)
+    tc = cache["tc_map"].get(case_id)
+    _statuses = {"figma_extracted", "unverified", "duplicate", "discovered"}
+    if tc and tc.screen_id is not None:
+        if any(l.verification_status in _statuses for l in cache["locs_by_screen"].get(tc.screen_id, [])):
             return True
-    row = db.scalar(
-        select(Locator.id)
-        .where(
-            Locator.project_id == project_id,
-            Locator.case_id == case_id,
-            Locator.platform == platform,
-            Locator.verification_status.in_(("figma_extracted", "unverified", "duplicate")),
-        )
-        .limit(1)
-    )
-    return row is not None
+    return any(l.verification_status in _statuses for l in cache["locs_by_case"].get(case_id, []))
 
 
 def _runtime_verified(db: Session, project_id: int, case_id: str, platform: str, generated_at=None) -> bool:
@@ -200,11 +179,8 @@ def compute_script_readiness(
         validate_sequence_case as _validate_seq_case,
     )
 
-    case = db.scalar(
-        select(TestCase).where(
-            TestCase.project_id == script.project_id, TestCase.case_id == script.case_id
-        )
-    )
+    bulk_cache = _project_readiness_cache(db, script.project_id, script.platform)
+    case = bulk_cache["tc_map"].get(script.case_id)
     if case is None:
         return ScriptReadinessStatus.BLOCKED
 
@@ -235,6 +211,12 @@ def compute_script_readiness(
         # Script predates TC-SEQ-001 element verification; regenerate before it can be execution-ready.
         return ScriptReadinessStatus.BLOCKED
 
+    if isinstance(sem, dict) and sem.get("coverage_status") == "no_automated_ui_coverage":
+        reasons = [str(r) for r in (sem.get("blocked_reasons") or [])]
+        non_cov = [r for r in reasons if "No automated UI verification coverage" not in r]
+        if not non_cov:
+            return ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE
+
     if script.syntax_valid and _developer_id_only_block(script):
         return ScriptReadinessStatus.PENDING_DEVELOPER_ID
     if not script.syntax_valid or _semantic_blocked(script):
@@ -253,16 +235,25 @@ def compute_script_readiness(
             req = required_keys(td)
             if req:
                 # Design-time check: every required locator key must exist in authoritative Figma/dev locators
-                design_rows = _locators_for_case(
-                    db, script.project_id, script.case_id, script.platform, allow_figma_extracted=True
-                )
+                dr_cache = bulk_cache["design_rows_by_case"]
+                if script.case_id not in dr_cache:
+                    dr_cache[script.case_id] = _locators_for_case(
+                        db, script.project_id, script.case_id, script.platform, allow_figma_extracted=True
+                    )
+                design_rows = dr_cache[script.case_id]
                 design_keys = {r.element_key for r in design_rows if r.element_key} | {
                     r.value for r in design_rows if r.value
                 }
                 if any(k not in design_keys for k in req):
                     return ScriptReadinessStatus.BLOCKED
 
-    runtime_issues = structured_runtime_issues(db, case, script.platform) if case is not None else []
+    if case is not None:
+        ri_cache = bulk_cache["runtime_issues_by_case"]
+        if script.case_id not in ri_cache:
+            ri_cache[script.case_id] = structured_runtime_issues(db, case, script.platform)
+        runtime_issues = ri_cache[script.case_id]
+    else:
+        runtime_issues = []
     if not runtime_issues:
         if _runtime_verified(db, script.project_id, script.case_id, script.platform, script.generated_at):
             return ScriptReadinessStatus.RUNTIME_VERIFIED

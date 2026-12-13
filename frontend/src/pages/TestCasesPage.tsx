@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
-import { AiActionButton } from '@/components/AiActionButton'
+import { AiActionButton, AiResultDialog } from '@/components/AiActionButton'
 import { GenerationProgressBanner } from '@/components/GenerationProgressBanner'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Download,
+  FileCode2,
   FileSpreadsheet,
   Filter,
   ListChecks,
@@ -23,7 +25,7 @@ import {
   ShieldCheck,
   Clock,
 } from 'lucide-react'
-import { api, withProject, type CaseSequenceStatus, type TestCase, type TestCasesSummary } from '@/lib/api'
+import { api, withProject, type AiActionResult, type CaseSequenceStatus, type TestCase, type TestCasesSummary } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
@@ -51,9 +53,11 @@ export function TestCasesPage() {
   const [busy, setBusy] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [genProgress, setGenProgress] = useState<{ label: string; detail?: string } | null>(null)
+  const [gapMenuOpen, setGapMenuOpen] = useState(false)
+  const [gapAiResult, setGapAiResult] = useState<AiActionResult | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [rejections, setRejections] = useState<{ case_id: string; reasons: string[] }[]>([])
+  const [rejections, setRejections] = useState<{ case_id: string; reasons: string[]; rule?: string; reason_category?: string; blocking_clarification_ids?: number[] }[]>([])
   const [loadingCases, setLoadingCases] = useState(true)
   const prevProjectIdRef = useRef<number | undefined>(undefined)
   const loadSeqRef = useRef(0)
@@ -359,7 +363,7 @@ export function TestCasesPage() {
       const result = await api.generateTestCases({
         dry_run: false,
         screen_ids: saved.screenIds.length ? saved.screenIds : undefined,
-        categories: ['navigation', 'functional', 'ui', 'additional'],
+        categories: ['navigation', 'functional', 'ui'],
       })
       setMessage(result.message)
       await load()
@@ -372,21 +376,25 @@ export function TestCasesPage() {
     }
   }
 
-  const onFixGaps = async () => {
+  const onFixGaps = async (useAi = false) => {
+    setGapMenuOpen(false)
     setGenerating(true)
     setGenProgress({
-      label: 'Generating missing test cases (Fix Gaps)…',
-      detail: 'Detecting uncovered screens, elements, and navigation branches',
+      label: useAi ? 'Fixing coverage gaps (deterministic + AI assist)…' : 'Fixing coverage gaps…',
+      detail: 'Analyzing eligible locators, DFD/Figma coverage, and normalizing rules',
     })
     setMessage(null)
     setError(null)
     try {
-      const result = await api.generateTestCases({
-        dry_run: false,
-        fix_gaps_only: true,
-        categories: ['navigation', 'functional', 'ui', 'additional'],
+      const result = await api.fixCoverageGaps({
+        ...aiScope,
+        use_ai: useAi,
+        platform: execPlatform,
       })
       setMessage(result.message)
+      if (result.suggestions?.length) {
+        setGapAiResult(result)
+      }
       await load()
       await refreshProjects()
     } catch (e: unknown) {
@@ -409,7 +417,7 @@ export function TestCasesPage() {
       const rejected = res.nav_path_rejected ?? []
       if (res.updated === 0 && rejected.length === 0) setError(res.message)
       else setMessage(res.message)
-      setRejections(rejected.map((r) => ({ case_id: r.case_id, reasons: r.reasons })))
+      setRejections(rejected.map((r) => ({ case_id: r.case_id, reasons: r.reasons, rule: (r as any).rule, reason_category: (r as any).reason_category, blocking_clarification_ids: (r as any).blocking_clarification_ids })))
       if (!approveAll) setSelected(new Set(rejected.map((r) => r.case_id)))
       await load()
       await refreshProjects()
@@ -478,6 +486,154 @@ export function TestCasesPage() {
   const toggleAll = () => {
     if (selected.size === visibleItems.length && visibleItems.length > 0) setSelected(new Set())
     else setSelected(new Set(visibleItems.map((i) => i.case_id)))
+  }
+
+  const isEligibleForScript = (tc: TestCase) =>
+    (tc.approval_status || '').toLowerCase() === 'approved' && !tc.is_manual_only
+
+  const eligibleSelectedIds = useMemo(() => {
+    const byId = new Map(visibleItems.map((i) => [i.case_id, i]))
+    return [...selected].filter((id) => {
+      const row = byId.get(id)
+      return row ? isEligibleForScript(row) : true
+    })
+  }, [selected, visibleItems])
+
+  const fetchAllApprovedEligibleCases = async (): Promise<TestCase[]> => {
+    const collected: TestCase[] = []
+    let p = 1
+    let tot = 0
+    do {
+      const res = await api.testCases({
+        platform: execPlatform,
+        approval_status: 'approved',
+        automation_eligible: true,
+        page: p,
+        page_size: 200,
+      })
+      collected.push(...(res.items || []))
+      tot = res.total || 0
+      if (!(res.items || []).length) break
+      p += 1
+    } while (collected.length < tot && p <= 50)
+    return collected
+  }
+
+  const selectAllEligibleAcrossPages = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const eligible = await fetchAllApprovedEligibleCases()
+      setSelected(new Set(eligible.map((c) => c.case_id)))
+      setMessage(`Selected ${eligible.length} approved, automation-eligible test case(s) across all pages.`)
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const convertCasesToScripts = async (scope: 'selected' | 'all', explicitIds?: string[]) => {
+    if (!project) return
+    setBusy(true)
+    setGenerating(true)
+    setError(null)
+    setMessage(null)
+    try {
+      let targetCases: TestCase[] = []
+      if (scope === 'all') {
+        targetCases = await fetchAllApprovedEligibleCases()
+      } else {
+        const rawIds = explicitIds || [...selected]
+        if (!rawIds.length) {
+          setError('Select at least one approved, automation-eligible test case to convert.')
+          return
+        }
+        const visibleMap = new Map(visibleItems.map((i) => [i.case_id, i]))
+        const missingFromPage = rawIds.filter((id) => !visibleMap.has(id))
+        if (missingFromPage.length) {
+          const allEligible = await fetchAllApprovedEligibleCases()
+          const eligMap = new Map(allEligible.map((i) => [i.case_id, i]))
+          for (const id of rawIds) {
+            const found = visibleMap.get(id) || eligMap.get(id)
+            if (found && isEligibleForScript(found)) targetCases.push(found)
+          }
+        } else {
+          targetCases = rawIds
+            .map((id) => visibleMap.get(id)!)
+            .filter((tc) => tc && isEligibleForScript(tc))
+        }
+      }
+
+      if (!targetCases.length) {
+        setError('No approved, automation-eligible test cases found in this selection.')
+        return
+      }
+
+      const targetIds = targetCases.map((c) => c.case_id)
+      const alreadyScripted = new Set(
+        targetCases.filter((c) => Boolean(c.has_platform_script ?? c.has_script)).map((c) => c.case_id),
+      )
+
+      const CHUNK = 15
+      let processed = 0
+      let createdCount = 0
+      let regeneratedCount = 0
+      let failedCount = 0
+      const convertedIds: string[] = []
+      const failures: string[] = []
+
+      for (let i = 0; i < targetIds.length; i += CHUNK) {
+        const chunk = targetIds.slice(i, i + CHUNK)
+        setGenProgress({
+          label: `Converting ${processed}/${targetIds.length} case(s) to ${execPlatform.toUpperCase()} Appium Python scripts…`,
+          detail: `Reusing DFD navigation, verified locators, and test data (${chunk[0]}${chunk.length > 1 ? `…${chunk[chunk.length - 1]}` : ''})`,
+        })
+        try {
+          const generated = await api.generateScripts({
+            case_ids: chunk,
+            platform: execPlatform,
+            exclude_manual: true,
+          })
+          for (const s of generated) {
+            convertedIds.push(s.case_id)
+            if (alreadyScripted.has(s.case_id)) regeneratedCount += 1
+            else createdCount += 1
+          }
+          const genSet = new Set(generated.map((s) => s.case_id))
+          for (const cid of chunk) {
+            if (!genSet.has(cid)) {
+              failedCount += 1
+              failures.push(cid)
+            }
+          }
+        } catch (err: unknown) {
+          failedCount += chunk.length
+          failures.push(`${chunk[0]}.. (${String((err as Error).message || err)})`)
+        }
+        processed += chunk.length
+      }
+
+      if (convertedIds.length) {
+        localStorage.setItem(selectedCasesKey(project.id), JSON.stringify(convertedIds))
+        saveWorkflowContext(project.id, { caseIds: convertedIds })
+      }
+      await Promise.all([load(), refreshProjects()])
+      const summaryMsg = `Converted ${convertedIds.length} test case(s) to ${execPlatform.toUpperCase()} Appium Python scripts (${createdCount} new, ${regeneratedCount} regenerated${failedCount ? `, ${failedCount} failed` : ''}). Synchronized with Create Script and Automation Execution.`
+      if (failedCount > 0 && convertedIds.length === 0) {
+        setError(`Script conversion failed for ${failedCount} case(s): ${failures.slice(0, 5).join(', ')}`)
+      } else if (failedCount > 0) {
+        setMessage(`${summaryMsg} Failed: ${failures.slice(0, 5).join(', ')}`)
+      } else {
+        setMessage(summaryMsg)
+      }
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setBusy(false)
+      setGenerating(false)
+      setGenProgress(null)
+    }
   }
 
   const transferToScripts = () => {
@@ -617,106 +773,194 @@ export function TestCasesPage() {
         subtitle={
           <>
             Suite repository for <span className="font-semibold text-navy-950 dark:text-white">{project?.name}</span> ·
-            additive generation preserves existing IDs, approvals, and execution history.
+            action-driven navigation &amp; locator-supported verification.
           </>
         }
         actions={
-          <>
-            <AiActionButton module="test_case_review" action="review_test_cases" label="Review Test Cases" body={aiScope} onChanged={() => load()} />
-            <AiActionButton module="test_case_review" action="improve_test_cases" label="Improve Test Cases" body={aiScope} onChanged={() => load()} />
-            <AiActionButton module="test_case_review" action="fix_coverage_gaps" label="Fix Coverage Gaps" body={aiScope} onChanged={() => load()} />
-            <ClearModuleDataButton module="test_cases" />
-            <label className="inline-flex items-center">
-              <input
-                type="file"
-                accept=".xlsx,.csv,.json"
-                className="hidden"
-                onChange={(e) => onImport(e.target.files?.[0])}
-              />
-              <span className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface px-3.5 text-xs font-semibold text-navy-900 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 transition">
-                <FileSpreadsheet className="h-3.5 w-3.5" />
-                {busy ? 'Importing…' : 'Import Suite'}
-              </span>
-            </label>
-            {(() => {
-              const qp = new URLSearchParams()
-              if (selected.size > 0) {
-                qp.set('case_ids', [...selected].join(','))
-              } else {
-                for (const [key, value] of Object.entries(filters)) {
-                  if (typeof value === 'string' && value) qp.set(key, value)
-                }
-              }
-              const qs = qp.toString()
-              const href = withProject(`/api/test-cases/export/excel${qs ? `?${qs}` : ''}`)
-              const label =
-                selected.size > 0
-                  ? `Download Selected (${selected.size}) .xlsx`
-                  : qs
-                    ? 'Download Filtered .xlsx'
-                    : 'Download Test Cases (.xlsx)'
-              return (
-                <a
-                  href={href}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-border bg-surface px-3.5 text-xs font-semibold text-accent hover:border-accent/60 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  {label}
-                </a>
-              )
-            })()}
-            <Button size="sm" variant="secondary" disabled={generating || busy} onClick={onGeneratePreview}>
-              Preview
-            </Button>
-            <Button size="sm" variant="secondary" disabled={generating || busy} onClick={onGenerateSelected}>
-              Generate Selected
-            </Button>
-            <Button size="sm" variant="accent" disabled={generating || busy} onClick={onGenerateApply}>
-              <Sparkles className="h-3.5 w-3.5" />
-              Generate All
-            </Button>
-            <Button size="sm" variant="secondary" disabled={generating || busy} onClick={onFixGaps}>
-              <Wrench className="h-3.5 w-3.5" />
-              Fix Coverage Gaps
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={busy || generating}
-              onClick={onApplySequence}
-              title="TC-SEQ-001: order cases by navigation sequence (Figma → approved DFD → QA) and verify every target-screen element"
-            >
-              <Layers className="h-3.5 w-3.5" />
-              Apply Sequence
-            </Button>
-            {selected.size === 0 && (
-              <Button size="sm" disabled={busy || generating} onClick={() => onApprove(true)}>
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Approve All Drafts
-              </Button>
-            )}
+          <div className="flex flex-wrap items-center gap-2">
             <select
               aria-label="Execution target platform"
-              className="h-8 rounded-lg border border-border bg-surface px-2 text-xs font-medium"
+              className="h-8 rounded-lg border border-border bg-surface px-2.5 text-xs font-medium"
               value={execPlatform}
               onChange={(e) => setExecPlatform(e.target.value as 'android' | 'ios')}
             >
               <option value="android">Android</option>
               <option value="ios">iOS</option>
             </select>
+            <Button size="sm" variant="accent" disabled={generating || busy} onClick={onGenerateApply}>
+              <Sparkles className="h-3.5 w-3.5" />
+              Generate All
+            </Button>
             <Button
               size="sm"
-              variant="accent"
+              variant="secondary"
+              disabled={busy || generating || automatableApproved === 0}
+              onClick={() => convertCasesToScripts(selected.size > 0 ? 'selected' : 'all')}
+              title={
+                automatableApproved === 0
+                  ? 'Approve automation-eligible test cases before generating scripts'
+                  : 'Convert approved, automation-eligible cases into Appium Python scripts'
+              }
+            >
+              <FileCode2 className="h-3.5 w-3.5" />
+              Convert to Automation Script
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
               disabled={busy || generating || totalProjectApproved === 0}
               onClick={() => executeCases('all')}
-              title="Validate eligible approved cases, auto-generate missing/stale scripts, and hand off to Automation Execution"
+              title={
+                totalProjectApproved === 0
+                  ? 'No approved test cases available to execute'
+                  : 'Validate eligible approved cases and hand off to Automation Execution'
+              }
             >
               <Play className="h-3.5 w-3.5" />
               Execute All
             </Button>
-          </>
+          </div>
         }
       />
+
+      {/* Purpose-grouped Workflow Action Bar */}
+      <div
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-2.5 shadow-2xs"
+        role="toolbar"
+        aria-label="Test case workflow actions"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-muted mr-0.5">Generate</span>
+          <Button size="sm" variant="secondary" disabled={generating || busy} onClick={onGeneratePreview}>
+            Preview
+          </Button>
+          <Button size="sm" variant="secondary" disabled={generating || busy} onClick={onGenerateSelected}>
+            Generate Selected
+          </Button>
+
+          <span className="h-5 w-px bg-border mx-1 hidden sm:inline-block" aria-hidden="true" />
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-muted mr-0.5">Quality</span>
+          <AiActionButton module="test_case_review" action="review_test_cases" label="Review Test Cases" body={aiScope} onChanged={() => load()} />
+          <AiActionButton module="test_case_review" action="improve_test_cases" label="Improve Test Cases" body={aiScope} onChanged={() => load()} />
+
+          <div className="relative inline-flex items-center">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={generating || busy}
+              onClick={() => void onFixGaps(false)}
+              className="rounded-r-none border-r-0"
+              title="Analyze coverage gaps deterministically via Figma/DFD/QA and normalize rules"
+              data-testid="fix-coverage-gaps-btn"
+            >
+              <Wrench className="h-3.5 w-3.5" />
+              Fix Coverage Gaps
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={generating || busy}
+              onClick={() => setGapMenuOpen((v) => !v)}
+              className="rounded-l-none px-1.5"
+              aria-label="Fix Coverage Gaps options"
+              aria-expanded={gapMenuOpen}
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </Button>
+            {gapMenuOpen && (
+              <div className="absolute left-0 top-full mt-1 z-30 w-60 rounded-lg border border-border bg-surface p-1 shadow-lg text-xs">
+                <button
+                  type="button"
+                  className="w-full rounded px-2.5 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
+                  onClick={() => void onFixGaps(false)}
+                >
+                  <div className="font-semibold">Deterministic Resolution</div>
+                  <div className="text-[11px] text-muted">Fast, 0 AI credits · Figma/DFD/QA rules</div>
+                </button>
+                <button
+                  type="button"
+                  className="w-full rounded px-2.5 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-slate-800"
+                  onClick={() => void onFixGaps(true)}
+                >
+                  <div className="font-semibold flex items-center gap-1">
+                    <Sparkles className="h-3 w-3 text-accent" /> Deterministic + AI Assist
+                  </div>
+                  <div className="text-[11px] text-muted">Proposes draft gap cases only if gaps remain</div>
+                </button>
+              </div>
+            )}
+          </div>
+
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={busy || generating}
+            onClick={onApplySequence}
+            title="TC-SEQ-001: order cases by navigation sequence (Figma → approved DFD → QA)"
+          >
+            <Layers className="h-3.5 w-3.5" />
+            Apply Sequence
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {selected.size === 0 && totalProjectDraft > 0 && (
+            <Button size="sm" variant="secondary" disabled={busy || generating} onClick={() => onApprove(true)}>
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              Approve All Drafts ({totalProjectDraft})
+            </Button>
+          )}
+          <label className="inline-flex items-center">
+            <input
+              type="file"
+              accept=".xlsx,.csv,.json"
+              className="hidden"
+              onChange={(e) => onImport(e.target.files?.[0])}
+            />
+            <span className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-navy-900 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 transition">
+              <FileSpreadsheet className="h-3.5 w-3.5" />
+              {busy ? 'Importing…' : 'Import Suite'}
+            </span>
+          </label>
+          {(() => {
+            const qp = new URLSearchParams()
+            if (selected.size > 0) {
+              qp.set('case_ids', [...selected].join(','))
+            } else {
+              for (const [key, value] of Object.entries(filters)) {
+                if (typeof value === 'string' && value) qp.set(key, value)
+              }
+            }
+            const qs = qp.toString()
+            const href = withProject(`/api/test-cases/export/excel${qs ? `?${qs}` : ''}`)
+            const label =
+              selected.size > 0
+                ? `Download (${selected.size}) .xlsx`
+                : qs
+                  ? 'Download Filtered .xlsx'
+                  : 'Download .xlsx'
+            return (
+              <a
+                href={href}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-accent hover:border-accent/60 hover:bg-slate-50 dark:hover:bg-slate-800 transition"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {label}
+              </a>
+            )
+          })()}
+          <span className="h-5 w-px bg-border mx-1" aria-hidden="true" />
+          <ClearModuleDataButton module="test_cases" />
+        </div>
+      </div>
+
+      {gapAiResult && (
+        <AiResultDialog
+          result={gapAiResult}
+          onClose={() => setGapAiResult(null)}
+          onChanged={() => load()}
+        />
+      )}
 
       <GenerationProgressBanner
         active={generating && !!genProgress}
@@ -725,27 +969,34 @@ export function TestCasesPage() {
       />
       {error && <AlertBanner tone="error" message={error} />}
       {message && <AlertBanner tone={rejections.length ? 'warning' : 'info'} message={message} />}
-      {rejections.length > 0 && (
-        <AlertBanner
-          tone="warning"
-          title={`${rejections.length} case(s) not approved — NAV-PATH-001 / TC-SEQ-001 need a complete launch-to-target path, a resolved navigation sequence and verification of every target-screen element`}
-          message={
-            <ul className="mt-1 max-h-40 overflow-y-auto space-y-0.5 text-xs">
-              {rejections.slice(0, 50).map((r) => (
-                <li key={r.case_id}>
-                  <strong>{r.case_id}</strong>: {r.reasons.join('; ')}
-                </li>
-              ))}
-              {rejections.length > 50 && <li>+{rejections.length - 50} more</li>}
-            </ul>
-          }
-          action={
-            <Button size="sm" variant="secondary" onClick={() => navigate('/clarifications')}>
-              Open QA Clarifications
-            </Button>
-          }
-        />
-      )}
+      {rejections.length > 0 && (() => {
+        const hasBlockingQa = rejections.some((r) => (r.blocking_clarification_ids?.length ?? 0) > 0)
+        const rules = Array.from(new Set(rejections.map((r) => r.rule || 'Validation')))
+        const bannerTitle = `${rejections.length} case(s) not approved — ${rules.join(' / ')}`
+        return (
+          <AlertBanner
+            tone="warning"
+            title={bannerTitle}
+            message={
+              <ul className="mt-1 max-h-40 overflow-y-auto space-y-0.5 text-xs">
+                {rejections.slice(0, 50).map((r) => (
+                  <li key={r.case_id}>
+                    <strong>{r.case_id}</strong>{r.rule ? ` [${r.rule}]` : ''}: {r.reasons.join('; ')}
+                  </li>
+                ))}
+                {rejections.length > 50 && <li>+{rejections.length - 50} more</li>}
+              </ul>
+            }
+            action={
+              hasBlockingQa ? (
+                <Button size="sm" variant="secondary" onClick={() => navigate('/clarifications')}>
+                  Open QA Clarifications
+                </Button>
+              ) : undefined
+            }
+          />
+        )
+      })()}
 
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
@@ -907,6 +1158,16 @@ export function TestCasesPage() {
               Clear All Filters
             </Button>
           )}
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={busy || generating || automatableApproved === 0}
+            onClick={selectAllEligibleAcrossPages}
+            title="Select all approved, automation-eligible test cases across every page"
+          >
+            <ListChecks className="h-3.5 w-3.5" />
+            Select All Eligible ({automatableApproved})
+          </Button>
         </div>
 
         {filters.module && (
@@ -944,6 +1205,20 @@ export function TestCasesPage() {
               <Button size="sm" variant="secondary" disabled={busy} onClick={() => onApprove(false)}>
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 Approve Selected
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy || generating || eligibleSelectedIds.length === 0}
+                onClick={() => convertCasesToScripts('selected')}
+                title={
+                  eligibleSelectedIds.length > 0
+                    ? `Convert ${eligibleSelectedIds.length} approved, automation-eligible case(s) to Appium Python scripts`
+                    : 'Only approved, automation-eligible cases can be converted'
+                }
+              >
+                <FileCode2 className="h-3.5 w-3.5" />
+                Convert to Automation Script ({eligibleSelectedIds.length})
               </Button>
               <Button size="sm" variant="secondary" disabled={busy} onClick={transferToScripts}>
                 Open in Scripts
@@ -1112,6 +1387,23 @@ export function TestCasesPage() {
                     </td>
                     <td className="py-3 pr-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={busy || generating || !isEligibleForScript(row)}
+                          onClick={() => convertCasesToScripts('selected', [row.case_id])}
+                          title={
+                            isEligibleForScript(row)
+                              ? row.has_script
+                                ? `Regenerate ${execPlatform.toUpperCase()} Appium script for ${row.case_id}`
+                                : `Convert ${row.case_id} to ${execPlatform.toUpperCase()} Appium script`
+                              : 'Only approved, automation-eligible cases can be converted'
+                          }
+                          aria-label={`Convert ${row.case_id} to automation script`}
+                        >
+                          <FileCode2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                          Convert
+                        </Button>
                         {row.approval_status === 'approved' && (
                           <Button
                             size="sm"
@@ -1293,54 +1585,141 @@ export function TestCasesPage() {
                     </div>
                   </div>
 
-                  <div>
-                    <div className="text-xs font-semibold uppercase tracking-wide text-muted mb-1">Steps</div>
-                    <div className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 text-xs whitespace-pre-wrap font-mono leading-relaxed">
-                      {detail.steps || 'No steps recorded'}
-                    </div>
-                  </div>
+                  {(() => {
+                    const raw = (detail.steps || '').trim()
+                    const lines = raw.split(/\r?\n/)
+                    const navIdx = lines.findIndex((l) => l.trim().toLowerCase() === 'navigation:')
+                    const execIdx = lines.findIndex((l) => l.trim().toLowerCase() === 'execution:')
+                    const navLines =
+                      navIdx >= 0
+                        ? lines
+                            .slice(navIdx + 1, execIdx >= 0 ? execIdx : lines.length)
+                            .map((s) => s.trim())
+                            .filter(Boolean)
+                        : []
+                    const execLines =
+                      execIdx >= 0
+                        ? lines
+                            .slice(execIdx + 1)
+                            .map((s) => s.trim())
+                            .filter(Boolean)
+                        : navIdx < 0
+                          ? lines.map((s) => s.trim()).filter(Boolean)
+                          : []
+                    return (
+                      <div className="space-y-3">
+                        {navLines.length > 0 && (
+                          <div>
+                            <div className="text-xs font-semibold uppercase tracking-wide text-muted mb-1">
+                              Navigation Path ({navLines.length} step{navLines.length === 1 ? '' : 's'})
+                            </div>
+                            <ol className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 text-xs space-y-1.5">
+                              {navLines.map((st, idx) => (
+                                <li key={idx} className="leading-relaxed text-slate-700 dark:text-slate-300">
+                                  {st}
+                                </li>
+                              ))}
+                            </ol>
+                          </div>
+                        )}
+                        <div>
+                          <div className="text-xs font-semibold uppercase tracking-wide text-muted mb-1">
+                            Test Actions &amp; Verification ({execLines.length})
+                          </div>
+                          {execLines.length > 0 ? (
+                            <ol className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 text-xs space-y-1.5 font-mono">
+                              {execLines.map((st, idx) => (
+                                <li key={idx} className="leading-relaxed">
+                                  {st}
+                                </li>
+                              ))}
+                            </ol>
+                          ) : (
+                            <div className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 text-xs text-muted">
+                              No steps recorded
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })()}
 
                   <div>
                     <div className="text-xs font-semibold uppercase tracking-wide text-muted mb-1">Expected Result</div>
-                    <div className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 text-xs whitespace-pre-wrap">
+                    <div className="rounded-lg border border-border bg-slate-50/70 dark:bg-slate-900/40 p-3 text-xs whitespace-pre-wrap leading-relaxed">
                       {detail.expected_result || 'No expected result recorded'}
                     </div>
                   </div>
 
-                  {seqDetail?.validation && (
-                    <div>
-                      <div className="text-xs font-semibold uppercase tracking-wide text-muted mb-1.5">
-                        TC-SEQ-001 — Sequence #{detail.sequence_index ?? '—'} ({seqDetail.validation.sequence_source}) ·{' '}
-                        {seqDetail.validation.element_total} element(s) to verify,{' '}
-                        {seqDetail.validation.elements_blocked_for_automation} blocked for automation
-                      </div>
-                      {seqDetail.reasons.length > 0 && (
-                        <ul className="mb-2 rounded-lg border border-amber-200 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/30 p-2.5 text-xs space-y-0.5">
-                          {seqDetail.reasons.map((r) => (
-                            <li key={r}>{r}</li>
-                          ))}
-                        </ul>
-                      )}
-                      <div className="max-h-56 overflow-y-auto space-y-1">
-                        {seqDetail.validation.element_verification.map((m) => (
-                          <div
-                            key={m.element_id}
-                            className="rounded-lg border border-border px-3 py-1.5 text-xs flex items-center justify-between gap-2"
-                          >
-                            <span className="font-medium truncate">
-                              {m.figma_element_name || m.element_key}
-                              <span className="ml-1.5 text-muted font-mono">{m.figma_node_id || ''}</span>
-                            </span>
-                            {m.automation === 'figma_locator' ? (
-                              <span className="font-mono text-muted truncate">{m.locator_key}</span>
-                            ) : (
-                              <Badge className={statusBadge('blocked')}>{m.note}</Badge>
-                            )}
+                  {seqDetail?.validation && (() => {
+                    const isUiVerificationCase = /\bui\b/i.test(detail.test_type || '') || /consolidated ui/i.test(detail.title || '')
+                    return (
+                      <div>
+                        {!isUiVerificationCase ? (
+                          <div className="rounded-lg border border-border bg-slate-50/60 dark:bg-slate-900/30 px-3 py-2 text-xs text-muted">
+                            <span className="font-semibold text-navy-950 dark:text-white">TC-SEQ-001 Consolidated UI Verification:</span>{' '}
+                            Not Applicable (objective-scoped test case) · Sequence #{detail.sequence_index ?? '—'} ({seqDetail.validation.sequence_source})
                           </div>
-                        ))}
+                        ) : (
+                          <>
+                            <div className="text-xs font-semibold uppercase tracking-wide text-muted mb-1.5">
+                              TC-SEQ-001 — Sequence #{detail.sequence_index ?? '—'} ({seqDetail.validation.sequence_source}) ·{' '}
+                              {seqDetail.validation.element_total === 0 ? (
+                                <Badge className={statusBadge('no automated ui coverage')}>No Automated UI Coverage</Badge>
+                              ) : (
+                                <>
+                                  {seqDetail.validation.element_total} locator-supported elements to verify;{' '}
+                                  {seqDetail.validation.elements_excluded_without_locator ?? 0} elements excluded without locators.
+                                </>
+                              )}
+                            </div>
+                            {seqDetail.reasons.length > 0 && (
+                              <ul className="mb-2 rounded-lg border border-amber-200 bg-amber-50/70 dark:border-amber-900/60 dark:bg-amber-950/30 p-2.5 text-xs space-y-0.5">
+                                {seqDetail.reasons.map((r) => (
+                                  <li key={r}>{r}</li>
+                                ))}
+                              </ul>
+                            )}
+                            <div className="max-h-56 overflow-y-auto space-y-1">
+                              {seqDetail.validation.element_verification.map((m) => (
+                                <div
+                                  key={m.element_id}
+                                  className="rounded-lg border border-border px-3 py-1.5 text-xs flex items-center justify-between gap-2"
+                                >
+                                  <span className="font-medium truncate">
+                                    {m.figma_element_name || m.element_key}
+                                    <span className="ml-1.5 text-muted font-mono">{m.figma_node_id || ''}</span>
+                                  </span>
+                                  <span className="font-mono text-muted truncate">{m.locator_key || m.value}</span>
+                                </div>
+                              ))}
+                            </div>
+                            {(seqDetail.validation.excluded_elements?.length ?? 0) > 0 && (
+                              <details className="mt-2 rounded-lg border border-border/70 bg-slate-50/50 dark:bg-slate-900/30 px-3 py-2 text-xs">
+                                <summary className="cursor-pointer font-medium text-muted">
+                                  Informational coverage: {seqDetail.validation.excluded_elements!.length} element(s) excluded without locators / explicit exclusions
+                                </summary>
+                                <div className="mt-2 max-h-44 overflow-y-auto space-y-1">
+                                  {seqDetail.validation.excluded_elements!.map((m) => (
+                                    <div
+                                      key={m.element_id}
+                                      className="rounded border border-border/60 px-2.5 py-1 flex items-center justify-between gap-2 text-muted"
+                                    >
+                                      <span className="truncate">
+                                        {m.figma_element_name || m.element_key}
+                                        <span className="ml-1.5 font-mono">{m.figma_node_id || ''}</span>
+                                      </span>
+                                      <span className="shrink-0 text-[11px]">{m.note || 'Excluded (informational)'}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              </details>
+                            )}
+                          </>
+                        )}
                       </div>
-                    </div>
-                  )}
+                    )
+                  })()}
 
                   {checks.length > 0 && (
                     <div>

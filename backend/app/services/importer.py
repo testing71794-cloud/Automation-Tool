@@ -443,6 +443,14 @@ def import_suite_bytes(db: Session, *, project_id: int, filename: str, content: 
             )
         )
         db.commit()
+        if test_cases > 0:
+            from app.services.test_case_sequence import build_sequence_context
+            from app.services.ui_verification_rules import reconcile_case_ui_rules
+
+            seq_ctx = build_sequence_context(db, pid)
+            for tc_row in db.scalars(select(TestCase).where(TestCase.project_id == pid)).all():
+                reconcile_case_ui_rules(tc_row, ctx=seq_ctx)
+            db.commit()
     except Exception:
         db.rollback()
         raise

@@ -668,7 +668,7 @@ def _ai_raster(db: Session, version: DfdVersion, data: bytes) -> dict[str, Any]:
     if not outcome.ok:
         hint = ""
         if version.file_type == "pdf" and outcome.status in ("not_configured", "failed"):
-            hint = " PDF DFDs need the Gemini fallback (Cursor SDK accepts images only) — or upload PNG/JPG/SVG/draw.io/JSON."
+            hint = " Cursor SDK accepts PNG/JPG images only — upload PNG/JPG/SVG/draw.io/JSON."
         if outcome.status in ("not_configured", "disabled", "quota_exhausted", "blocked"):
             raise DfdAiUnavailable(outcome.message + hint)
         raise DfdAiFailed(outcome.message + hint)

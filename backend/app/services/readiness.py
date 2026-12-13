@@ -172,6 +172,7 @@ def build_readiness_gates(db: Session, project: Project) -> dict[str, Any]:
     exec_ready_scripts = 0
     runtime_verified_scripts = 0
     blocked_scripts = 0
+    no_ui_coverage_scripts = 0
     for sr in script_rows:
         st = compute_script_readiness(db, sr)
         if st == ScriptReadinessStatus.RUNTIME_VERIFIED:
@@ -183,6 +184,8 @@ def build_readiness_gates(db: Session, project: Project) -> dict[str, Any]:
             design_ready_scripts += 1
         elif st == ScriptReadinessStatus.DESIGN_READY:
             design_ready_scripts += 1
+        elif st == ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE:
+            no_ui_coverage_scripts += 1
         elif st in (ScriptReadinessStatus.BLOCKED, ScriptReadinessStatus.PENDING_DEVELOPER_ID):
             blocked_scripts += 1  # not runnable until the developer/Figma Automation ID exists
 
@@ -422,5 +425,6 @@ def build_readiness_gates(db: Session, project: Project) -> dict[str, Any]:
             "scripts_execution_ready": exec_ready_scripts,
             "scripts_runtime_verified": runtime_verified_scripts,
             "scripts_blocked": blocked_scripts,
+            "scripts_no_ui_coverage": no_ui_coverage_scripts,
         },
     }

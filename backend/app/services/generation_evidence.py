@@ -1,30 +1,39 @@
-"""Fail closed for speculative template-generated actions; never fabricate business rules."""
+"""Evidence validation for generated test cases (TC-GEN-UNIV-001).
+
+Preserves concrete, source-backed functional/positive/negative/boundary/edge actions
+derived from Figma, DFD, approved requirements, and deterministic EP/BVA profiles.
+Only blocks legacy combined speculative bundles or explicitly unconfirmed actions.
+"""
 from __future__ import annotations
 
+from app.services.universal_tc_rules import RULE_ID
+
+
 def enforce_candidate_evidence(candidate: dict) -> None:
-    # These legacy builders generate multiple independent actions and heuristic inputs.
-    # Preserve the review draft, but do not claim it covers behavior or can execute.
+    """Fail closed ONLY on legacy combined bundles or explicitly unconfirmed behavior."""
+    metadata = candidate.setdefault("metadata", {})
     category = candidate.get("category")
     actions = candidate.get("actions") or []
-    speculative = category == "additional" or (
-        category == "functional" and any(
-            isinstance(a, dict) and a.get("kind") in
-            {"tap", "type", "toggle", "select", "swipe", "additional"}
+    explicit_unconfirmed = (
+        metadata.get("generation_evidence") == "unconfirmed_behavior"
+        or category == "additional"
+        or any(
+            isinstance(a, dict) and (a.get("kind") == "additional" or a.get("speculative") is True)
             for a in actions
         )
     )
-    if not speculative:
+    if not explicit_unconfirmed:
+        metadata.setdefault("rule", RULE_ID)
         return
-    metadata = candidate.setdefault("metadata", {})
     metadata["clarification_required"] = True
     metadata["generation_evidence"] = "unconfirmed_behavior"
     metadata["proposed_actions_for_review"] = actions
     metadata["clarification_reason"] = (
-        "Independent behavior, approved input data and expected outcome are required "
-        "for each action; grouped speculative actions cannot be executed or counted as covered."
+        "Legacy combined/speculative scenario lacks independent objective, concrete test data, "
+        "or approved requirement evidence."
     )
     candidate["clarification_required"] = True
-    candidate["automation_feasible"] = "No — behavior/test data clarification required"
+    candidate["automation_feasible"] = "Manual Only"
     candidate["automation_readiness"] = "draft|blocked_by_qa"
     candidate["actions"] = []
     candidate["execution_steps"] = [

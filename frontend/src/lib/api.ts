@@ -170,6 +170,8 @@ export type TestCase = {
   figma_module_name?: string | null
   figma_flow_name?: string | null
   is_manual_only?: boolean
+  has_platform_script?: boolean
+  blocking_reasons?: string[]
   sequence_index?: number | null
   sequence_source?: string | null
   sequence_status?: string | null
@@ -184,7 +186,13 @@ export type ElementVerificationItem = {
   locator_key?: string | null
   strategy?: string | null
   value?: string | null
-  automation: 'figma_locator' | 'blocked_missing_locator'
+  automation:
+    | 'figma_locator'
+    | 'developer_locator'
+    | 'excluded_no_locator'
+    | 'excluded_out_of_scope'
+    | 'excluded_explicit'
+    | 'blocked_missing_locator'
   note?: string | null
 }
 
@@ -196,10 +204,13 @@ export type CaseSequenceStatus = {
     sequence_source: string
     screen_position: number | null
     sequence_path_screen_ids: number[]
+    element_extracted_total?: number
     element_total: number
+    elements_excluded_without_locator?: number
     elements_blocked_for_automation: number
     blocking_clarification_ids: number[]
     element_verification: ElementVerificationItem[]
+    excluded_elements?: ElementVerificationItem[]
   } | null
 }
 
@@ -677,6 +688,8 @@ export type ScreenElement = {
   bounds?: string | null
   preview_url?: string | null
   preview_field?: string | null
+  excluded_from_ui?: boolean
+  exclusion_reason?: string | null
   created_at: string
   updated_at: string
 }
@@ -987,15 +1000,34 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+const _inflightGets = new Map<string, Promise<unknown>>()
+const DEFAULT_GET_TIMEOUT_MS = 30_000
+
+async function _executeFetch<T>(url: string, path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method || 'GET').toUpperCase()
+  const useTimeout = method === 'GET' && !init?.signal
+  const controller = useTimeout ? new AbortController() : null
+  const timer = controller ? window.setTimeout(() => controller.abort(), DEFAULT_GET_TIMEOUT_MS) : null
   let res: Response
   try {
-    res = await fetch(withProject(path), { credentials: 'include', ...init })
-  } catch {
+    res = await fetch(url, {
+      credentials: 'include',
+      ...init,
+      signal: init?.signal ?? controller?.signal,
+    })
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new ApiError(
+        `Request timed out after ${Math.round(DEFAULT_GET_TIMEOUT_MS / 1000)}s (${path}). Please retry.`,
+        408,
+      )
+    }
     throw new ApiError(
       'Cannot reach the portal backend API (network error). Verify http://127.0.0.1:8000 is running.',
       0,
     )
+  } finally {
+    if (timer !== null) window.clearTimeout(timer)
   }
   if (res.status === 401 && !path.startsWith('/api/auth/login')) {
     unauthorizedHandler?.()
@@ -1009,6 +1041,22 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const contentType = res.headers.get('content-type') || ''
   if (contentType.includes('application/json')) return res.json()
   return (await res.blob()) as T
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const url = withProject(path)
+  const method = (init?.method || 'GET').toUpperCase()
+  // Deduplicate concurrent identical GET requests (e.g., StrictMode double-mount & sibling widgets)
+  if (method === 'GET' && !init?.signal) {
+    const existing = _inflightGets.get(url)
+    if (existing) return existing as Promise<T>
+    const promise = _executeFetch<T>(url, path, init).finally(() => {
+      _inflightGets.delete(url)
+    })
+    _inflightGets.set(url, promise)
+    return promise
+  }
+  return _executeFetch<T>(url, path, init)
 }
 
 export type TestCasesSummary = {
@@ -1198,6 +1246,7 @@ export const api = {
       summary?: TestCasesSummary
     }>(
       `/api/test-cases?${q}`,
+      { cache: 'no-store' },
     )
   },
   caseSequence: (caseId: string) =>
@@ -1228,6 +1277,38 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ dry_run: true, ...body }),
     }),
+  fixCoverageGaps: (
+    body: {
+      screen_id?: number
+      use_ai?: boolean
+      platform?: string
+    } = {},
+  ) =>
+    request<
+      AiActionResult & {
+        message: string
+        inserted_count: number
+        updated_count: number
+        ai_suggestions_created: number
+        remaining_gap_count: number
+      }
+    >('/api/test-cases/fix-coverage-gaps', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
+  setElementUiExclusion: (
+    elementId: number,
+    body: { excluded_from_ui: boolean; exclusion_reason?: string | null },
+  ) =>
+    request<{ element: ScreenElement; excluded_from_ui: boolean; exclusion_reason: string | null }>(
+      `/api/elements/${elementId}/exclusion`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+    ),
   deleteTestCases: (body: {
     case_ids: string[]
     include_approved?: boolean
@@ -1286,6 +1367,30 @@ export const api = {
   },
   missingLocators: (platform = 'android') =>
     request<any>(`/api/locators/missing?platform=${encodeURIComponent(platform)}`),
+  refreshScreenFromFigma: (screenId: number, payload?: { file_key?: string; platform?: string }) =>
+    request<any>(`/api/screens/${screenId}/refresh-figma`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    }),
+  runtimeDiscoveryTargets: (platform = 'android', appVersion?: string) =>
+    request<any>(
+      `/api/locators/runtime-discovery/targets?platform=${encodeURIComponent(platform)}${appVersion ? `&app_version=${encodeURIComponent(appVersion)}` : ''}`,
+    ),
+  runRuntimeDiscovery: (payload: {
+    platform?: string
+    device_udid?: string
+    app_package?: string
+    app_version?: string
+    case_ids?: string[]
+    authorize_device?: boolean
+    refresh_scripts?: boolean
+  }) =>
+    request<any>('/api/locators/runtime-discovery/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   syncFigmaLocators: (platform = 'android') =>
     request<any>('/api/locators/sync-figma', {
       method: 'POST',
@@ -1403,7 +1508,7 @@ export const api = {
   scripts: (params: Record<string, string | undefined> = {}) => {
     const q = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => v && q.set(k, v))
-    return request<any[]>(`/api/scripts?${q}`)
+    return request<any[]>(`/api/scripts?${q}`, { cache: 'no-store' })
   },
   updateScript: (id: number, content: string) =>
     request(`/api/scripts/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) }),
@@ -1713,6 +1818,20 @@ export const api = {
     form.append('request_ai', String(opts.request_ai ?? true))
     return request<any>('/api/dfd/upload', { method: 'POST', body: form })
   },
+  dfdFetchProgress: () => request<FigmaFetchProgress>('/api/dfd/fetch-url/progress'),
+  dfdFetchUrl: (body: {
+    figma_url: string
+    document_name?: string
+    approve_as_source?: boolean
+    auto_run?: boolean
+    request_ai?: boolean
+    background?: boolean
+  }) =>
+    request<any>('/api/dfd/fetch-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
   dfdAutoResolve: (versionId: number, body: { approve?: boolean; request_ai?: boolean }) =>
     request<any>(`/api/dfd/versions/${versionId}/auto-resolve`, {
       method: 'POST',

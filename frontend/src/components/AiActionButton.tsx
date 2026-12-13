@@ -93,7 +93,7 @@ export function AiActionButton({
   )
 }
 
-function AiResultDialog({ result, onClose, onChanged }: { result: AiActionResult; onClose: () => void; onChanged?: () => void }) {
+export function AiResultDialog({ result, onClose, onChanged }: { result: AiActionResult; onClose: () => void; onChanged?: () => void }) {
   const [items, setItems] = useState<AiModuleSuggestion[]>(result.suggestions)
   const [editing, setEditing] = useState<number | null>(null)
   const [draft, setDraft] = useState('')

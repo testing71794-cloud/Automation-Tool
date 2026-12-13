@@ -12,6 +12,7 @@ from app.models import AiSetting
 from app.services.ai.keystore import decrypt_secret, encrypt_secret, mask_secret
 
 AUTO_MODEL = "auto"
+PREFERRED_MODEL = "composer-2.5"
 
 # Module key -> label. Every AI call site declares one of these; each can be disabled independently.
 AI_MODULES: dict[str, str] = {
@@ -60,8 +61,8 @@ def provider_key(db: Session, provider: str) -> tuple[str | None, str]:
 
 
 def save_provider_key(db: Session, provider: str, value: str, actor: str | None) -> None:
-    if provider not in ("cursor", "gemini"):
-        raise ValueError("provider must be cursor or gemini")
+    if provider != "cursor":
+        raise ValueError("Only Cursor is supported as the AI provider.")
     text = (value or "").strip()
     if len(text) < 8 or any(c.isspace() for c in text):
         raise ValueError("API key looks invalid (empty, too short or contains whitespace).")
@@ -93,8 +94,8 @@ def modules_state(db: Session) -> dict[str, bool]:
 def get_config(db: Session) -> dict[str, Any]:
     return {
         "ai_enabled": _bool(_get(db, "ai_enabled"), True),
-        "cursor_model": _get(db, "cursor_model") or settings.cursor_model or AUTO_MODEL,
-        "gemini_fallback_enabled": _bool(_get(db, "gemini_fallback_enabled"), True),
+        "cursor_model": _get(db, "cursor_model") or settings.cursor_model or PREFERRED_MODEL,
+        "gemini_fallback_enabled": False,
         "modules": modules_state(db),
     }
 
@@ -124,45 +125,49 @@ def public_config(db: Session) -> dict[str, Any]:
     """Masked view safe for any authenticated user (never the raw key)."""
     cfg = get_config(db)
     cursor_key, cursor_src = provider_key(db, "cursor")
-    gemini_key, gemini_src = provider_key(db, "gemini")
     return {
         **cfg,
-        "active_provider": "gemini",
-        "gemini_only": True,
+        "active_provider": "cursor",
+        "cursor_only": True,
+        "gemini_only": False,
         "module_labels": AI_MODULES,
-        "cursor": {"configured": bool(cursor_key), "key_masked": mask_secret(cursor_key), "key_source": cursor_src, "deprecated": True},
+        "cursor": {
+            "configured": bool(cursor_key),
+            "key_masked": mask_secret(cursor_key),
+            "key_source": cursor_src,
+            "preferred_model": PREFERRED_MODEL,
+        },
         "gemini": {
-            "configured": bool(gemini_key),
-            "key_masked": mask_secret(gemini_key),
-            "key_source": gemini_src,
-            "model": settings.gemini_model,
+            "configured": False,
+            "key_masked": None,
+            "key_source": "disabled",
+            "deprecated": True,
         },
         "processing_priority": PROCESSING_PRIORITY,
     }
 
 
 def module_availability(db: Session, module: str) -> dict[str, Any]:
-    """Whether contextual AI buttons for a module should be enabled, with a clear reason (Gemini-only runtime)."""
+    """Whether contextual AI buttons for a module should be enabled, with a clear reason (Cursor-only runtime)."""
     cfg = get_config(db)
     cursor_ok = bool(provider_key(db, "cursor")[0])
-    gemini_ok = cfg["gemini_fallback_enabled"] and bool(provider_key(db, "gemini")[0])
     if module not in AI_MODULES:
         return {"module": module, "available": False, "reason": "Unknown AI module"}
     if not cfg["ai_enabled"]:
         return {"module": module, "available": False, "reason": "AI is disabled in Settings → AI Configuration"}
     if not cfg["modules"].get(module, True):
         return {"module": module, "available": False, "reason": f"AI is disabled for '{AI_MODULES[module]}'"}
-    if not gemini_ok and not cursor_ok:
+    if not cursor_ok:
         return {
             "module": module,
             "available": False,
-            "reason": "No AI provider configured — configure a Gemini API key in Settings → AI Configuration.",
+            "reason": "No AI provider configured — configure a Cursor API key in Settings → AI Configuration.",
         }
     return {
         "module": module,
         "available": True,
         "reason": None,
-        "providers": [p for p, ok in (("gemini", gemini_ok), ("cursor", cursor_ok)) if ok],
+        "providers": ["cursor"],
     }
 
 
@@ -171,6 +176,6 @@ PROCESSING_PRIORITY = [
     {"rank": 2, "source": "approved_kb", "label": "Approved knowledge base rules"},
     {"rank": 3, "source": "figma_dfd", "label": "Figma + approved DFD"},
     {"rank": 4, "source": "previous_qa", "label": "Previous approved QA answers"},
-    {"rank": 5, "source": "gemini_ai", "label": "Gemini AI (portal runtime provider)"},
+    {"rank": 5, "source": "cursor_ai", "label": "Cursor AI (sole portal runtime provider)"},
     {"rank": 6, "source": "manual_qa", "label": "Manual QA clarification"},
 ]

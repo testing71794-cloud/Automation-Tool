@@ -814,7 +814,7 @@ def download_locator_report(
 def get_script_report(
     platform: str | None = None, project: Project = Depends(current_project), db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    return script_validation_report(db, project.id, platform=platform)
+    return script_validation_report(db, project.id, platform=platform, simulate=False)
 
 
 @router.get("/reports/scripts/download")
@@ -1104,6 +1104,30 @@ def generate_test_case_drafts(
     if not body.dry_run:
         invalidate_dashboard_cache(project.id)
     return result
+
+
+@router.post("/test-cases/fix-coverage-gaps")
+def post_fix_coverage_gaps(
+    payload: dict[str, Any] | None = None,
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Unified Fix Coverage Gaps workflow (deterministic first, optional AI only if gaps remain)."""
+    from app.services.ai.modules import fix_coverage_gaps
+
+    body = payload or {}
+    sid = body.get("screen_id")
+    res = fix_coverage_gaps(
+        db,
+        project.id,
+        screen_id=int(sid) if sid else None,
+        use_ai=bool(body.get("use_ai", False)),
+        platform=str(body.get("platform") or "android"),
+        actor=user.email,
+    )
+    invalidate_dashboard_cache(project.id)
+    return res
 
 
 @router.post("/test-cases/approve")
@@ -2155,6 +2179,29 @@ def post_scripts_fix_revalidate(
         platform=platform,
         script_ids=script_ids,
         force_overwrite_manual=force_overwrite,
+    )
+
+
+@router.post("/scripts/reconcile-validation-oracles")
+def post_scripts_reconcile_validation_oracles(
+    payload: dict[str, Any] | None = None,
+    project: Project = Depends(current_project),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Group unresolved validation-oracle script blockers into QA questions and regenerate
+    ONLY scripts whose approved validation oracle already resolves them."""
+    from app.services.validation_oracles import reconcile_validation_oracle_scripts
+
+    body = payload or {}
+    platform = str(body.get("platform") or "android").lower()
+    regenerate = bool(body.get("regenerate", True))
+    return reconcile_validation_oracle_scripts(
+        db,
+        project.id,
+        platform=platform,
+        regenerate=regenerate,
+        actor=user.email,
     )
 
 
@@ -3561,6 +3608,34 @@ def get_screen_elements(
         .order_by(Element.element_key)
     ).all()
     return [ElementOut.model_validate(row) for row in rows]
+
+
+@router.post("/elements/{element_id}/exclusion")
+def set_element_ui_exclusion(
+    element_id: int,
+    payload: dict[str, Any],
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Persist an explicit element-level UI verification exclusion/inclusion (UI-LOC-001 Phase 4).
+
+    Preserved across Figma synchronization, test regeneration, AI improvement, and restarts.
+    """
+    el = db.get(Element, element_id)
+    if not el or el.project_id != project.id:
+        raise HTTPException(404, "Element not found")
+    excluded = bool(payload.get("excluded_from_ui", False))
+    reason_raw = str(payload.get("exclusion_reason") or "").strip()
+    el.excluded_from_ui = excluded
+    el.exclusion_reason = (reason_raw or "Excluded by QA/product decision (UI-LOC-001)") if excluded else None
+    db.commit()
+    db.refresh(el)
+    invalidate_dashboard_cache(project.id)
+    return {
+        "element": ElementOut.model_validate(el).model_dump(),
+        "excluded_from_ui": bool(el.excluded_from_ui),
+        "exclusion_reason": el.exclusion_reason,
+    }
 
 
 @router.get("/screens/{screen_id}/preview", response_model=ScreenPreviewOut)

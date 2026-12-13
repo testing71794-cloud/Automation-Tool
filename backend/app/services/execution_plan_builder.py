@@ -164,7 +164,11 @@ def build_execution_plan(
                 sem = json.loads(script.semantic_json or "{}")
             except Exception:
                 sem = {}
-            if isinstance(sem, dict) and sem.get("blocked"):
+            if isinstance(sem, dict) and sem.get("coverage_status") == "no_automated_ui_coverage":
+                blockers.append(
+                    "No Automated UI Coverage (0 applicable elements with valid locators — excluded from executable suites)"
+                )
+            elif isinstance(sem, dict) and sem.get("blocked"):
                 reasons = sem.get("blocked_reasons") or []
                 blockers.append(
                     reasons[0] if reasons else "Script blocked on missing Figma Automation ID or unsupported step"
@@ -200,6 +204,9 @@ def build_execution_plan(
             "sequence_index": tc.sequence_index,
             "sequence_source": seq_v["sequence_source"],
             "tc_seq_status": seq_v["status"],
+            "element_extracted_total": seq_v.get("element_extracted_total", seq_v["element_total"]),
+            "element_total": seq_v["element_total"],
+            "elements_excluded_without_locator": seq_v.get("elements_excluded_without_locator", 0),
             "elements_blocked_for_automation": seq_v["elements_blocked_for_automation"],
             "blockers": blockers,
             "executable_ready": len(blockers) == 0,

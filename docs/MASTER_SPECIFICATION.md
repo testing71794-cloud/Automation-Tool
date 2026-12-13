@@ -1358,3 +1358,15 @@ This addendum permanently supersedes any prior instruction in §12–§13 allowi
    - Spreadsheet-compatible review feedback (`approved`, `change_requested`, `removed`, `needs_clarification`, CSV export) is supported via `services/figma_hierarchy.py` and `/api/locators/automation-id-review*` without claiming runtime Appium verification.
 3. **Safe Transactional Cleanup & Cache Bypass**:
    - `force_live_fetch=True` bypasses disk/version metadata short-circuits in `figma_fetch_strategy.py` for clean live REST fetches; `cleanup_project_artifacts` in `project_data_clear.py` performs project-isolated artifact reset while preserving project identity, Figma credentials, global KB, and sibling projects.
+
+
+## TC-GEN-UNIV-001 — Single Authoritative Universal Test Case Generation & Execution Standard
+
+Effective permanently for ALL existing and future projects (`kb:permanent-rule:universal-test-case-generation-standard`, `backend/app/services/universal_tc_rules.py`):
+
+1. **Removed legacy/conflicting rules**: Fixed insert caps (`DEFAULT_INSERT_LIMIT = 500` → `None`), hardcoded app-specific prefixes/regexes (`_PRIORITY_PREFIX_ORDER`, `_MODULE_BY_PREFIX`, HP Sprocket feature tokens), combined generic `"Additional coverage on ..."` bundles (`build_additional_candidate`), screen-level suppression blocking functional cases when another case exists, and element truncation caps (`[:25]` / `[:30]`).
+2. **Complete navigation (`NAV-PATH-001`)**: Every generated case includes the full, ordered, independently executable navigation path from its starting state to the target screen (or an explicit unresolved QA clarification marker).
+3. **One consolidated UI verification case per screen/state/platform variant**: Uses `SoftAssertionCollector` to verify ALL meaningful elements with element-level PASS/FAIL/SKIP tracking, Figma node references, and available Automation IDs. Decorative shapes, sample status-bar values, and OS-owned system controls are excluded with documented justification.
+4. **Independent functional scenarios**: Positive, negative (`NAV-ERROR-STAY-001`), boundary, edge, error, and functional operation scenarios remain independent logical cases with concrete EP/BVA test data or approved fixture references. Never combine unrelated objectives.
+5. **Mandatory structure & feasibility**: All cases carry required metadata and are classified strictly as `Automatable`, `Partially Automatable`, or `Manual Only`. Manual validity, automation feasibility, locator availability, and runtime readiness are tracked separately. Missing Automation IDs never block valid manual test case generation.
+6. **Coverage & reconciliation**: `GET /api/test-cases/quality-validation` reports separate UI, functional, navigation, requirement, and execution readiness metrics and never falsely reports 100% when items are unresolved. `POST /api/test-cases/reconcile-legacy` flags obsolete auto-generated drafts/bundles safely while preserving manually authored cases, approved historical revisions, and execution history.

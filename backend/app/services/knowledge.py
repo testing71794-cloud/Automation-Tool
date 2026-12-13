@@ -39,8 +39,8 @@ NAV_PATH_RULE_BODY = (
     "- Every individual test case is self-contained: it includes the complete navigation path from "
     "application launch to the target screen, followed by the test actions and expected results.\n"
     "- Start every case with clean-state app initialization and app launch.\n"
-    "- Include every intermediate screen, navigation action, applicable Figma locator and expected result; "
-    "verify each intermediate screen before the next navigation action.\n"
+    "- Reach the target screen through approved actionable transitions (tap, swipe, input, select, back, "
+    "automatic transitions) and minimum necessary synchronization — do NOT verify intermediate screen UI elements.\n"
     "- Follow the exact navigation sequence from Figma and QA-approved requirements; locators and screen "
     "mappings come strictly from Figma.\n"
     "- Never use generic steps such as 'Navigate to Login', 'Open Sign Up screen' or 'Go to Settings'; never "
@@ -71,18 +71,42 @@ TC_SEQ_RULE_BODY = (
     "to QA with the candidate orders and evidence — never assumed.\n"
     "- Within a screen: comprehensive UI case first, then navigation, functional, positive, negative, boundary "
     "and error cases.\n"
-    "- Every case contains the complete navigation from app launch to its target screen "
+    "- Every case contains the actionable launch-to-target transition path "
     "(NAV-PATH-001, kb:permanent-rule:nav-path-001-self-contained-launch-path); intermediate screens are "
-    "verified before the next action.\n"
-    "- Every case verifies ALL Figma elements of its target screen (SoftAssertionCollector element "
-    "verification list). Elements without a Figma locator stay listed with their Figma name / node id and are "
-    "marked 'locator missing in Figma — blocked for automation'; they are never dropped and never given an "
-    "invented locator.\n"
+    "traversed via approved actions and minimum sync without independent intermediate assertions.\n"
+    "- UI Verification cases verify ONLY applicable target-screen elements that have a valid Figma-sourced or "
+    "approved developer-provided locator (SoftAssertionCollector, UI-LOC-001). Ordinary elements without valid "
+    "locators are tracked separately as informational exclusions and never block automation or readiness.\n"
     "- Unsuccessful actions stay on the source screen (NAV-ERROR-STAY-001, "
     "kb:permanent-rule:error-navigation-same-screen).\n"
     "- Navigation resolution priority: Figma → approved DFD → approved project requirements → previous QA "
     "answers → global KB rules → AI suggestions (QA approval required) → manual QA.\n"
     "- Enforced at approval, script generation and execution readiness.\n\n"
+    "Resolution Source: Approved Knowledge Base Rule"
+)
+
+TC_GEN_UNIV_RULE_ID = "TC-GEN-UNIV-001"
+TC_GEN_UNIV_RULE_KEY = "kb:permanent-rule:universal-test-case-generation-standard"
+TC_GEN_UNIV_RULE_TITLE = (
+    "TC-GEN-UNIV-001 — Single Authoritative Universal Test Case Generation & Execution Standard"
+)
+TC_GEN_UNIV_RULE_BODY = (
+    "Final Universal Test Case Generation Standard for ALL existing and future projects.\n"
+    "Generate ONLY these four approved categories:\n\n"
+    "1. UI Verification — exactly ONE consolidated case per distinct screen/state/platform variant "
+    "including ALL meaningful elements with soft assertions and available Automation IDs.\n"
+    "2. Positive and Negative Functional Test Cases — independent evidence-backed functional scenarios "
+    "with concrete test data, real actions, and behavioral assertions.\n"
+    "3. Field Validation Test Cases — valid/invalid inputs, empty/mandatory, formats, confirmed min/max "
+    "lengths/values, 6-point boundary values, special characters, whitespace, allowed/prohibited values, "
+    "and field dependencies/validation messages (confirmed requirements only; never invent limits).\n"
+    "4. Transition Test Cases — applicable Figma and approved DFD navigation transitions/branches "
+    "(trigger, gesture direction, source, destination, conditions, forward/backward/skip/cancel/alternate, "
+    "Android/iOS differences) without duplicating transitions already verified by functional cases.\n\n"
+    "Standalone Additional, Permission, Connectivity, Interruption, Recovery, Persistence, Hardware, "
+    "Integration, and generic Edge categories are permanently disabled. Cover explicitly required behavior "
+    "under Positive or Negative functional instead. Every case includes complete ordered navigation steps, "
+    "preconditions, concrete test data, and individual expected results.\n\n"
     "Resolution Source: Approved Knowledge Base Rule"
 )
 
@@ -316,6 +340,112 @@ def ensure_tc_seq_kb_rule(db: Session, *, commit: bool = True) -> KnowledgeRecor
     return row
 
 
+def ensure_universal_tc_gen_kb_rule(db: Session, *, commit: bool = True) -> KnowledgeRecord:
+    """Idempotently persist permanent global rule TC-GEN-UNIV-001."""
+    existing = db.scalar(select(KnowledgeRecord).where(KnowledgeRecord.seed_key == TC_GEN_UNIV_RULE_KEY))
+    fields = {
+        "project_id": None,
+        "scope": "global",
+        "source": "docs/MASTER_SPECIFICATION.md",
+        "version": "1",
+        "category": "test-generation:permanent-rules",
+        "title": TC_GEN_UNIV_RULE_TITLE,
+        "body": TC_GEN_UNIV_RULE_BODY,
+        "summary": _truncate(re.sub(r"\s+", " ", TC_GEN_UNIV_RULE_BODY), _SUMMARY_MAX),
+        "approval_status": "verified",
+        "confidence": 1.0,
+        "evidence_ref": "docs/MASTER_SPECIFICATION.md#tc-gen-univ-001",
+        "applicability_json": json.dumps({"projects": "all", "rule_id": TC_GEN_UNIV_RULE_ID}),
+        "dependency_json": json.dumps(
+            {
+                "rules": [
+                    {"rule_id": NAV_PATH_RULE_ID, "kb_key": NAV_PATH_RULE_KEY},
+                    {"rule_id": TC_SEQ_RULE_ID, "kb_key": TC_SEQ_RULE_KEY},
+                    {"rule_id": "NAV-ERROR-STAY-001", "kb_key": PERMANENT_NAV_ERROR_RULE_KEY},
+                ]
+            }
+        ),
+    }
+    if existing:
+        changed = False
+        for k, v in fields.items():
+            if getattr(existing, k) != v:
+                setattr(existing, k, v)
+                changed = True
+        if changed and commit:
+            db.commit()
+            db.refresh(existing)
+        return existing
+    row = KnowledgeRecord(seed_key=TC_GEN_UNIV_RULE_KEY, **fields)
+    db.add(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
+    return row
+
+
+UI_LOC_RULE_KEY = "kb:permanent-rule:locator-driven-ui-verification"
+UI_LOC_RULE_ID = "UI-LOC-001"
+UI_LOC_RULE_TITLE = "Permanent Rule: Locator-driven UI verification & scoped expectations (UI-LOC-001)"
+UI_LOC_RULE_BODY = (
+    "Approved Knowledge Base Rule (all projects, zero hardcoding): "
+    "(1) Generate UI verification assertions, steps, and expected results ONLY for applicable elements with a valid "
+    "Figma-sourced locator or an approved developer-provided locator. Exclude out-of-scope elements even if locators exist. "
+    "Never fabricate locators using visible text, Figma layer names, XPath, coordinates, or AI guesses. "
+    "(2) Missing locators for ordinary UI verification elements must NOT block the script, generate QA questions, "
+    "emit manual verification steps, emit SKIP assertions, or prevent Design Ready status; track them separately as "
+    "informational coverage metadata. If 0 applicable locatable elements exist, explicitly report that no automated "
+    "UI verification coverage is available — never generate an empty passing test. "
+    "(3) Navigation steps only reach the target screen through approved actionable transitions and minimum sync; "
+    "do not verify intermediate screen UI elements or include intermediate screen verification in Expected Results. "
+    "(4) Verify only the actual objective of each test case (UI, Field Validation, Functional, Transition). "
+    "(5) Do NOT weaken required navigation action locators, functional assertions, or approved behavioral validation oracles — "
+    "continue to fail closed with an actionable resolution path."
+)
+
+
+def ensure_ui_loc_kb_rule(db: Session, *, commit: bool = True) -> KnowledgeRecord:
+    """Idempotently persist permanent global rule UI-LOC-001."""
+    existing = db.scalar(select(KnowledgeRecord).where(KnowledgeRecord.seed_key == UI_LOC_RULE_KEY))
+    fields = {
+        "project_id": None,
+        "scope": "global",
+        "source": "AGENTS.md",
+        "version": "1",
+        "category": "test-generation:permanent-rules",
+        "title": UI_LOC_RULE_TITLE,
+        "body": UI_LOC_RULE_BODY,
+        "summary": _truncate(re.sub(r"\s+", " ", UI_LOC_RULE_BODY), _SUMMARY_MAX),
+        "approval_status": "verified",
+        "confidence": 1.0,
+        "evidence_ref": "AGENTS.md#ui-loc-001",
+        "applicability_json": json.dumps({"projects": "all", "rule_id": UI_LOC_RULE_ID}),
+        "dependency_json": json.dumps(
+            {"rules": [{"rule_id": TC_GEN_UNIV_RULE_ID, "kb_key": TC_GEN_UNIV_RULE_KEY}]}
+        ),
+    }
+    if existing:
+        changed = False
+        for k, v in fields.items():
+            if getattr(existing, k) != v:
+                setattr(existing, k, v)
+                changed = True
+        if changed and commit:
+            db.commit()
+            db.refresh(existing)
+        return existing
+    row = KnowledgeRecord(seed_key=UI_LOC_RULE_KEY, **fields)
+    db.add(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
+    return row
+
+
 def ensure_ai_kb_rules(db: Session, *, commit: bool = True) -> None:
     """Idempotently persist the permanent AI provider and processing-priority rules."""
     for key, title, body in AI_KB_RULES:
@@ -351,6 +481,7 @@ def seed_global_knowledge(db: Session) -> dict[str, int]:
     ensure_permanent_navigation_kb_rules(db, commit=False)
     ensure_nav_path_kb_rule(db, commit=False)
     ensure_tc_seq_kb_rule(db, commit=False)
+    ensure_universal_tc_gen_kb_rule(db, commit=False)
     ensure_ai_kb_rules(db, commit=False)
     for path, category_prefix in _seed_sources():
         if not path.is_file():

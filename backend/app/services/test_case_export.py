@@ -40,6 +40,9 @@ def _automation_feasible_from_row(tc: TestCase) -> str:
     if raw.startswith("{"):
         try:
             meta = json.loads(raw)
+            md = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {}
+            if md.get("coverage_status") == "no_automated_ui_coverage":
+                return "No Automated UI Coverage"
             val = meta.get("automation_feasible")
             if val:
                 return str(val)
@@ -89,6 +92,9 @@ EXTENDED_EXCEL_COLUMNS: tuple[str, ...] = MASTER_SPEC_EXCEL_COLUMNS + (
     "DFD Sequence",
     "Sequence Source",
     "Automation Readiness",
+    "Lifecycle Status",
+    "Platform Applicability",
+    "Scenario ID",
 )
 
 
@@ -103,6 +109,9 @@ def test_case_to_excel_row(tc: TestCase, *, include_sequence: bool = False) -> l
         tc_status = "Rejected"
     else:
         tc_status = "Draft" if (tc.automation_tag or "").lower() == "generated" else (approval.title() if approval else "")
+    raw_exp = tc.expected_result or ""
+    if "Navigation path (NAV-PATH-001):" in raw_exp and "\n\nTest results:\n" in raw_exp:
+        raw_exp = raw_exp.split("\n\nTest results:\n", 1)[1].strip()
     row = [
         tc.case_id,
         tc.figma_reference or "",
@@ -112,7 +121,7 @@ def test_case_to_excel_row(tc: TestCase, *, include_sequence: bool = False) -> l
         tc.preconditions or "",
         _test_data_cell(tc),
         tc.steps or "",
-        tc.expected_result or "",
+        raw_exp,
         tc.priority or "",
         android_actual,
         ios_actual,
@@ -125,12 +134,30 @@ def test_case_to_excel_row(tc: TestCase, *, include_sequence: bool = False) -> l
         "",
     ]
     if include_sequence:
+        from app.services.universal_tc_rules import case_lifecycle_status
+
         seq_idx = getattr(tc, "sequence_index", None)
         if seq_idx is None:
             seq_idx = getattr(tc, "dfd_order", None)
         seq_src = getattr(tc, "sequence_source", None) or ""
         readiness = getattr(tc, "automation_readiness", None) or ""
-        row.extend([seq_idx if seq_idx is not None else "", seq_src, readiness])
+        lifecycle = case_lifecycle_status(tc)
+        td_raw = (tc.test_data or "").strip()
+        plat = "Both"
+        scen_id = ""
+        if td_raw.startswith("{"):
+            try:
+                meta = (json.loads(td_raw) or {}).get("metadata") or {}
+                if isinstance(meta, dict):
+                    pv = str(meta.get("platform_variant") or "").lower()
+                    if pv == "android":
+                        plat = "Android"
+                    elif pv == "ios":
+                        plat = "iOS"
+                    scen_id = str(meta.get("scenario_id") or "")
+            except (json.JSONDecodeError, TypeError):
+                pass
+        row.extend([seq_idx if seq_idx is not None else "", seq_src, readiness, lifecycle, plat, scen_id])
     return row
 
 
@@ -203,6 +230,7 @@ def write_test_cases_workbook(
     q: str | None = None,
     query: Select | None = None,
     automation_eligible: bool | None = None,
+    include_historical: bool = False,
 ) -> str:
     stmt = query if query is not None else select(TestCase).where(TestCase.project_id == project_id)
     stmt = stmt.where(TestCase.project_id == project_id)
@@ -242,6 +270,10 @@ def write_test_cases_workbook(
         from app.services.script_generator import is_case_manual_only
 
         rows = [row for row in rows if (not is_case_manual_only(row)) == automation_eligible]
+    if not include_historical and case_ids is None and not automation_readiness:
+        from app.services.universal_tc_rules import is_active_case
+
+        rows = [row for row in rows if is_active_case(row)]
     wb = Workbook()
     ws = wb.active
     ws.title = "Test Cases"

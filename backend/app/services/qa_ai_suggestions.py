@@ -329,7 +329,6 @@ def generate_suggestions(
     from app.services.ai.modules import figma_locator_values
     from app.services.ai.schemas import QaSuggestionBatchOut
     from app.services.ai.service import run_ai_task
-    from app.services.gemini_client import gemini_status
     from app.services.navigation_resolver import auto_resolve_clarifications
 
     auto = auto_resolve_clarifications(db, project_id, actor="system:auto-resolver")
@@ -355,8 +354,7 @@ def generate_suggestions(
             continue
         todo.append((row, ev, key))
     avail = module_availability(db, "qa_suggestions")
-    base = {"auto_resolution": auto, "open_questions": len(open_rows), "cached_reused": reused, "gemini": gemini_status(),
-            "ai": avail}
+    base = {"auto_resolution": auto, "open_questions": len(open_rows), "cached_reused": reused, "ai": avail}
     if not todo:
         return {**base, "status": "ok", "created": 0, "batches": 0, "tokens_in": 0, "tokens_out": 0,
                 "message": ("No open questions remain after deterministic auto-resolution." if not open_rows else

@@ -61,14 +61,26 @@ def test_android_adapter_resets_before_pytest_and_blocks_failed_reset(monkeypatc
         events.append("reset")
         return {"ok": clean_ok, "executed": True, "detail": "Reset result"}
 
-    def run(cmd, **kwargs):
+    def popen(cmd, **kwargs):
+        import io
         events.append("pytest")
         assert kwargs["env"]["MAP_PRE_SESSION_CLEAN_STATE"] == "1"
         assert any(arg.startswith("--system-port=") for arg in cmd)
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        class _Proc:
+            stdout = io.StringIO("")
+            returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        return _Proc()
 
     monkeypatch.setattr(clean_state_lifecycle, "prepare_clean_app_state", reset)
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "Popen", popen)
     args = {
         "platform": "android", "appium_url": "http://localhost:4723", "device_udid": "test-device",
         "app_package": "com.example.test", "app_activity": None, "app_build_path": None, "bundle_id": None,
@@ -240,6 +252,60 @@ def test_automatic_recovery_success_and_exhaustion():
     assert res["recovery_attempts"] == 1
     assert calls["recovered"] == 1
     assert len(res["artifacts"]) == 1
+
+
+def test_skip_splash_verification_reversible(monkeypatch):
+    from unittest.mock import Mock
+    import pytest as _pytest
+
+    namespace = {}
+    exec(EXTENDED_HELPERS_MODULE, namespace)
+    splash_only_path = [
+        {"kind": "clean_state_init"},
+        {"kind": "launch"},
+        {
+            "kind": "verify_screen",
+            "screen_name": "ON_06A_Splash Screen (Sense)",
+            "anchors": [["ID", "launch_splash_logo_sense", "launch_splash_logo_sense"]],
+            "is_transient": True,
+            "observation_window_s": 7.0,
+        },
+    ]
+    downstream_path = [
+        {"kind": "clean_state_init"},
+        {"kind": "launch"},
+        {
+            "kind": "verify_screen",
+            "screen_name": "ON_06A_Splash Screen (Sense)",
+            "anchors": [["ID", "launch_splash_logo_sense", "launch_splash_logo_sense"]],
+            "is_transient": True,
+            "observation_window_s": 7.0,
+        },
+        {"kind": "auto", "observation_window_s": 7.0},
+        {
+            "kind": "verify_screen",
+            "screen_name": "ON_06B_Onboarding Step 1 (Sense)",
+            "anchors": [["ID", "onboarding_step_1_title", "onboarding_step_1_title"]],
+            "is_transient": False,
+        },
+    ]
+    drv = Mock(capabilities={"platformName": "Android", "appPackage": "com.example.app"})
+    namespace["clean_state_init"] = Mock()
+    namespace["launch_app"] = Mock()
+    namespace["assert_screen_loaded"] = Mock()
+    namespace["_probe_any_anchor_visible"] = lambda _d, anchors: any(a[1] == "onboarding_step_1_title" for a in anchors)
+
+    monkeypatch.setenv("SKIP_SPLASH_VERIFICATION", "true")
+    with _pytest.raises(_pytest.skip.Exception, match="SKIP_SPLASH_VERIFICATION=true"):
+        namespace["run_navigation_path"](drv, splash_only_path)
+    namespace["run_navigation_path"](drv, downstream_path)
+    namespace["assert_screen_loaded"].assert_called_once()
+
+    monkeypatch.setenv("SKIP_SPLASH_VERIFICATION", "false")
+    namespace["assert_screen_loaded"].reset_mock()
+    namespace["run_navigation_path"](drv, splash_only_path)
+    namespace["assert_screen_loaded"].assert_called_once()
+
 
     # 2. Persistent crash exhausts after 2 attempts
     res_exh = run_with_automatic_recovery(

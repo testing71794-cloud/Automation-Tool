@@ -23,7 +23,7 @@ from app.database import Base
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 # Parents before children so the rebuilt FK targets exist when children are created.
 PROJECT_SCOPED_TABLES = [
@@ -140,6 +140,8 @@ OPTIONAL_PROJECT_FIGMA_COLUMNS = (
     ("screens", "removed_by", "VARCHAR(320)"),
     ("screens", "removed_reason", "TEXT"),
     ("elements", "screen_removed", "BOOLEAN"),
+    ("elements", "excluded_from_ui", "BOOLEAN"),
+    ("elements", "exclusion_reason", "TEXT"),
     ("locators", "screen_removed", "BOOLEAN"),
     ("nav_flows", "screen_removed", "BOOLEAN"),
     ("test_cases", "sequence_index", "INTEGER"),

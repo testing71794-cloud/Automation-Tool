@@ -183,36 +183,37 @@ def test_every_element_listed_and_missing_locators_blocked_not_invented() -> Non
                 Element(project_id=pid, screen_id=ids["login"], element_key="other", name="Other screen", type="text"),
             ]
         )
-        tc = _case(pid, "EL-HOME", ids["home"], GOOD_HOME_STEPS, approval_status="approved")
+        tc = _case(pid, "EL-HOME", ids["home"], GOOD_HOME_STEPS, approval_status="approved", test_type="UI Verification")
         db.add(tc)
         db.commit()
         ctx = build_sequence_context(db, pid)
         v = validate_sequence_case(ctx, tc)
-        assert v["status"] == STATUS_INCOMPLETE and "2 of 2 element(s)" in v["missing"][0]
+        assert v["status"] == STATUS_INCOMPLETE and "1 of 1 locator-supported element(s)" in v["missing"][0]
 
         res = apply_sequence_rule(db, pid, actor="tester")
         db.refresh(tc)
-        assert res["element_verifications_added"] == 2 and "EL-HOME" in res["requires_reapproval_case_ids"]
+        assert res["element_verifications_added"] == 1 and "EL-HOME" in res["requires_reapproval_case_ids"]
         td = json.loads(tc.test_data)
         items = {m["element_key"]: m for m in td["tc_seq_element_verification"]}
-        assert set(items) == {"tid:home_root", "hero_image"}  # only the target screen, nothing dropped
+        assert set(items) == {"tid:home_root"}  # UI-LOC-001: eligible locator-supported only; excluded stored in metadata
         assert items["tid:home_root"]["automation"] == "figma_locator" and items["tid:home_root"]["value"] == "tid:home_root"
-        hero = items["hero_image"]
-        assert hero["automation"] == "blocked_missing_locator" and hero["note"] == MISSING_LOCATOR_NOTE
-        assert hero["locator_key"] is None and hero["value"] is None and hero["figma_node_id"] == "9:77"
-        assert "[TC-SEQ-001] Verify all 2 Figma elements of 'Screen/Home'" in tc.steps
+        excluded = {m["element_key"]: m for m in td["metadata"]["excluded_elements_without_locator"]}
+        assert "hero_image" in excluded and excluded["hero_image"]["automation"] == "excluded_no_locator"
+        assert "[TC-SEQ-001] Verify 1 locator-supported elements of 'Screen/Home'" in tc.steps
         assert tc.approval_status == "draft" and td["metadata"]["approval_change_log"][-1]["kb_rule_key"] == TC_SEQ_RULE_KEY
         assert validate_sequence_case(build_sequence_context(db, pid), tc)["status"] == STATUS_COMPLETE
 
-        # Script verifies the Figma-located element on arrival and lists the blocked one; no invented locator.
+        # Script verifies the Figma-located element via SoftAssertionCollector; excluded elements are informational only.
         script = generate_script_for_case(db, tc)
         code = read_script_content(script)
         ast.parse(code)
         sem = json.loads(script.semantic_json)
-        assert sem["tc_seq"]["status"] == STATUS_COMPLETE and sem["tc_seq"]["element_total"] == 2
-        assert sem["tc_seq"]["elements_blocked_for_automation"][0]["figma_node_id"] == "9:77"
-        assert "BLOCKED FOR AUTOMATION: Hero image (Figma node 9:77)" in code
-        assert "hero_image" not in code.split("def test_", 1)[1].split("# BLOCKED", 1)[0].replace("Hero image", "")
+        assert sem["tc_seq"]["status"] == STATUS_COMPLETE and sem["tc_seq"]["element_total"] == 1
+        assert sem["tc_seq"]["elements_excluded_without_locator"] == 1
+        assert sem["tc_seq"]["elements_blocked_for_automation"] == 0
+        assert "BLOCKED FOR AUTOMATION" not in code
+        assert "SoftAssertionCollector(" in code
+        assert "hero_image" not in code.split("def test_", 1)[1]
 
 
 def test_gates_at_approval_script_and_execution() -> None:
@@ -222,7 +223,10 @@ def test_gates_at_approval_script_and_execution() -> None:
         seed = _seed(db, "TCSeq Gates")
         pid, ids = seed["pid"], seed["ids"]
         db.add(Element(project_id=pid, screen_id=ids["home"], element_key="tid:home_root", name="Home root", type="frame"))
-        db.add_all([_case(pid, "G-OK", ids["home"], GOOD_HOME_STEPS), _case(pid, "G-MISS", ids["home"], GOOD_HOME_STEPS)])
+        db.add_all([
+            _case(pid, "G-OK", ids["home"], GOOD_HOME_STEPS, test_type="UI Verification"),
+            _case(pid, "G-MISS", ids["home"], GOOD_HOME_STEPS, test_type="UI Verification"),
+        ])
         db.commit()
         apply_sequence_rule(db, pid, case_ids=["G-OK"])
 
@@ -231,7 +235,7 @@ def test_gates_at_approval_script_and_execution() -> None:
     assert body["case_ids"] == ["G-OK"]
     rej = body["nav_path_rejected"][0]
     assert rej["case_id"] == "G-MISS" and rej["rule"] == "TC-SEQ-001" and rej["nav_path_status"] == STATUS_INCOMPLETE
-    assert any("not verified ('Home root')" in x for x in rej["reasons"])
+    assert any("not verified ('Home root')" in x for x in rej["reasons"]), rej["reasons"]
 
     lst = client.get("/api/test-cases", params={"project_id": pid}).json()["items"]
     assert [i["case_id"] for i in lst] == ["G-OK", "G-MISS"] and lst[0]["sequence_index"] == 1
@@ -309,7 +313,7 @@ def test_generation_emits_sequence_and_element_verification() -> None:
         # every UI case carries it, other cases of that screen delegate to it (AGENTS.md single-screen UI rule).
         ui_cases = [c for c in cases if case_rank(c) == 0]
         assert ui_cases and all("tc_seq_element_verification" in (c.test_data or "") for c in ui_cases)
-        assert all("[TC-SEQ-001] Verify all 1 Figma elements" in (c.steps or "") for c in ui_cases)
+        assert all("SoftAssertionCollector" in (c.steps or "") for c in ui_cases)
 
 
 def test_edge_from_qa_answer_is_sequence_source_qa() -> None:

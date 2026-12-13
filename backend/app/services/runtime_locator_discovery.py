@@ -621,6 +621,11 @@ def find_missing_locator_targets(
         parts = [p.strip() for p in re.split(r"\s*/\s*", trig_label or "") if p.strip()]
         if not parts:
             return []
+        # Skip iOS-only sign-in options inside slash-separated compound triggers when evaluating Android
+        if plat == "android" and len(parts) > 1:
+            android_parts = [p for p in parts if not re.search(r"\bapple\b", p, re.IGNORECASE)]
+            if android_parts:
+                parts = android_parts
         resolved: list[Locator] = []
         for part in parts:
             ptokens = _semantic_tokens(part)
@@ -884,6 +889,31 @@ def find_missing_locator_targets(
                     reused_approved.append(row)
                     cached_verified.append(row)
                     return
+                # Screen-code anchor target (e.g. 'ON_02G'): resolve if that screen already has verified/active anchor locators
+                target_sc = screens_map.get(tc.screen_id)
+                sc_code_base = (getattr(target_sc, "screen_code", "") or "").split("__")[0].strip().lower()
+                if sc_code_base and label.strip().lower() == sc_code_base:
+                    anchor_locs = [
+                        al for al in active_by_screen.get(tc.screen_id, [])
+                        if (al.verification_status or "") in _APPROVED_REGISTRY_STATUSES
+                    ]
+                    if anchor_locs:
+                        ids_str = ", ".join(f"{al.strategy}: {al.value}" for al in anchor_locs[:3])
+                        row = _enrich(
+                            case_id=tc.case_id,
+                            screen_id=tc.screen_id,
+                            label=label,
+                            element_key=element_key,
+                            target_kind=target_kind,
+                            interactivity="screen_anchor",
+                            runtime_status="resolved_via_verified_screen_anchor",
+                            source_reason=f"Screen anchor '{label}' covered by verified runtime locator(s) ({ids_str})",
+                        )
+                        row["existing_runtime_alternative"] = ids_str
+                        row["current_locator_status"] = anchor_locs[0].verification_status
+                        reused_approved.append(row)
+                        cached_verified.append(row)
+                        return
             if target_kind == "nav_trigger":
                 candidate_sids = [tc.screen_id]
                 # Also look up any source screen named in the case's step referencing this trigger

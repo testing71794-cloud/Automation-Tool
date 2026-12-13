@@ -184,7 +184,7 @@ def test_validator_statuses() -> None:
         seed = _seed(db, "NavPath Validator")
         pid, ids = seed["pid"], seed["ids"]
         good = _case(pid, "NP-HOME", ids["home"], GOOD_HOME_STEPS)
-        missing_mid = _case(pid, "NP-MID", ids["home"], GOOD_HOME_STEPS.replace("7. Wait for and verify 'Screen/Signup' is displayed\n", ""))
+        missing_mid = _case(pid, "NP-MID", ids["home"], GOOD_HOME_STEPS.replace("6. On 'Screen/Login', tap 'tid:login_signup_link'\n", ""))
         generic = _case(pid, "NP-GEN", ids["home"], "1. Initialize clean app state\n2. Launch app\n3. Navigate to Home\n4. Verify 'Screen/Home'")
         no_launch = _case(pid, "NP-NOL", ids["onb"], "1. Verify 'Screen/Onboarding' is displayed")
         swipe = _case(pid, "NP-SWIPE", ids["onb2"], "1. Initialize clean app state\n2. Launch app")
@@ -207,7 +207,7 @@ def test_validator_statuses() -> None:
 
         v = validate_case(ctx, missing_mid)
         assert v["status"] == STATUS_INCOMPLETE
-        assert any("Screen/Signup" in m for m in v["missing"])
+        assert any("tid:login_signup_link" in m for m in v["missing"])
 
         v = validate_case(ctx, generic)
         assert v["status"] == STATUS_INCOMPLETE and v["generic_steps"] == ["Navigate to Home"]

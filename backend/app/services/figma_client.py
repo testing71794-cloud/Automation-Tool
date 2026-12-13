@@ -1,7 +1,8 @@
-"""Figma API client + project-level config helpers.
+"""Figma API client + project-level file config + universal token helpers.
 
-Token is read from FIGMA_ACCESS_TOKEN / settings.figma_access_token or optional
-AppConfig (key=figma_access_token). The token value is never logged or returned.
+Universal token is read from FIGMA_ACCESS_TOKEN / settings.figma_access_token or
+application-level AiSetting (key=figma_access_token, Fernet-encrypted).
+The token value is never logged or returned.
 """
 from __future__ import annotations
 
@@ -17,11 +18,12 @@ from typing import Any
 from urllib.parse import urlparse, parse_qs
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.config import DATA_DIR, settings
-from app.models import AppConfig, FigmaVersion, Project
+from app.models import AiSetting, AppConfig, FigmaVersion, Project
+from app.services.ai.keystore import decrypt_secret, encrypt_secret
 from app.services.figma_api_parse import normalize_figma_rest_file, rebuild_export_from_legacy_flat
 from app.services.figma_fetch_strategy import fetch_figma_document, meta_path_for, fetch_selected_node
 from app.services.figma_rate_limit import (
@@ -152,48 +154,83 @@ def _get_config_value(db: Session, project_id: int, key: str) -> str | None:
     return None
 
 
-def _upsert_config_value(db: Session, project_id: int, key: str, value: str) -> None:
-    row = db.scalar(
-        select(AppConfig).where(AppConfig.project_id == project_id, AppConfig.key == key)
-    )
+def _get_universal_value(db: Session, key: str, *, decrypt: bool = False) -> str | None:
+    row = db.scalar(select(AiSetting).where(AiSetting.key == key))
+    if not row or not (row.value or "").strip():
+        return None
+    raw = row.value.strip()
+    if decrypt and raw.startswith("fernet:"):
+        return decrypt_secret(raw)
+    return raw
+
+
+def _upsert_universal_value(
+    db: Session, key: str, value: str, *, is_secret: bool = False
+) -> None:
+    stored_val = encrypt_secret(value) if is_secret else value
+    row = db.scalar(select(AiSetting).where(AiSetting.key == key))
     if row:
-        row.value = value
+        row.value = stored_val
+        row.is_secret = is_secret
     else:
-        db.add(AppConfig(project_id=project_id, key=key, value=value))
+        db.add(AiSetting(key=key, value=stored_val, is_secret=is_secret))
 
 
-def _delete_config_key(db: Session, project_id: int, key: str) -> None:
-    row = db.scalar(
-        select(AppConfig).where(AppConfig.project_id == project_id, AppConfig.key == key)
-    )
+def _delete_universal_key(db: Session, key: str) -> None:
+    row = db.scalar(select(AiSetting).where(AiSetting.key == key))
     if row:
         db.delete(row)
 
 
-def _clear_cached_figma_account(db: Session, project_id: int) -> None:
+def _migrate_legacy_project_tokens(db: Session) -> None:
+    """Idempotently promote legacy per-project AppConfig Figma token to encrypted universal AiSetting."""
+    if db.scalar(select(AiSetting.id).where(AiSetting.key == TOKEN_CONFIG_KEY)):
+        return
+    legacy = db.scalar(
+        select(AppConfig)
+        .where(AppConfig.key == TOKEN_CONFIG_KEY)
+        .order_by(AppConfig.updated_at.desc(), AppConfig.id.desc())
+    )
+    if not legacy or not (legacy.value or "").strip():
+        return
+    raw_token = legacy.value.strip()
+    _upsert_universal_value(db, TOKEN_CONFIG_KEY, raw_token, is_secret=True)
+    saved_at = _get_config_value(db, legacy.project_id, TOKEN_SAVED_AT_KEY)
+    if saved_at:
+        _upsert_universal_value(db, TOKEN_SAVED_AT_KEY, saved_at, is_secret=False)
+    for acct_key in (ACCOUNT_ID_KEY, ACCOUNT_EMAIL_KEY, ACCOUNT_HANDLE_KEY, ACCOUNT_CHECKED_AT_KEY):
+        acct_val = _get_config_value(db, legacy.project_id, acct_key)
+        if acct_val:
+            _upsert_universal_value(db, acct_key, acct_val, is_secret=False)
+    db.commit()
+
+
+def _clear_cached_figma_account(db: Session, project_id: int | None = None) -> None:  # noqa: ARG001
     for key in (ACCOUNT_ID_KEY, ACCOUNT_EMAIL_KEY, ACCOUNT_HANDLE_KEY, ACCOUNT_CHECKED_AT_KEY):
-        _delete_config_key(db, project_id, key)
+        _delete_universal_key(db, key)
 
 
-def _store_figma_account(db: Session, project_id: int, payload: dict[str, Any]) -> dict[str, Any]:
-    """Persist non-secret /v1/me fields for UI (never stores the token)."""
+def _store_figma_account(
+    db: Session, project_id: int | None, payload: dict[str, Any]  # noqa: ARG001
+) -> dict[str, Any]:
+    """Persist non-secret /v1/me fields universally for UI (never stores the token)."""
     account_id = str(payload.get("id") or "").strip() or None
     email = str(payload.get("email") or "").strip() or None
     handle = str(payload.get("handle") or "").strip() or None
     checked_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     if account_id:
-        _upsert_config_value(db, project_id, ACCOUNT_ID_KEY, account_id)
+        _upsert_universal_value(db, ACCOUNT_ID_KEY, account_id)
     else:
-        _delete_config_key(db, project_id, ACCOUNT_ID_KEY)
+        _delete_universal_key(db, ACCOUNT_ID_KEY)
     if email:
-        _upsert_config_value(db, project_id, ACCOUNT_EMAIL_KEY, email)
+        _upsert_universal_value(db, ACCOUNT_EMAIL_KEY, email)
     else:
-        _delete_config_key(db, project_id, ACCOUNT_EMAIL_KEY)
+        _delete_universal_key(db, ACCOUNT_EMAIL_KEY)
     if handle:
-        _upsert_config_value(db, project_id, ACCOUNT_HANDLE_KEY, handle)
+        _upsert_universal_value(db, ACCOUNT_HANDLE_KEY, handle)
     else:
-        _delete_config_key(db, project_id, ACCOUNT_HANDLE_KEY)
-    _upsert_config_value(db, project_id, ACCOUNT_CHECKED_AT_KEY, checked_at)
+        _delete_universal_key(db, ACCOUNT_HANDLE_KEY)
+    _upsert_universal_value(db, ACCOUNT_CHECKED_AT_KEY, checked_at)
     db.commit()
     return {
         "id": account_id,
@@ -203,13 +240,14 @@ def _store_figma_account(db: Session, project_id: int, payload: dict[str, Any]) 
     }
 
 
-def cached_figma_account(db: Session | None, project_id: int | None) -> dict[str, Any] | None:
-    if db is None or project_id is None:
+def cached_figma_account(db: Session | None, project_id: int | None = None) -> dict[str, Any] | None:  # noqa: ARG001
+    if db is None:
         return None
-    email = _get_config_value(db, project_id, ACCOUNT_EMAIL_KEY)
-    handle = _get_config_value(db, project_id, ACCOUNT_HANDLE_KEY)
-    account_id = _get_config_value(db, project_id, ACCOUNT_ID_KEY)
-    checked_at = _get_config_value(db, project_id, ACCOUNT_CHECKED_AT_KEY)
+    _migrate_legacy_project_tokens(db)
+    email = _get_universal_value(db, ACCOUNT_EMAIL_KEY)
+    handle = _get_universal_value(db, ACCOUNT_HANDLE_KEY)
+    account_id = _get_universal_value(db, ACCOUNT_ID_KEY)
+    checked_at = _get_universal_value(db, ACCOUNT_CHECKED_AT_KEY)
     if not any((email, handle, account_id)):
         return None
     return {
@@ -240,13 +278,14 @@ def parse_figma_file_key(url_or_key: str | None) -> str | None:
     return None
 
 
-def resolve_figma_token(db: Session | None = None, project_id: int | None = None) -> str | None:
-    """Return token from env/settings first, then optional project AppConfig. Never log value."""
+def resolve_figma_token(db: Session | None = None, project_id: int | None = None) -> str | None:  # noqa: ARG001
+    """Return universal token from env/settings first, then encrypted application AiSetting. Never log value."""
     env_token = (settings.figma_access_token or "").strip()
     if env_token:
         return env_token
-    if db is not None and project_id is not None:
-        stored = _get_config_value(db, project_id, TOKEN_CONFIG_KEY)
+    if db is not None:
+        _migrate_legacy_project_tokens(db)
+        stored = _get_universal_value(db, TOKEN_CONFIG_KEY, decrypt=True)
         if stored:
             return stored
     return None
@@ -335,10 +374,15 @@ def figma_connection_status(
         if resp.status_code in (401, 403):
             _clear_cached_figma_account(db, project_id)
             db.commit()
+            msg = (
+                "Figma rejected the universal token (HTTP 401 — invalid or expired token)."
+                if resp.status_code == 401
+                else "Figma denied access (HTTP 403 — token lacks required permissions or is expired)."
+            )
             return {
                 **base,
                 "ok": False,
-                "message": "Figma rejected the token (unauthorized).",
+                "message": msg,
                 "http_status": resp.status_code,
                 "account": None,
             }
@@ -352,18 +396,19 @@ def figma_connection_status(
         log.warning("figma_connection_ping_failed", extra={"error": type(exc).__name__})
         return {**base, "ok": False, "message": f"Could not reach Figma API: {type(exc).__name__}"}
 
-def token_status(db: Session | None = None, project_id: int | None = None) -> dict[str, Any]:
-    """Token presence + masked preview + 90-day expiry metadata. Never returns full token."""
+def token_status(db: Session | None = None, project_id: int | None = None) -> dict[str, Any]:  # noqa: ARG001
+    """Universal token presence + masked preview + 90-day expiry metadata. Never returns full token."""
     env_token = (settings.figma_access_token or "").strip() or None
     stored_token: str | None = None
     saved_at: datetime | None = None
-    if db is not None and project_id is not None:
-        stored_token = _get_config_value(db, project_id, TOKEN_CONFIG_KEY)
-        saved_at = _parse_utc(_get_config_value(db, project_id, TOKEN_SAVED_AT_KEY))
+    if db is not None:
+        _migrate_legacy_project_tokens(db)
+        stored_token = _get_universal_value(db, TOKEN_CONFIG_KEY, decrypt=True)
+        saved_at = _parse_utc(_get_universal_value(db, TOKEN_SAVED_AT_KEY))
 
-    # Prefer env for live API use, but expiry countdown tracks portal-saved tokens.
+    # Prefer env for live API use, but expiry countdown tracks portal-saved universal tokens.
     token = env_token or stored_token
-    source = "env" if env_token else ("app_config" if stored_token else None)
+    source = "env" if env_token else ("universal" if stored_token else None)
 
     expires_at: datetime | None = None
     days_remaining: float | None = None
@@ -389,8 +434,8 @@ def token_status(db: Session | None = None, project_id: int | None = None) -> di
     configured = bool(token)
     if not configured:
         hint = (
-            "Paste a Figma personal access token below and Save (stored in app_configs, never "
-            "returned in full). Or set FIGMA_ACCESS_TOKEN in data/config/.env."
+            "Paste a universal Figma personal access token below and Save (encrypted at application level, "
+            "reused across all projects). Or set FIGMA_ACCESS_TOKEN in data/config/.env."
         )
     elif expired:
         hint = (
@@ -449,9 +494,30 @@ def update_project_figma_config(
 
     prior_effective_token = resolve_figma_token(db, project.id)
     if clear_token:
-        _delete_config_key(db, project.id, TOKEN_CONFIG_KEY)
-        _delete_config_key(db, project.id, TOKEN_SAVED_AT_KEY)
-        _clear_cached_figma_account(db, project.id)
+        for key in (
+            TOKEN_CONFIG_KEY,
+            TOKEN_SAVED_AT_KEY,
+            ACCOUNT_ID_KEY,
+            ACCOUNT_EMAIL_KEY,
+            ACCOUNT_HANDLE_KEY,
+            ACCOUNT_CHECKED_AT_KEY,
+        ):
+            _delete_universal_key(db, key)
+        # Remove any legacy per-project rows too so a cleared token cannot resurrect via migration.
+        db.execute(
+            delete(AppConfig).where(
+                AppConfig.key.in_(
+                    (
+                        TOKEN_CONFIG_KEY,
+                        TOKEN_SAVED_AT_KEY,
+                        ACCOUNT_ID_KEY,
+                        ACCOUNT_EMAIL_KEY,
+                        ACCOUNT_HANDLE_KEY,
+                        ACCOUNT_CHECKED_AT_KEY,
+                    )
+                )
+            )
+        )
         # Old account's cached 429 window must not block a replacement token.
         from app.services.figma_rate_limit import clear_rate_limit_block
 
@@ -462,10 +528,9 @@ def update_project_figma_config(
         value = figma_access_token.strip()
         if value:
             # Never log the token. Saving resets the 90-day validity clock (UTC).
-            _upsert_config_value(db, project.id, TOKEN_CONFIG_KEY, value)
-            _upsert_config_value(
+            _upsert_universal_value(db, TOKEN_CONFIG_KEY, value, is_secret=True)
+            _upsert_universal_value(
                 db,
-                project.id,
                 TOKEN_SAVED_AT_KEY,
                 datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             )
@@ -724,9 +789,8 @@ def fetch_figma_file(
             "ok": False,
             "mode": "export_only",
             "file_key": key,
-            "message": "FIGMA_ACCESS_TOKEN not configured. Live fetch skipped. "
-            "Use POST /api/figma/ingest with an on-disk export, or set FIGMA_ACCESS_TOKEN "
-            "in data/config/.env and retry fetch.",
+            "message": "No universal Figma token configured. Configure it in Figma & Flow "
+            "(or set FIGMA_ACCESS_TOKEN in data/config/.env) and retry fetch.",
             "token": token_status(db, project.id),
         }
 
@@ -744,12 +808,6 @@ def fetch_figma_file(
                 node_id = None
     # Selected-node caches are isolated from full-file caches and from other credentials.
     scope_key = key + ("_node_" + node_id.replace(":", "-") + "_" + hashlib.sha256(token.encode()).hexdigest()[:16] if node_id else "")
-    if persist_config:
-        if file_url:
-            project.figma_file_url = file_url.strip() or project.figma_file_url
-        project.figma_file_key = key
-        db.commit()
-        db.refresh(project)
 
     started_ts = time.time()
     set_fetch_progress(
@@ -867,8 +925,58 @@ def fetch_figma_file(
                 "token": {"configured": True, "source": token_status(db, project.id).get("source")},
             }
         except RuntimeError as exc:
-            if re.search(r"HTTP (401|403|404)\b|Selected Figma node not returned|Select an application screen", str(exc)):
-                return {"ok": False, "mode": "api_error", "file_key": key, "message": str(exc)}
+            err_msg = str(exc)
+            if re.search(r"HTTP 401\b", err_msg):
+                return {
+                    "ok": False,
+                    "mode": "api_error",
+                    "file_key": key,
+                    "http_status": 401,
+                    "message": "Figma rejected the universal token (HTTP 401 — invalid or expired token). Update the universal token and retry.",
+                }
+            if re.search(r"HTTP 403\b", err_msg):
+                return {
+                    "ok": False,
+                    "mode": "api_error",
+                    "file_key": key,
+                    "http_status": 403,
+                    "message": "Figma denied access to this file (HTTP 403 — universal token lacks permission for this Figma file or is expired).",
+                }
+            if re.search(r"HTTP 404\b|Selected Figma node not returned", err_msg):
+                return {
+                    "ok": False,
+                    "mode": "api_error",
+                    "file_key": key,
+                    "http_status": 404,
+                    "message": (
+                        "Figma file or selected node not found (HTTP 404). "
+                        "Verify the Figma URL, file key, node-id, and that the file is accessible to the configured universal token."
+                    ),
+                }
+            if re.search(r"Select an application screen", err_msg):
+                return {"ok": False, "mode": "api_error", "file_key": key, "http_status": 400, "message": err_msg}
+            m_5xx = re.search(r"HTTP (5\d\d)\b", err_msg)
+            if m_5xx:
+                code_5xx = int(m_5xx.group(1))
+                served = _serve_cached_fetch(
+                    db,
+                    project,
+                    key=key,
+                    scope_key=scope_key,
+                    data_source="cache",
+                    message_prefix=f"Figma upstream error HTTP {code_5xx}; served cached snapshot",
+                    rate_limit=rate_limit_state(db, project.id),
+                )
+                if served:
+                    return served
+                return {
+                    "ok": False,
+                    "mode": "api_error",
+                    "file_key": key,
+                    "http_status": code_5xx,
+                    "message": f"Figma API returned server error HTTP {code_5xx}. Existing project data was preserved; retry shortly.",
+                    "token": {"configured": True, "source": token_status(db, project.id).get("source")},
+                }
             served = _serve_cached_fetch(
                 db,
                 project,
@@ -999,6 +1107,12 @@ def fetch_figma_file(
             scope_node_id=node_id,
             bytes_received=len(raw),
         )
+        if persist_config:
+            if file_url:
+                project.figma_file_url = file_url.strip() or project.figma_file_url
+            project.figma_file_key = key
+            db.commit()
+            db.refresh(project)
         result = _archive_normalized_fetch(
             db,
             project,

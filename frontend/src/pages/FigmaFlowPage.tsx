@@ -184,7 +184,7 @@ export function FigmaFlowPage() {
         api.figmaConfig(),
         api.figmaConnectionStatus(false),
         api.navFlowDiagnostics().catch(() => null),
-        api.screens({ q: search || undefined, limit: 500, removed: true }).catch(() => ({ total: 0, items: [] })),
+        api.screens({ q: search || undefined, limit: 100, removed: true }).catch(() => ({ total: 0, items: [] })),
         api.figmaReadiness(false).catch(() => null),
         api.figmaHierarchy().catch(() => null),
       ])
@@ -266,6 +266,30 @@ export function FigmaFlowPage() {
 
   const elementText = (el: ScreenElement) =>
     (el.text || el.expected_copy || '').trim() || '—'
+
+  const toggleElementExclusion = async (el: ScreenElement) => {
+    const nextExcluded = !Boolean(el.excluded_from_ui)
+    setBusy(`el-excl-${el.id}`)
+    setError(null)
+    try {
+      const res = await api.setElementUiExclusion(el.id, {
+        excluded_from_ui: nextExcluded,
+        exclusion_reason: nextExcluded ? 'Excluded from UI verification (UI-LOC-001)' : null,
+      })
+      setElements((prev) =>
+        prev.map((item) => (item.id === el.id ? { ...item, ...res.element } : item)),
+      )
+      setMessage(
+        nextExcluded
+          ? `Excluded '${el.name || el.element_key}' from UI verification.`
+          : `Included '${el.name || el.element_key}' in UI verification.`,
+      )
+    } catch (e: unknown) {
+      setError(errText(e))
+    } finally {
+      setBusy(null)
+    }
+  }
 
   const saveConfig = async () => {
     setBusy('config')
@@ -362,7 +386,7 @@ export function FigmaFlowPage() {
       const cfg = await api.updateFigmaConfig({ clear_token: true })
       setConfig(cfg)
       setFigmaToken('')
-      setMessage('Figma token removed from project config.')
+      setMessage('Universal Figma token removed.')
     } catch (e: unknown) {
       setError(errText(e))
     } finally {
@@ -430,15 +454,15 @@ export function FigmaFlowPage() {
       if (finalProgress && finalProgress.status !== 'idle') {
         setFetchProgress(finalProgress)
       } else {
-        setFetchProgress({
+        setFetchProgress((prev) => ({
           project_id: project?.id ?? 0,
           status: ok ? 'completed' : 'failed',
           stage: ok ? 'completed' : 'failed',
           label: ok ? 'Figma fetch complete' : 'Figma fetch did not complete',
           detail: msg,
-          percent: 100,
+          percent: ok ? 100 : (prev?.percent && prev.percent < 100 ? prev.percent : 0),
           elapsed_ms: Date.now() - fetchStartedAt,
-        })
+        }))
       }
       const cfg = await api.figmaConfig()
       setConfig(cfg)
@@ -1126,8 +1150,8 @@ export function FigmaFlowPage() {
         <div className="border-b border-border px-4 py-3">
           <h2 className="font-display font-semibold">Figma configuration</h2>
           <p className="text-xs text-muted">
-            Project URL / file_key stored in DB. Personal access token is stored in{' '}
-            <span className="font-mono">app_configs</span> (masked on GET, never logged). Optional env:{' '}
+            Project URL / file_key stored per project. Universal personal access token is encrypted in{' '}
+            <span className="font-mono">ai_settings</span> and reused across all projects (masked on GET, never logged). Optional env:{' '}
             <span className="font-mono">FIGMA_ACCESS_TOKEN</span>.
             {config
               ? ` · token ${config.token_configured ? `yes (${config.token_source})` : 'not set'}`
@@ -1336,9 +1360,9 @@ export function FigmaFlowPage() {
           )
         })()}
         <div className="border-t border-border px-4 py-3 space-y-3">
-          <h3 className="text-sm font-semibold">Configure Figma token</h3>
+          <h3 className="text-sm font-semibold">Configure universal Figma token</h3>
           <p className="text-xs text-muted">
-            Stored securely in the portal database only — never in browser localStorage or server logs.
+            Stored encrypted at application level and reused across all projects — never in browser localStorage or server logs.
           </p>
           <div className="flex flex-wrap items-end gap-3">
             <div className="min-w-[280px] flex-1">
@@ -1362,7 +1386,7 @@ export function FigmaFlowPage() {
             <Button variant="secondary" onClick={saveToken} disabled={!!busy || !figmaToken.trim()}>
               {busy === 'token' ? 'Saving…' : config?.token_configured ? 'Update token' : 'Save token'}
             </Button>
-            {config?.token_configured && config.token_source === 'app_config' ? (
+            {config?.token_configured && (config.token_source === 'universal' || config.token_source === 'app_config') ? (
               <Button variant="secondary" onClick={clearToken} disabled={!!busy}>
                 Remove token
               </Button>
@@ -1427,7 +1451,7 @@ export function FigmaFlowPage() {
                 ) : null}
               </div>
             ) : (
-              <div className="text-muted">No token configured — paste a personal access token and Save to enable live Figma fetch.</div>
+              <div className="text-muted">No universal token configured — paste a personal access token and Save to enable live Figma fetch across all projects.</div>
             )}
           </div>
         </div>
@@ -1962,6 +1986,7 @@ export function FigmaFlowPage() {
                     <th className="px-4 py-2 font-medium">Name / key</th>
                     <th className="px-4 py-2 font-medium">Type</th>
                     <th className="px-4 py-2 font-medium">Text</th>
+                    <th className="px-4 py-2 font-medium">UI Scope</th>
                     <th className="px-4 py-2 font-medium">Preview</th>
                   </tr>
                 </thead>
@@ -1974,6 +1999,17 @@ export function FigmaFlowPage() {
                       </td>
                       <td className="px-4 py-2 text-muted">{el.type || '—'}</td>
                       <td className="px-4 py-2 text-muted max-w-[200px] break-words">{elementText(el)}</td>
+                      <td className="px-4 py-2">
+                        <Button
+                          size="sm"
+                          variant={el.excluded_from_ui ? 'secondary' : 'ghost'}
+                          disabled={!!busy}
+                          title={el.exclusion_reason || 'Toggle explicit UI verification exclusion (UI-LOC-001)'}
+                          onClick={() => void toggleElementExclusion(el)}
+                        >
+                          {el.excluded_from_ui ? 'Excluded (Re-include)' : 'Exclude from UI'}
+                        </Button>
+                      </td>
                       <td className="px-4 py-2">
                         {el.preview_url ? (
                           <img

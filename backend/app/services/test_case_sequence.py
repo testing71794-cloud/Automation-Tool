@@ -47,7 +47,7 @@ SOURCE_QA = "QA"
 SOURCE_PENDING = "Pending QA"
 ORDER_QUESTION_PREFIX = "tc-seq:order:"
 CONFLICT_QUESTION_PREFIX = "dfd:conflict:"
-MISSING_LOCATOR_NOTE = "locator missing in Figma — blocked for automation"
+MISSING_LOCATOR_NOTE = "Excluded: no valid Figma or approved developer locator (informational)"
 AUTOMATABLE = frozenset({"figma_locator", "developer_locator"})
 STEP_MARKER = f"[{TC_SEQ_RULE_ID}]"
 
@@ -114,7 +114,11 @@ def build_sequence_context(db: Session, project_id: int, *, platform: str = "and
                 td = _loads(tc.test_data, {})
                 have = td.get("tc_seq_element_verification") if isinstance(td.get("tc_seq_element_verification"), list) else []
                 have_ids = {m.get("element_id") for m in have if isinstance(m, dict)}
-                if all(m["element_id"] in have_ids for m in exp):
+                asrt_ids = {
+                    a.get("element_id") for a in (td.get("assertions") or [])
+                    if isinstance(a, dict) and (a.get("automation_id") or a.get("locator_key"))
+                }
+                if all((m["element_id"] in have_ids or m["element_id"] in asrt_ids) for m in exp):
                     ui_screens_complete.add(tc.screen_id)
     ctx["ui_case_screens"] = ui_screens
     ctx["ui_case_screens_complete"] = ui_screens_complete
@@ -338,8 +342,14 @@ def resolve_sequence(ctx: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def element_manifest(ctx: dict[str, Any], screen_id: int | None) -> list[dict[str, Any]]:
-    """Every Figma element of the screen; locator from Figma first, else a developer-provided identifier."""
+def element_coverage_breakdown(ctx: dict[str, Any], screen_id: int | None) -> dict[str, Any]:
+    """CANONICAL SINGLE SOURCE OF TRUTH (UI-LOC-001 + TC-SEQ-001) for UI verification elements.
+
+    Eligible verification elements contain ONLY applicable non-removed elements that have
+    a valid Figma-sourced locator or an approved developer-provided locator, excluding
+    explicitly out-of-scope elements. Ordinary elements without locators are tracked
+    separately under ``excluded`` as informational coverage metadata (never blocked).
+    """
     from app.services.developer_locators import LABEL as DEVELOPER_LABEL, SOURCE as DEVELOPER_SOURCE
     from app.services.test_generator import _locator_key_for
 
@@ -348,38 +358,110 @@ def element_manifest(ctx: dict[str, Any], screen_id: int | None) -> list[dict[st
     for l in sorted(locs.values(), key=lambda x: (x.source == DEVELOPER_SOURCE, x.id or 0)):
         if l.figma_element_node_id:
             by_node.setdefault(l.figma_element_node_id, l)
-    out: list[dict[str, Any]] = []
+
+    eligible: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    extracted_count = 0
     for el in ctx["elements_by_screen"].get(screen_id, []):
+        if getattr(el, "screen_removed", False):
+            continue
+        extracted_count += 1
+        scope_low = (getattr(el, "element_scope", None) or "").strip().lower()
         loc = locs.get(el.element_key) or locs.get(_locator_key_for(el)) or by_node.get(el.figma_component_node)
         is_dev = bool(loc is not None and loc.source == DEVELOPER_SOURCE)
-        out.append(
+        if bool(getattr(el, "excluded_from_ui", False)) or scope_low == "out_of_scope":
+            is_explicit = bool(getattr(el, "excluded_from_ui", False))
+            excluded.append(
+                {
+                    "element_id": el.id,
+                    "element_key": el.element_key,
+                    "figma_element_name": el.name,
+                    "figma_node_id": el.figma_component_node,
+                    "type": el.type,
+                    "locator_key": loc.element_key if loc else None,
+                    "strategy": loc.strategy if loc else None,
+                    "value": loc.value if loc else None,
+                    "automation": "excluded_explicit" if is_explicit else "excluded_out_of_scope",
+                    "locator_source": (DEVELOPER_LABEL if is_dev else "Figma") if loc else None,
+                    "note": (
+                        (getattr(el, "exclusion_reason", None) or "Excluded: approved element exclusion (UI-LOC-001)")
+                        if is_explicit
+                        else "Excluded: out of scope (informational)"
+                    ),
+                }
+            )
+            continue
+        if loc is None:
+            excluded.append(
+                {
+                    "element_id": el.id,
+                    "element_key": el.element_key,
+                    "figma_element_name": el.name,
+                    "figma_node_id": el.figma_component_node,
+                    "type": el.type,
+                    "locator_key": None,
+                    "strategy": None,
+                    "value": None,
+                    "automation": "excluded_no_locator",
+                    "locator_source": None,
+                    "note": MISSING_LOCATOR_NOTE,
+                }
+            )
+            continue
+        eligible.append(
             {
                 "element_id": el.id,
                 "element_key": el.element_key,
                 "figma_element_name": el.name,
                 "figma_node_id": el.figma_component_node,
                 "type": el.type,
-                "locator_key": loc.element_key if loc else None,
-                "strategy": loc.strategy if loc else None,
-                "value": loc.value if loc else None,
-                "automation": ("developer_locator" if is_dev else "figma_locator") if loc else "blocked_missing_locator",
-                "locator_source": (DEVELOPER_LABEL if is_dev else "Figma") if loc else None,
-                "note": None if loc else MISSING_LOCATOR_NOTE,
+                "locator_key": loc.element_key,
+                "strategy": loc.strategy,
+                "value": loc.value,
+                "automation": "developer_locator" if is_dev else "figma_locator",
+                "locator_source": DEVELOPER_LABEL if is_dev else "Figma",
+                "note": None,
             }
         )
-    return out
+    return {
+        "extracted_count": extracted_count,
+        "eligible": eligible,
+        "excluded": excluded,
+        "eligible_count": len(eligible),
+        "excluded_count": len(excluded),
+    }
 
 
-def element_step_text(ctx: dict[str, Any], screen_id: int, manifest: list[dict[str, Any]]) -> str:
+def element_manifest(ctx: dict[str, Any], screen_id: int | None) -> list[dict[str, Any]]:
+    """Canonical eligible UI verification elements (applicable Figma or approved developer locators only)."""
+    return element_coverage_breakdown(ctx, screen_id)["eligible"]
+
+
+def element_step_text(
+    ctx: dict[str, Any],
+    screen_id: int,
+    manifest: list[dict[str, Any]],
+    *,
+    excluded_count: int | None = None,
+) -> str:
     sc = ctx["screens"][screen_id]
-    blocked = sum(1 for m in manifest if m["automation"] not in AUTOMATABLE)
-    dev = sum(1 for m in manifest if m["automation"] == "developer_locator")
-    located = f"{len(manifest) - blocked} with Figma locator" if not dev else (
-        f"{len(manifest) - blocked - dev} with Figma locator, {dev} with developer-provided locator")
+    if excluded_count is None:
+        excluded_count = element_coverage_breakdown(ctx, screen_id)["excluded_count"]
+    eligible = [m for m in manifest if m.get("automation") in AUTOMATABLE]
+    dev = sum(1 for m in eligible if m.get("automation") == "developer_locator")
+    located_count = len(eligible)
+    if located_count == 0:
+        return (
+            f"{STEP_MARKER} No automated UI verification coverage is available for "
+            f"'{sc.name or sc.screen_code}' (0 locator-supported elements; "
+            f"{excluded_count} elements excluded without locators)"
+        )
+    located = f"{located_count} with Figma locator" if not dev else (
+        f"{located_count - dev} with Figma locator, {dev} with developer-provided locator")
     return (
-        f"{STEP_MARKER} Verify all {len(manifest)} Figma elements of '{sc.name or sc.screen_code}' with "
-        f"SoftAssertionCollector ({located}, {blocked} {MISSING_LOCATOR_NOTE}; "
-        "see element verification list)"
+        f"{STEP_MARKER} Verify {located_count} locator-supported elements of "
+        f"'{sc.name or sc.screen_code}' with SoftAssertionCollector ({located}; "
+        f"{excluded_count} elements excluded without locators)"
     )
 
 
@@ -422,8 +504,21 @@ def _execution_has_step(steps: str | None, text: str) -> bool:
     return any(_NUMBERED_RE.sub("", ln).strip() == text for ln in (steps or "").splitlines())
 
 
+def _has_soft_assert_verification(case: TestCase, td: dict[str, Any], expected: list[dict[str, Any]]) -> bool:
+    """Validate structured SoftAssertionCollector plan without brittle exact-string step matching."""
+    steps_txt = case.steps or ""
+    if "softassertioncollector" in steps_txt.lower() or STEP_MARKER.lower() in steps_txt.lower():
+        return True
+    meta = td.get("metadata") if isinstance(td.get("metadata"), dict) else {}
+    if meta.get("soft_assertion_collector") is True:
+        return True
+    assertions = td.get("assertions") if isinstance(td.get("assertions"), list) else []
+    asrt_keys = {str(a.get("automation_id") or a.get("locator_key") or "").strip() for a in assertions if isinstance(a, dict)}
+    return bool(expected) and all((m.get("value") in asrt_keys or m.get("locator_key") in asrt_keys) for m in expected)
+
+
 def validate_sequence_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
-    """complete / incomplete (element verification missing — correctable) / blocked_by_qa (sequence unresolved)."""
+    """complete / incomplete (eligible locator-supported verification missing) / blocked_by_qa."""
     seq = ctx["sequence"]
     sid = case.screen_id
     info = seq["screens"].get(sid) if sid is not None else None
@@ -441,7 +536,9 @@ def validate_sequence_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any
         "missing": [],
         "blocking_gaps": [],
         "blocking_clarification_ids": [],
+        "element_extracted_total": 0,
         "element_total": 0,
+        "elements_excluded_without_locator": 0,
         "elements_blocked_for_automation": 0,
         "correctable": False,
     }
@@ -462,35 +559,62 @@ def validate_sequence_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any
         result["blocking_gaps"] = blockers
         result["blocking_clarification_ids"] = _blocking_ids(ctx, blockers)
 
-    expected = element_manifest(ctx, sid)
+    breakdown = element_coverage_breakdown(ctx, sid)
+    expected = breakdown["eligible"]
+    result["_eligible"] = expected
+    result["_excluded"] = breakdown["excluded"]
+    result["element_extracted_total"] = breakdown["extracted_count"]
     result["element_total"] = len(expected)
-    result["elements_blocked_for_automation"] = sum(1 for m in expected if m["automation"] not in AUTOMATABLE)
-    is_ui_case = case_rank(case) == 0
-    has_suite_ui_case = sid in (ctx.get("ui_case_screens_complete") or set())
-    require_full_elements = is_ui_case or not has_suite_ui_case
-    result["element_coverage_scope"] = "per_case_full_screen" if require_full_elements else "suite_level_ui_case"
-    if expected and require_full_elements:
+    result["elements_excluded_without_locator"] = breakdown["excluded_count"]
+    # UI-LOC-001: ordinary missing UI locators are informational exclusions, never automation blockers.
+    result["elements_blocked_for_automation"] = 0
+
+    _is_ui_only = (case.test_type or "").strip().lower() in {"ui", "ui verification"} or str(
+        ((_loads(case.test_data, {}) or {}).get("category") or "")
+    ).lower() == "ui"
+    result["element_coverage_scope"] = "per_case_eligible_ui" if _is_ui_only else "objective_scoped"
+    if expected and _is_ui_only:
         td = _loads(case.test_data, {})
         have = td.get("tc_seq_element_verification") if isinstance(td.get("tc_seq_element_verification"), list) else []
-        have_ids = {m.get("element_id") for m in have if isinstance(m, dict)}
+        have_by_id = {m.get("element_id"): m for m in have if isinstance(m, dict) and m.get("element_id") is not None}
+        asrt_by_id = {
+            a.get("element_id"): a for a in (td.get("assertions") or [])
+            if isinstance(a, dict) and a.get("element_id") is not None and (a.get("automation_id") or a.get("locator_key"))
+        }
+        asrt_vals = {
+            str(a.get("automation_id") or a.get("locator_key") or "").strip()
+            for a in (td.get("assertions") or [])
+            if isinstance(a, dict)
+        }
         names = {m["element_id"]: m["figma_element_name"] or m["element_key"] for m in expected}
-        missing_ids = [m["element_id"] for m in expected if m["element_id"] not in have_ids]
+        missing_ids = [
+            m["element_id"]
+            for m in expected
+            if (
+                m["element_id"] not in have_by_id
+                and m["element_id"] not in asrt_by_id
+                and m.get("value") not in asrt_vals
+                and m.get("locator_key") not in asrt_vals
+            )
+        ]
         if missing_ids:
             sample = ", ".join(f"'{names[i]}'" for i in missing_ids[:5])
             result["missing"].append(
-                f"{len(missing_ids)} of {len(expected)} element(s) of the target screen are not verified ({sample}"
+                f"{len(missing_ids)} of {len(expected)} locator-supported element(s) of the target screen are not verified ({sample}"
                 + (", …" if len(missing_ids) > 5 else "") + ")"
             )
-        elif [
-            {k: v for k, v in m.items() if k != "strategy"} if isinstance(m, dict) else m
-            for m in have
-        ] != [
-            {k: v for k, v in m.items() if k != "strategy"}
-            for m in expected
-        ]:
-            result["missing"].append("Element verification list is out of date with the current Figma elements/locators")
-        if not _execution_has_step(case.steps, element_step_text(ctx, sid, expected)):
-            result["missing"].append("Step verifying all target-screen elements (SoftAssertionCollector) is missing")
+        elif have:
+            stale = [
+                m for m in expected
+                if m["element_id"] in have_by_id and (
+                    have_by_id[m["element_id"]].get("value") != m.get("value")
+                    or have_by_id[m["element_id"]].get("locator_key") != m.get("locator_key")
+                )
+            ]
+            if stale:
+                result["missing"].append("Eligible element verification list is out of date with current Figma/developer locators")
+        if not _has_soft_assert_verification(case, td, expected):
+            result["missing"].append("SoftAssertionCollector verification for eligible target-screen elements is missing")
     if result["missing"]:
         result["correctable"] = True
         if result["status"] == STATUS_COMPLETE:
@@ -549,16 +673,24 @@ def _with_element_step(steps: str | None, text: str) -> str:
 
 
 def correct_case(ctx: dict[str, Any], case: TestCase, v: dict[str, Any], *, actor: str) -> dict[str, Any]:
-    """Add full element verification list + step for UI cases (or when no suite-level UI case exists)."""
+    """Add eligible locator-supported element verification + SoftAssertionCollector step ONLY for UI Verification cases."""
     sid = case.screen_id
-    if v.get("element_coverage_scope") == "suite_level_ui_case":
+    is_ui = (case.test_type or "").strip().lower() in {"ui", "ui verification"} or str(
+        ((_loads(case.test_data, {}) or {}).get("category") or "")
+    ).lower() == "ui"
+    if not is_ui:
         return {"changed_fields": [], "requires_reapproval": False, "elements_added": 0}
-    manifest = element_manifest(ctx, sid)
+    bd = element_coverage_breakdown(ctx, sid)
+    manifest = bd["eligible"]
+    excluded = bd["excluded"]
     td = _loads(case.test_data, {})
     meta = dict(td.get("metadata") or {}) if isinstance(td.get("metadata"), dict) else {}
     prior = td.get("tc_seq_element_verification") if isinstance(td.get("tc_seq_element_verification"), list) else []
-    prior_ids = {m.get("element_id") for m in prior if isinstance(m, dict)}
-    new_steps = _with_element_step(case.steps, element_step_text(ctx, sid, manifest)) if manifest else case.steps
+    prior_ids = {m.get("element_id") for m in prior if isinstance(m, dict) and m.get("automation") in AUTOMATABLE}
+    new_steps = _with_element_step(
+        case.steps,
+        element_step_text(ctx, sid, manifest, excluded_count=bd["excluded_count"]),
+    ) if (manifest or excluded) else case.steps
     changed = ["steps"] if new_steps != case.steps else []
     reapproval = False
     if changed and (case.approval_status or "").lower() == "approved":
@@ -583,6 +715,10 @@ def correct_case(ctx: dict[str, Any], case: TestCase, v: dict[str, Any], *, acto
         case.approved_at = None
         reapproval = True
     td["tc_seq_element_verification"] = manifest
+    meta["excluded_elements_without_locator"] = excluded
+    meta["excluded_without_locator_count"] = bd["excluded_count"]
+    meta["locator_supported_element_count"] = bd["eligible_count"]
+    meta["soft_assertion_collector"] = True
     td["metadata"] = meta
     case.steps = new_steps
     case.test_data = _dumps(td)
@@ -608,7 +744,10 @@ def _record(case: TestCase, v: dict[str, Any], index: int) -> bool:
         "tc_seq_path_screen_ids": v["sequence_path_screen_ids"],
         "application_nav_path_screen_ids": v["sequence_path_screen_ids"],
         "execution_sequence_index": index,
-        "element_coverage_scope": v.get("element_coverage_scope", "per_case_full_screen"),
+        "element_coverage_scope": v.get("element_coverage_scope", "per_case_eligible_ui"),
+        "element_extracted_total": v.get("element_extracted_total", 0),
+        "locator_supported_element_count": v.get("element_total", 0),
+        "excluded_without_locator_count": v.get("elements_excluded_without_locator", 0),
         "tc_seq_blocking_clarification_ids": v["blocking_clarification_ids"],
         "tc_seq_missing": v["missing"],
     }
@@ -755,13 +894,16 @@ def apply_sequence_rule(
     for idx, tc in enumerate(cases, start=1):
         v = validate_sequence_case(ctx, tc)
         before[v["status"]] += 1
-        if correct and v["correctable"] and (only is None or tc.case_id in only):
-            info = correct_case(ctx, tc, v, actor=actor)
-            corrected.append(tc.case_id)
-            elements_added += info["elements_added"]
-            if info["requires_reapproval"]:
-                reapproval.append(tc.case_id)
-            v = validate_sequence_case(ctx, tc)
+        if correct and (only is None or tc.case_id in only):
+            _is_ui = case_rank(tc) == 0
+            if v["correctable"] or (_is_ui and tc.screen_id is not None and "tc_seq_element_verification" not in _loads(tc.test_data, {})):
+                info = correct_case(ctx, tc, v, actor=actor)
+                if info["changed_fields"] or info["elements_added"]:
+                    corrected.append(tc.case_id)
+                elements_added += info["elements_added"]
+                if info["requires_reapproval"]:
+                    reapproval.append(tc.case_id)
+                v = validate_sequence_case(ctx, tc)
         if correct:
             old_index = tc.sequence_index
             _record(tc, v, idx)
@@ -834,25 +976,17 @@ def refresh_locator_manifests_for_project(
     Preserves existing approval_status so attaching newly extracted Figma locators never demotes
     already-approved manual test cases while keeping element verification lists 100% up to date.
     """
+    from app.services.ui_verification_rules import reconcile_case_ui_rules
+
     ctx = build_sequence_context(db, project_id, platform=platform)
     cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
     refreshed: list[str] = []
     for tc in cases:
         if tc.screen_id is None or tc.screen_id not in ctx["screens"]:
             continue
-        v = validate_sequence_case(ctx, tc)
-        if v.get("element_coverage_scope") != "per_case_full_screen" or not v.get("missing"):
-            continue
-        manifest = element_manifest(ctx, tc.screen_id)
-        if not manifest:
-            continue
-        td = _loads(tc.test_data, {})
-        if not isinstance(td, dict):
-            td = {}
-        td["tc_seq_element_verification"] = manifest
-        tc.steps = _with_element_step(tc.steps, element_step_text(ctx, tc.screen_id, manifest))
-        tc.test_data = _dumps(td)
-        refreshed.append(tc.case_id)
+        res = reconcile_case_ui_rules(tc, ctx=ctx)
+        if res["changed"]:
+            refreshed.append(tc.case_id)
     if refreshed:
         db.flush()
     return {"refreshed_count": len(refreshed), "refreshed_case_ids": refreshed}
@@ -865,5 +999,7 @@ def sequence_status_for_case(db: Session, project_id: int, case_id: str, *, plat
         return {"status": STATUS_BLOCKED, "reasons": [f"Test case {case_id} not found"], "validation": None}
     ctx = build_sequence_context(db, project_id, platform=platform)
     v = validate_sequence_case(ctx, tc)
-    v["element_verification"] = element_manifest(ctx, tc.screen_id)
+    bd = element_coverage_breakdown(ctx, tc.screen_id)
+    v["element_verification"] = bd["eligible"]
+    v["excluded_elements"] = bd["excluded"]
     return {"status": v["status"], "reasons": reasons_for(ctx, v), "validation": v}

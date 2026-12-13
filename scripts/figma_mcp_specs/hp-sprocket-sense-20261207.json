@@ -1,0 +1,45 @@
+{
+ "project_id": 1,
+ "project_slug": "hp-sprocket-sense",
+ "file_key": "Hrbjf7Nv9NdIg7jFIe8WDQ",
+ "via": "Figma MCP (plugin-figma-figma: get_metadata / get_design_context, read-only)",
+ "fetched_at": "2026-12-07T18:46:00+05:30",
+ "raw_dir": "data/reference_docs/hp-sprocket-sense/figma_exports/figma_mcp/20261207/raw",
+ "out_dir": "data/reference_docs/hp-sprocket-sense/figma_exports/figma_mcp/20261207",
+ "mcp_calls": {"create_session": 1, "get_metadata": 9, "get_design_context": 8, "get_design_context_rate_limited": 1,
+               "stopped_reason": "Figma MCP tool call limit (Starter plan) reached on the 9th get_design_context call (node 8224:55821 HM_03A)"},
+ "blocked_file_keys": {"HeaWV0034supsHU5jV92Ma": "Not accessible to the Figma MCP account (edit access error, checked once by the main agent)"},
+ "metadata_files": {
+  "get_metadata_1540-9008_Main_Flows.xml": {"page": "-> Main Flows (1540:9008)", "rank": 0},
+  "get_metadata_2147-6612_Connection_Setup_Flows.xml": {"page": "-> Connection & Setup Flows (2147:6612)", "rank": 1},
+  "get_metadata_5414-38135_Connection_Set_Up_Flows_All_Devices.xml": {"page": "-> Connection & Set Up Flows (All Devices) (5414:38135)", "rank": 2},
+  "get_metadata_5414-38134_Firmware_Update_Flows_All_Devices.xml": {"page": "-> Firmware Update Flows (All Devices) (5414:38134)", "rank": 3},
+  "get_metadata_5185-61530_Firmware_Update_Flows.xml": {"page": "-> Firmware Update Flows (5185:61530)", "rank": 4},
+  "get_metadata_2210-13561_iOS_Errors.xml": {"page": "-> Error Pop Ups (2210:4642)", "rank": 5},
+  "get_metadata_2215-28029_Android_Errors.xml": {"page": "-> Error Pop Ups (2210:4642)", "rank": 5},
+  "get_metadata_4836-43374_DE_02A.xml": {"page": "-> Main Flows (1540:9008)", "rank": 0, "layer_tree_of": "4836:43374"}
+ },
+ "design_context_files": [
+  "get_design_context_2215-28034_Android_Errors_row1.txt",
+  "get_design_context_2215-28056_Android_Errors_row2.txt",
+  "get_design_context_2210-13566_iOS_Errors_row1.txt",
+  "get_design_context_2210-13578_iOS_Errors_row2.txt",
+  "get_design_context_3138-9502_DE_00.txt",
+  "get_design_context_1540-9095_HM_01.txt"
+ ],
+ "other_raw_files": ["get_metadata_pages.txt", "get_design_context_1540-9360_sparse_too_large.xml", "get_design_context_4843-44945_sparse_too_large.xml"],
+ "documents": {
+  "Android_Errors": {"section": "Android Errors", "section_node_id": "2215:28029", "platform": "android",
+                     "import_all_frames_under": ["2215:28034", "2215:28056"]},
+  "iOS_Errors": {"section": "iOS Errors", "section_node_id": "2210:13561", "platform": "ios",
+                 "import_all_frames_under": ["2210:13566", "2210:13578"]},
+  "Bluetooth_Firmware_Update_Flows": {"section": "Bluetooth Firmware Update Flows", "match_names": true},
+  "DE_Devices": {"section": "[DE] Devices", "match_names": true},
+  "HM_Hamburger_Menu": {"section": "[HM] Hamburger Menu", "match_names": true},
+  "ON_02_Log_In": {"section": "ON_02_Log In", "candidate_only": true},
+  "ON_02_Log_In_ON_04": {"section": "ON_02_Log In [ON_04]", "candidate_only": true}
+ },
+ "notes": {
+  "HP600 Errors": "Section 7089:84424 (HP600_01A..01L) was not fetched (MCP limit). Project 1 already has HP600_01A..01L screens 276-284/269-271 (nodes 15300:100593..100604, from the primary export)."
+ }
+}

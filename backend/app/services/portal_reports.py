@@ -86,6 +86,8 @@ def script_issues(db: Session, script: GeneratedScript) -> tuple[str, list[str]]
         pass
     elif readiness == ScriptReadinessStatus.DRAFT:
         issues.append("Draft script — regenerate or verify design-time locators")
+    elif readiness == ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE:
+        issues.append("No Automated UI Coverage: 0 applicable elements with valid Figma or approved developer-provided locators")
     elif readiness in (ScriptReadinessStatus.BLOCKED, ScriptReadinessStatus.PENDING_DEVELOPER_ID) and script.syntax_valid:
         try:
             sem = json.loads(script.semantic_json or "{}")
@@ -122,6 +124,7 @@ def script_validation_report(
         "offline_simulation_passed": 0,
         "design_ready": 0,
         "pending_developer_id": 0,
+        "no_automated_ui_coverage": 0,
         "pending_runtime_validation": 0,
         "runtime_verified": 0,
         "validation_failed": 0,
@@ -148,6 +151,8 @@ def script_validation_report(
             val_summary["design_ready"] += 1
         elif vs == "Pending Developer ID Implementation":
             val_summary["pending_developer_id"] += 1
+        elif vs == "No Automated UI Coverage":
+            val_summary["no_automated_ui_coverage"] += 1
         elif vs == "Runtime Verified":
             val_summary["runtime_verified"] += 1
         elif vs == "Validation Failed":

@@ -101,11 +101,151 @@ def _qa_ref(cid: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _sync_approved_qa_nav_edges(
+    db: Session,
+    project_id: int,
+    screens: dict[int, Screen],
+    flow_rows: dict[int, NavFlow],
+    clarifs: list[QAClarification],
+) -> None:
+    """Persist approved QA navigation answers and active documented DFD edges into nav_flows."""
+    from app.models import DfdNavigationEdge, DfdVersion
+
+    active_pairs: set[tuple[int, int]] = set()
+    for f in flow_rows.values():
+        if not _loads(f.steps_json, {}).get("superseded_by"):
+            active_pairs.add((f.from_screen_id, f.to_screen_id))
+
+    dirty = False
+    for q in clarifs:
+        if q.status != "approved" or q.category != "navigation":
+            continue
+        meta = _loads(q.answer_meta_json, {})
+        ev = meta.get("resolution_evidence") if isinstance(meta.get("resolution_evidence"), dict) else {}
+        for eid in ev.get("edge_ids") or []:
+            try:
+                fid = int(eid)
+            except (TypeError, ValueError):
+                continue
+            f = flow_rows.get(fid)
+            if f is None:
+                continue
+            p = _loads(f.steps_json, {})
+            if p.get("superseded_by") and (f.from_screen_id, f.to_screen_id) not in active_pairs:
+                p["restored_from_superseded_by"] = p.pop("superseded_by")
+                p["restored_by_qa_id"] = q.id
+                f.steps_json = _dumps(p)
+                active_pairs.add((f.from_screen_id, f.to_screen_id))
+                dirty = True
+
+        src_id = meta.get("from_screen_id")
+        dst_id = meta.get("to_screen_id")
+        if src_id is not None and dst_id is not None:
+            try:
+                src_i, dst_i = int(src_id), int(dst_id)
+            except (TypeError, ValueError):
+                src_i, dst_i = -1, -1
+            if src_i in screens and dst_i in screens and src_i != dst_i and (src_i, dst_i) not in active_pairs:
+                fkey = f"qa.nav.{q.id}.{src_i}->{dst_i}"[:240]
+                existing = next((r for r in flow_rows.values() if r.flow_key == fkey), None)
+                if existing is None:
+                    trig = meta.get("trigger") if isinstance(meta.get("trigger"), dict) else {
+                        "type": "QA_APPROVED",
+                        "label": str(meta.get("action_label") or q.answer or "")[:180],
+                        "locatorId": meta.get("locator_id"),
+                    }
+                    payload = {
+                        "kind": "resolved_edge",
+                        "evidence": "qa_clarification",
+                        "resolution_source": meta.get("resolution_source") or "Manual QA Approval",
+                        "qa_clarification_id": q.id,
+                        "trigger": trig,
+                        "platform": meta.get("platform"),
+                    }
+                    existing = NavFlow(
+                        project_id=project_id,
+                        flow_key=fkey,
+                        from_screen_id=src_i,
+                        to_screen_id=dst_i,
+                        steps_json=_dumps(payload),
+                    )
+                    db.add(existing)
+                    db.flush()
+                    flow_rows[existing.id] = existing
+                    active_pairs.add((src_i, dst_i))
+                    dirty = True
+
+    doc_edges = db.scalars(
+        select(DfdNavigationEdge)
+        .join(DfdVersion, DfdVersion.id == DfdNavigationEdge.version_id)
+        .where(
+            DfdNavigationEdge.project_id == project_id,
+            DfdNavigationEdge.status == "approved",
+            DfdNavigationEdge.is_start.is_(False),
+            DfdNavigationEdge.edge_type != "alternative",
+            DfdVersion.approval_status == "approved",
+        )
+        .order_by(DfdNavigationEdge.id)
+    ).all()
+    for de in doc_edges:
+        if de.source_screen_id not in screens or de.target_screen_id not in screens:
+            continue
+        if de.nav_flow_id and de.nav_flow_id in flow_rows:
+            f = flow_rows[de.nav_flow_id]
+            p = _loads(f.steps_json, {})
+            if p.get("superseded_by") and (f.from_screen_id, f.to_screen_id) not in active_pairs:
+                p["restored_from_superseded_by"] = p.pop("superseded_by")
+                p["restored_by_dfd_edge_id"] = de.id
+                f.steps_json = _dumps(p)
+                active_pairs.add((f.from_screen_id, f.to_screen_id))
+                dirty = True
+        elif (de.source_screen_id, de.target_screen_id) not in active_pairs:
+            fkey = f"dfd.edge.{de.id}.{de.source_screen_id}->{de.target_screen_id}"[:240]
+            payload = {
+                "kind": "resolved_edge",
+                "evidence": "approved_dfd",
+                "resolution_source": "Approved DFD",
+                "dfd_edge_id": de.id,
+                "dfd_version_id": de.version_id,
+                "dfd_label": de.label,
+                "dfd_edge_type": de.edge_type,
+                "dfd_action": de.action,
+                "dfd_condition": de.condition,
+                "trigger": {
+                    "type": "SWIPE" if de.action in ("swipe", "swipe_or_tap") and de.direction else ("AFTER_TIMEOUT" if de.action == "auto" else "ON_CLICK"),
+                    "label": de.label,
+                    "locatorId": None,
+                    **({"direction": de.direction} if de.direction else {}),
+                },
+            }
+            nf = NavFlow(
+                project_id=project_id,
+                flow_key=fkey,
+                from_screen_id=de.source_screen_id,
+                to_screen_id=de.target_screen_id,
+                steps_json=_dumps(payload),
+            )
+            db.add(nf)
+            db.flush()
+            de.nav_flow_id = nf.id
+            flow_rows[nf.id] = nf
+            active_pairs.add((de.source_screen_id, de.target_screen_id))
+            dirty = True
+    if dirty:
+        db.flush()
+
+
 def build_nav_path_context(db: Session, project_id: int, *, platform: str = "android") -> dict[str, Any]:
     screens = {s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()}
     flow_rows = {
         f.id: f for f in db.scalars(select(NavFlow).where(NavFlow.project_id == project_id)).all()
     }
+    clarifs = list(
+        db.scalars(
+            select(QAClarification).where(QAClarification.project_id == project_id).order_by(QAClarification.id)
+        ).all()
+    )
+    _sync_approved_qa_nav_edges(db, project_id, screens, flow_rows, clarifs)
     adj: dict[int, list[dict[str, Any]]] = {}
     in_deg: dict[int, int] = {sid: 0 for sid in screens}
     self_edges: dict[int, list[dict[str, Any]]] = {}
@@ -115,6 +255,9 @@ def build_nav_path_context(db: Session, project_id: int, *, platform: str = "and
         if payload.get("superseded_by"):
             continue
         if payload.get("kind") == "unresolved" and payload.get("resolution") == "clarified":
+            continue
+        edge_plat = str(payload.get("platform") or "").strip().lower()
+        if edge_plat and edge_plat != "both" and edge_plat != (platform or "").lower():
             continue
         src, dst = f.from_screen_id, f.to_screen_id
         if src not in screens or dst not in screens:
@@ -156,11 +299,6 @@ def build_nav_path_context(db: Session, project_id: int, *, platform: str = "and
             continue
         locators_by_screen.setdefault(loc.screen_id, {}).setdefault(loc.element_key, loc)
 
-    clarifs = list(
-        db.scalars(
-            select(QAClarification).where(QAClarification.project_id == project_id).order_by(QAClarification.id)
-        ).all()
-    )
     open_nav_by_screen: dict[int, list[QAClarification]] = {}
     by_key: dict[str, QAClarification] = {}
     for q in clarifs:
@@ -690,6 +828,14 @@ def _transient_screen_meta(
 
 
 def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_screen_id: int) -> list[dict[str, Any]]:
+    cache_key = (
+        tuple((e.get("id"), e.get("from"), e.get("to")) for e in path),
+        target_screen_id,
+    )
+    steps_cache: dict[Any, list[dict[str, Any]]] = ctx.setdefault("_path_steps_cache", {})
+    cached = steps_cache.get(cache_key)
+    if cached is not None:
+        return [dict(s) for s in cached]
     screens = ctx["screens"]
     entry = ctx["entry"]["screen_id"]
     steps: list[dict[str, Any]] = [
@@ -701,20 +847,20 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
         {"kind": "launch", "text": "Launch the application", "expected": "Application process starts"},
     ]
 
-    def _verify(sid: int, *, is_transient: bool = False) -> dict[str, Any]:
+    def _sync_target(sid: int, *, is_transient: bool = False) -> dict[str, Any]:
         sc = screens[sid]
         anchors = _screen_anchors(ctx, sid)
         anchor_txt = f" [{', '.join(a[2] for a in anchors)}]" if anchors else ""
         t_meta = _transient_screen_meta(ctx, sid, explicit_transient=is_transient)
         step: dict[str, Any] = {
-            "kind": "verify_screen",
+            "kind": "sync_target",
             "screen_id": sid,
             "screen_name": sc.name or sc.screen_code,
             "figma_node_id": sc.figma_node_id,
             "anchors": anchors,
             "is_transient": t_meta["is_transient"],
-            "text": f"Wait for and verify '{sc.name or sc.screen_code}' is displayed{anchor_txt}",
-            "expected": f"'{sc.name or sc.screen_code}' is displayed",
+            "text": f"Synchronize on target screen '{sc.name or sc.screen_code}'{anchor_txt}",
+            "expected": "",
         }
         if t_meta["observation_window_s"] is not None:
             step["observation_window_s"] = t_meta["observation_window_s"]
@@ -726,8 +872,7 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
             step["auto_destination_screen_id"] = t_meta["auto_destination_screen_id"]
         return step
 
-    first_is_auto = bool(path and (_edge_action(ctx, path[0]) or {}).get("kind") == "auto")
-    steps.append(_verify(entry, is_transient=first_is_auto))
+    # NAV-PATH-001 + UI-LOC-001: actionable transitions + minimum sync ONLY (no intermediate screen assertions).
     for idx_edge, edge in enumerate(path):
         src = screens[edge["from_screen_id"]]
         dst = screens[edge["to_screen_id"]]
@@ -736,10 +881,10 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
         dst_name = dst.name or dst.screen_code
         if action.get("kind") == "tap":
             if action.get("locator_key"):
-                text = f"On '{src_name}', tap '{action['locator_key']}'"
+                text = f"On '{src_name}', tap '{action['locator_key']}' to navigate to '{dst_name}'"
             elif action.get("device_content_desc") or action.get("value"):
                 label = action.get("device_content_desc") or action.get("value")
-                text = f"On '{src_name}', tap content-desc '{label}' (Device Navigation Observation)"
+                text = f"On '{src_name}', tap content-desc '{label}' to navigate to '{dst_name}' (Device Navigation Observation)"
             elif action.get("trigger_name"):
                 src_note = (
                     "Approved DFD trigger; locator missing in Figma — manual verification supported, blocked for automation"
@@ -748,10 +893,10 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
                 )
                 text = f"On '{src_name}', tap '{action['trigger_name']}' ({src_note})"
             else:
-                text = action.get("text") or f"On '{src_name}', tap the navigation control"
+                text = action.get("text") or f"On '{src_name}', tap the navigation control to navigate to '{dst_name}'"
         elif action.get("kind") == "input":
             trig_lbl = action.get("trigger_name") or "complete form input"
-            text = f"On '{src_name}', {trig_lbl} (Approved DFD)"
+            text = f"On '{src_name}', {trig_lbl} to navigate to '{dst_name}' (Approved DFD)"
         elif action.get("kind") == "auto":
             t_sec = action.get("timeout_ms")
             src_meta = _transient_screen_meta(ctx, src.id, explicit_transient=True)
@@ -763,7 +908,7 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
             obs_s = round(min(max((exp_s or 5.0) + 2.0, 3.0), 10.0), 2)
             t_hint = f" ({exp_s}s)" if exp_s is not None else ""
             src_lbl = "Approved DFD" if edge.get("evidence") == "approved_dfd" else "Figma after-timeout"
-            text = f"On '{src_name}', wait for the automatic transition{t_hint} ({src_lbl})"
+            text = f"Wait for automatic transition from '{src_name}' to '{dst_name}'{t_hint} ({src_lbl})"
             action = {
                 **action,
                 "source_anchors": _screen_anchors(ctx, src.id),
@@ -772,7 +917,11 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
                 "observation_window_s": obs_s,
             }
         else:
-            text = f"On '{src_name}', swipe {action.get('direction')}"
+            text = f"On '{src_name}', swipe {action.get('direction')} to navigate to '{dst_name}'"
+            action = {
+                **action,
+                "destination_anchors": _screen_anchors(ctx, dst.id),
+            }
         condition = (edge.get("payload") or {}).get("condition")
         if condition:
             action = {**action, "condition": condition, "requires_test_data": True}
@@ -785,26 +934,14 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
                 "from_screen_id": src.id,
                 "to_screen_id": dst.id,
                 "text": text,
-                "expected": f"App navigates to '{dst_name}'",
+                "expected": "",
             }
         )
-        next_action_kind = (
-            (_edge_action(ctx, path[idx_edge + 1]) or {}).get("kind")
-            if idx_edge + 1 < len(path)
-            else None
-        )
-        next_is_auto = next_action_kind == "auto"
-        # An unannotated intermediate pager slide between two swipes (e.g. Onboarding Step 2
-        # with 0 Figma Automation IDs) is transient when passing through to an anchored target;
-        # the slide's own test cases (dst.id == target_screen_id) still require Figma anchors.
-        intermediate_swipe_pass_through = (
-            dst.id != target_screen_id
-            and action.get("kind") == "swipe"
-            and next_action_kind == "swipe"
-            and not _screen_anchors(ctx, dst.id)
-        )
-        steps.append(_verify(dst.id, is_transient=(next_is_auto or intermediate_swipe_pass_through)))
-    return steps
+    if path or target_screen_id == entry:
+        t_meta_target = _transient_screen_meta(ctx, target_screen_id)
+        steps.append(_sync_target(target_screen_id, is_transient=t_meta_target["is_transient"]))
+    steps_cache[cache_key] = steps
+    return [dict(s) for s in steps]
 
 
 # ---------------------------------------------------------------------------
@@ -837,10 +974,55 @@ def _mentions_screen(line: str, name: str, all_names: list[str]) -> bool:
     return not any(len(o) > len(n) and n in o.lower() and o.lower() in low for o in all_names)
 
 
-def _blocking_refs_for_gap(ctx: dict[str, Any], screen_ids: list[int]) -> list[int]:
+_BACK_NAV_RE = re.compile(r"\bback\b", re.IGNORECASE)
+
+
+def _clarification_applies_to_edge(q: QAClarification, edge: dict[str, Any], screens: dict[int, Screen]) -> bool:
+    key = q.question_key or ""
+    if key.startswith(EDGE_ACTION_QUESTION_PREFIX):
+        return str(edge.get("id")) == key[len(EDGE_ACTION_QUESTION_PREFIX):]
+    ev = _loads(q.evidence_json, {})
+    q_text = f"{q.question or ''} {ev.get('node_name') or ''}"
+    payload = edge.get("payload") or {}
+    trig = payload.get("trigger") if isinstance(payload.get("trigger"), dict) else {}
+    edge_text = " ".join(
+        str(x or "")
+        for x in (edge.get("flow_key"), trig.get("name"), trig.get("label"), payload.get("dfd_label"), payload.get("dfd_action"))
+    )
+    if _BACK_NAV_RE.search(q_text) and not _BACK_NAV_RE.search(edge_text):
+        return False
+    ev_codes = {str(c).lower() for c in (ev.get("screen_codes") or []) if c}
+    src = screens.get(edge.get("from_screen_id"))
+    dst = screens.get(edge.get("to_screen_id"))
+    if ev_codes and len(ev_codes) > 1 and src is not None and dst is not None:
+        if src.screen_code.lower() in ev_codes and dst.screen_code.lower() not in ev_codes:
+            return False
+    return True
+
+
+def _blocking_refs_for_gap(
+    ctx: dict[str, Any],
+    screen_ids: list[int],
+    *,
+    edge: dict[str, Any] | None = None,
+    target_screen_id: int | None = None,
+) -> list[int]:
     ids: list[int] = []
+    target_code = (
+        ctx["screens"][target_screen_id].screen_code.lower()
+        if target_screen_id is not None and target_screen_id in ctx["screens"]
+        else None
+    )
     for sid in screen_ids:
-        ids.extend(q.id for q in ctx["open_nav_by_screen"].get(sid, []))
+        for q in ctx["open_nav_by_screen"].get(sid, []):
+            if edge is not None and not _clarification_applies_to_edge(q, edge, ctx["screens"]):
+                continue
+            if edge is None and target_code is not None:
+                ev = _loads(q.evidence_json, {})
+                ev_codes = {str(c).lower() for c in (ev.get("screen_codes") or []) if c}
+                if _BACK_NAV_RE.search(q.question or "") and target_code not in ev_codes and target_code not in (q.question or "").lower():
+                    continue
+            ids.append(q.id)
     return sorted(set(ids))
 
 
@@ -880,7 +1062,7 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
         if candidates:
             reach = _reachable(ctx, candidates[0])
             if target not in reach:
-                result["related_clarification_ids"] = _blocking_refs_for_gap(ctx, reach)
+                result["related_clarification_ids"] = _blocking_refs_for_gap(ctx, reach, target_screen_id=target)
         return result
 
     path = resolve_launch_path(ctx, target)
@@ -893,7 +1075,7 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
             [dedicated.id] if dedicated is not None and dedicated.status != "dismissed" else []
         )
         # Open questions on reachable screens may also open a path, but they are not the direct blocker.
-        result["related_clarification_ids"] = _blocking_refs_for_gap(ctx, reach)
+        result["related_clarification_ids"] = _blocking_refs_for_gap(ctx, reach, target_screen_id=target)
         result["blocking_gaps"].append(
             {
                 "gap": "unreachable_target",
@@ -909,7 +1091,7 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
     for e in path:
         action = _edge_action(ctx, e)
         if action is None:
-            refs = _blocking_refs_for_gap(ctx, [e["from_screen_id"]])
+            refs = _blocking_refs_for_gap(ctx, [e["from_screen_id"]], edge=e)
             result["status"] = STATUS_BLOCKED
             result["blocking_clarification_ids"].extend(refs)
             result["blocking_gaps"].append(
@@ -940,12 +1122,11 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
     expected = build_path_steps(ctx, path, target)
     result["expected_path_steps"] = expected
     for st in expected:
-        if st["kind"] == "verify_screen" and not st["anchors"]:
+        if st["kind"] in {"verify_screen", "sync_target"} and not st["anchors"]:
             result["warnings"].append(f"No Figma anchor locator for screen '{st['screen_name']}'")
 
     # TC-SEQ-001 element-verification steps never count as navigation verification.
     lines = [ln for ln in _step_lines(case.steps) if not ln.startswith("[TC-SEQ-001]")]
-    all_names = [s.name or s.screen_code for s in screens.values()]
     if not lines or not _CLEAN_STATE_RE.search(lines[0]):
         result["missing"].append("Step 1 must be clean-state app initialization")
     launch_idx = next((i for i, ln in enumerate(lines) if _LAUNCH_RE.search(ln)), None)
@@ -953,48 +1134,36 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
         result["missing"].append("App launch step missing")
     cursor = launch_idx if launch_idx is not None else -1
     for st in expected[2:]:
-        if st["kind"] == "verify_screen":
-            idx = next(
-                (
-                    i
-                    for i in range(cursor + 1, len(lines))
-                    if _VERIFY_RE.search(lines[i]) and _mentions_screen(lines[i], st["screen_name"], all_names)
-                ),
-                None,
-            )
-            if idx is None:
-                result["missing"].append(f"Verify step for screen '{st['screen_name']}' missing or out of order")
-            else:
-                cursor = idx
-        elif st.get("kind") == "auto":
+        # Rule 3: Navigation only requires clean state, launch, and actionable transitions —
+        # NEVER independent intermediate screen verification assertions!
+        if st["kind"] in {"verify_screen", "sync_target", "auto"}:
             continue
+        candidates = (
+            [f"swipe {st.get('direction')}"]
+            if st.get("kind") == "swipe"
+            else [
+                str(c)
+                for c in (
+                    st.get("locator_key"),
+                    st.get("matched_from_figma_trigger_name"),
+                    st.get("trigger_name"),
+                    st.get("device_content_desc"),
+                )
+                if c
+            ]
+        )
+        idx = next(
+            (
+                i
+                for i in range(cursor + 1, len(lines))
+                if any(tok.lower() in lines[i].lower() for tok in candidates)
+            ),
+            None,
+        )
+        if idx is None:
+            result["missing"].append(f"Navigation action '{st['text']}' missing or out of order")
         else:
-            candidates = (
-                [f"swipe {st.get('direction')}"]
-                if st.get("kind") == "swipe"
-                else [
-                    str(c)
-                    for c in (
-                        st.get("locator_key"),
-                        st.get("matched_from_figma_trigger_name"),
-                        st.get("trigger_name"),
-                        st.get("device_content_desc"),
-                    )
-                    if c
-                ]
-            )
-            idx = next(
-                (
-                    i
-                    for i in range(cursor + 1, len(lines))
-                    if any(tok.lower() in lines[i].lower() for tok in candidates)
-                ),
-                None,
-            )
-            if idx is None:
-                result["missing"].append(f"Navigation action '{st['text']}' missing or out of order")
-            else:
-                cursor = idx
+            cursor = idx
 
     td = _loads(case.test_data, {})
     meta = td.get("metadata") if isinstance(td.get("metadata"), dict) else {}
@@ -1061,7 +1230,6 @@ def correct_case(ctx: dict[str, Any], case: TestCase, validation: dict[str, Any]
     prev_expected = case.expected_result or ""
     marker = f"Navigation path ({NAV_PATH_RULE_ID}):"
     original_expected = prev_expected.split("\n\nTest results:\n", 1)[-1] if marker in prev_expected else prev_expected
-    new_expected = marker + "\n" + _numbered([s["expected"] for s in path_steps])
     td = _loads(case.test_data, {})
     meta = dict(td.get("metadata") or {}) if isinstance(td.get("metadata"), dict) else {}
     test_results = original_expected.strip()
@@ -1079,8 +1247,8 @@ def correct_case(ctx: dict[str, Any], case: TestCase, validation: dict[str, Any]
             f"and confirm no unintended navigation occurs [{RESOLUTION_SOURCE_KB_RULE}]."
         )
         test_results = f"{test_results}\n{stay_note}".strip()
-    if test_results:
-        new_expected += "\n\nTest results:\n" + test_results
+    # Rule 3: Expected Results describe ONLY the test case objective, never intermediate NAV-PATH-001 steps.
+    new_expected = test_results
 
     changed_fields = []
     if new_steps != (case.steps or ""):

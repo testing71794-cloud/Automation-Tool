@@ -96,7 +96,16 @@ def is_error_or_unsuccessful_navigation(
     if candidates and source_id is not None and source_id not in candidates:
         return False, "Documented destination candidates exclude the source screen; ask QA."
 
-    path_name = str((data.get("path") or {}).get("name") or "").strip()
+    raw_path = data.get("path")
+    if isinstance(raw_path, dict):
+        path_name = str(raw_path.get("name") or "").strip()
+    elif isinstance(raw_path, list):
+        path_name = " ".join(
+            str(item.get("name") if isinstance(item, dict) else item or "").strip()
+            for item in raw_path
+        ).strip()
+    else:
+        path_name = str(raw_path or "").strip()
     map_nodes = " ".join(str(x) for x in (data.get("map_nodes") or []) if x)
     trigger = data.get("trigger") if isinstance(data.get("trigger"), dict) else {}
     trigger_blob = " ".join(

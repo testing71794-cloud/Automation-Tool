@@ -4,6 +4,21 @@
 
 [Project 7 Android developer handoff](PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md) records the three proposed locator mappings and includes a ready-to-send developer note. The eight affected cases remain blocked pending developer confirmation.
 
+## Core Logic Alignment (`UI-LOC-001` / `NAV-PATH-001` / `TC-SEQ-001`), Zero-Coverage Readiness & UI/UX Upgrade — 2026-12-13 (Antigravity)
+
+- Schema v16 adds `Element.excluded_from_ui` and `Element.exclusion_reason` (`POST /api/elements/{id}/exclusion`), preserved across Figma sync/refresh and enforced in `element_coverage_breakdown()` / `classify_ui_element()`.
+- Added `ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE` across readiness, validation, reports, Excel export, and execution planning (excluded from executable suites).
+- Consolidated `Review Test Cases`, `Improve Test Cases`, and unified `Fix Coverage Gaps` (`POST /api/test-cases/fix-coverage-gaps`) behind one TestCases toolbar workflow with AI suggestion & importer normalization.
+- Upgraded `TestCasesPage.tsx`, `FigmaFlowPage.tsx`, `ScriptsPage.tsx`, and `AppShell.tsx`; synced `.cursor/rules/portal-core.mdc` and `.agents/rules/portal-core.md` with `AGENTS.md`.
+- Verified: 37/37 backend pytest (7 suites), `tsc --noEmit`, `npm run lint` (`0` errors), `npm run build`, Project 7 idempotent reconciliation (`201` cases), protected engine `0 diff`. Live device execution pending.
+
+## Project 7 Consolidated Appium Integration & Unified Portal Execution — 2026-12-11 (Antigravity)
+
+- Reconciled all `131` Project 7 (`Test Demo New Sprocket Live`) cases in `data/portal.db`: `34` retained primary/functional cases (`21` runnable in DFD order, `13` blocked) and `97` consolidated secondary cases retained with `consolidated_into:<primary>` history and `automation_tag='Manual'` to prevent duplicate execution.
+- Integrated consolidated `support/sprocket_runtime.py`, `support/locator_catalog.json`, `case_manifest.json`, `test_data.json`, `pytest.ini`, and `34` retained `tests/test_auto_ui_*.py` into `data/scripts/projects/test-demo-new-sprocket-live/android/`, plus shared `backend/app/services/script_helpers_v2.py` improvements (single `8s` polling deadline, async launch for transient Splash).
+- Unified portal execution `run-ac241e028d2e` (`12m3s`) on `ZA222RFQ75`: `21/21` `clean-state.json` verified (`ok: true, executed: true`), `1` full pass (`AUTO-UI-0121`), `16` automated-portion passes (`partial`), `1` transient setup `WebDriverException` (`AUTO-UI-0005`, which passed in `run-1224b8d63fbf` & `run-a8a20de3d5e8`), `2` genuine APK defects (`AUTO-UI-0001` missing `launch_splash_logo_sense`, `AUTO-UI-0017` missing `onboarding_link_terms`), `1` controlled fixture skip (`AUTO-UI-0105`). Downloadable `report.xlsx` (`41518` bytes) & `report.html` (`20183` bytes) generated under `data/reports/run-ac241e028d2e/`.
+- Backend regression (`6` modules: `test_batch4_scripts_adapter_reports.py`, `test_batch5_workflow_dashboard_isolation.py`, `test_nav_path_001.py`, `test_portal_reports.py`, `test_release_guardrails.py`, `test_phases_2_to_6_parallel_workers.py`): **35 passed** (`test_phases_2_to_6_parallel_workers.py` updated to mock `subprocess.Popen`); protected execution engine: **0 diff**.
+
 ## Project 7 editable-field approval — 2026-12-10
 
 The user approved checking Full Name, Email, and Password on AUTO-UI-0032, 0036, 0040, 0044, 0092, 0096, 0100 and 0104. Portal records QA-1419 through QA-1426 and their versioned KB entries were verified in SQLite. The generator consumes each case's approved node list only for its recorded platform, screen and Figma version. The existing case definitions and portal script files were preserved.

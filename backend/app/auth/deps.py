@@ -46,7 +46,7 @@ def enforce_route_auth(
     user = get_current_user(request, db)
     perm = lookup_route_permission(request.method, path)
     if perm is False:
-        raise HTTPException(403, "API route not authorized")
+        raise HTTPException(403, f"API route not authorized ({request.method} /api{path})")
     if perm is None:
         return
     project_id = _project_id_for_request(request, db)

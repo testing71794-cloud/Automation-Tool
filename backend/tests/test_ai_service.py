@@ -140,15 +140,16 @@ def test_retry_transient_then_success_and_unreported_usage_stays_null(ai_env):
     assert out.tokens_total is None and out.usage_reported is False
 
 
-def test_quota_switches_cursor_models_then_gemini_fallback(ai_env):
+def test_quota_switches_cursor_models_without_gemini_fallback(ai_env):
     pid = _project()
-    ai_env["cursor"].responses = [AiQuotaExceeded("usage limit")] * 3
-    ai_env["gemini"] = FakeProvider("gemini", [ProviderResult("gemini", "gemini-2.5-flash", data=json.loads(EXPL))])
+    ai_env["cursor"].responses = [AiQuotaExceeded("usage limit")] * 2 + [
+        ProviderResult("cursor", "gpt-5.4-medium", data=json.loads(EXPL))
+    ]
     out = _run(pid)
     models = [c[0] for c in ai_env["cursor"].calls]
-    assert models == ["auto", "composer-2.5", "gpt-5.4-medium"]
-    assert out.status == "ok" and out.provider == "gemini"
-    assert [t["result"] for t in out.fallback_trail] == ["quota_exhausted"] * 3 + ["ok"]
+    assert models == ["composer-2.5", "auto", "gpt-5.4-medium"]
+    assert out.status == "ok" and out.provider == "cursor" and out.model == "gpt-5.4-medium"
+    assert [t["result"] for t in out.fallback_trail] == ["quota_exhausted", "quota_exhausted", "ok"]
 
 
 def test_quota_exhausted_without_fallback(ai_env):
@@ -209,7 +210,7 @@ def test_module_disable_and_not_configured(ai_env):
 
 def test_provider_error_message_redacts_key(ai_env):
     pid = _project()
-    ai_env["cursor"] = FakeProvider("cursor", [AiProviderError(f"boom {CURSOR_KEY}")], models=[])
+    ai_env["cursor"] = FakeProvider("cursor", [AiProviderError(f"boom {CURSOR_KEY}")] * 2, models=[])
     with SessionLocal() as db:
         config_store.update_config(db, {"cursor_model": "composer-2.5"}, "t")
     out = _run(pid)
@@ -444,7 +445,7 @@ def test_ai_buttons_disabled_message_when_not_configured():
     client = _client()
     r = client.post(f"/api/ai/analyse?project_id={pid}", json={"action": "explain_issue", "title": "x", "details": "y"}).json()
     assert r["resolved_by"] == "manual_qa" and r["ai"]["status"] == "not_configured"
-    assert r["availability"]["available"] is False and "Gemini API key" in r["availability"]["reason"]
+    assert r["availability"]["available"] is False and "Cursor API key" in r["availability"]["reason"]
 
 
 def _questions(pid: int, n: int) -> list[int]:
@@ -463,7 +464,7 @@ def _questions(pid: int, n: int) -> list[int]:
 def test_job_quota_pause_resume_and_cancel(ai_env):
     pid = _project("Job")
     ids = _questions(pid, 10)
-    ai_env["cursor"] = FakeProvider("cursor", [AiQuotaExceeded("limit")], models=[])
+    ai_env["cursor"] = FakeProvider("cursor", [AiQuotaExceeded("limit")] * 2, models=[])
     with SessionLocal() as db:
         config_store.update_config(db, {"cursor_model": "composer-2.5"}, "t")
         job = jobs.create_job(db, pid, "qa_suggestions", items=ids, actor="t")

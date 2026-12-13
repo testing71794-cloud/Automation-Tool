@@ -89,6 +89,8 @@ export function LocatorsPage() {
   const [selectedLocatorDetail, setSelectedLocatorDetail] = useState<any | null>(null)
   const [showRuntimeDiag, setShowRuntimeDiag] = useState(false)
   const [showIdReview, setShowIdReview] = useState(false)
+  const [runtimeDiscoveryReport, setRuntimeDiscoveryReport] = useState<any | null>(null)
+  const [runtimeSearch, setRuntimeSearch] = useState('')
   const [toolBusy, setToolBusy] = useState(false)
 
   const load = async (opts?: { pageOverride?: number; qOverride?: string; statusOverride?: string; screenOverride?: string }) => {
@@ -317,10 +319,17 @@ export function LocatorsPage() {
     setMessage(null)
     setError(null)
     try {
-      const res = await api.missingLocators(platform)
+      const [res, rt] = await Promise.all([
+        api.missingLocators(platform),
+        api.runtimeDiscoveryTargets(platform),
+      ])
       setMissingReport(res)
+      setRuntimeDiscoveryReport({ ...rt, status: 'preview' })
       setMessage(
-        `Missing locator scan: ${res.missing_element_count} element(s), ${res.missing_case_key_count} case key(s)`,
+        `Figma mapping scan: ${res.missing_element_count} unmapped element(s), ${res.missing_case_key_count} case key(s) · ` +
+        `Runtime discovery targets: ${rt.target_count ?? 0} missing/unverified, ` +
+        `${rt.unverified_figma_count ?? 0} unverified Figma ID(s), ` +
+        `${rt.non_interactive_skipped_count ?? 0} non-interactive skipped.`,
       )
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
@@ -402,6 +411,55 @@ export function LocatorsPage() {
     }
   }
 
+  const runRuntimeAutoDiscovery = async () => {
+    setToolBusy(true)
+    setMessage(null)
+    setError(null)
+    try {
+      const targetsData = await api.runtimeDiscoveryTargets(platform)
+      setRuntimeDiscoveryReport({ ...targetsData, status: 'preview' })
+      setMessage(
+        `Runtime discovery scan: ${targetsData.target_count ?? 0} missing/unverified target(s), ` +
+        `${targetsData.unverified_figma_count ?? 0} unverified Figma ID(s), ` +
+        `${targetsData.non_interactive_skipped_count ?? 0} non-interactive validation/system trigger(s) skipped, ` +
+        `${targetsData.cached_verified_count ?? 0} cached verified.`,
+      )
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
+  const runRuntimeDiscoveryOnDevice = async () => {
+    setToolBusy(true)
+    setMessage(null)
+    setError(null)
+    try {
+      const data = await api.runRuntimeDiscovery({
+        platform,
+        app_package: appPackage || undefined,
+        authorize_device: true,
+        refresh_scripts: true,
+      })
+      setRuntimeDiscoveryReport(data)
+      if (!data.ok) {
+        setError(data.message || 'Runtime discovery could not complete.')
+      } else {
+        setMessage(
+          `Runtime discovery complete (app v${data.app_version || 'unknown'}): ` +
+          `${data.discovered_count ?? 0} verified alternative(s) stored, ` +
+          `${data.unresolved_count ?? 0} unresolved, ${data.refreshed_scripts_count ?? 0} script(s) refreshed.`,
+        )
+        await load()
+      }
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setToolBusy(false)
+    }
+  }
+
   const openEvidence = async (locatorId?: number) => {
     setToolBusy(true)
     setError(null)
@@ -443,6 +501,10 @@ export function LocatorsPage() {
               <ShieldAlert className="h-3.5 w-3.5" />
               Check Duplicates
             </Button>
+            <Button size="sm" variant="secondary" disabled={toolBusy} onClick={runRuntimeAutoDiscovery}>
+              <Smartphone className="h-3.5 w-3.5" />
+              Runtime Discovery
+            </Button>
             <Button
               size="sm"
               variant={showIdReview ? 'accent' : 'secondary'}
@@ -470,6 +532,129 @@ export function LocatorsPage() {
             load().catch(() => {})
           }}
         />
+      )}
+
+      {runtimeDiscoveryReport && (
+        <SectionCard
+          title="Automatic Runtime Locator Discovery"
+          subtitle="Figma Automation IDs are preserved as primary; runtime selectors are stored separately as verified alternatives"
+          actions={
+            <div className="flex items-center gap-2">
+              <Button size="sm" variant="accent" disabled={toolBusy} onClick={runRuntimeDiscoveryOnDevice}>
+                <Smartphone className="h-3.5 w-3.5" />
+                Run Non-Destructive Device Scan
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setRuntimeDiscoveryReport(null)}>
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+          }
+        >
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+            <div className="rounded border border-border p-2.5">
+              <div className="text-muted">Missing / Unverified</div>
+              <div className="text-lg font-semibold">{runtimeDiscoveryReport.target_count ?? 0}</div>
+            </div>
+            <div className="rounded border border-border p-2.5">
+              <div className="text-muted">Non-Interactive Skipped</div>
+              <div className="text-lg font-semibold">{runtimeDiscoveryReport.non_interactive_skipped_count ?? 0}</div>
+            </div>
+            <div className="rounded border border-border p-2.5">
+              <div className="text-muted">Cached Verified</div>
+              <div className="text-lg font-semibold">{runtimeDiscoveryReport.cached_verified_count ?? 0}</div>
+            </div>
+            <div className="rounded border border-border p-2.5">
+              <div className="text-muted">Discovered / Verified</div>
+              <div className="text-lg font-semibold text-pass">{runtimeDiscoveryReport.discovered_count ?? 0}</div>
+            </div>
+          </div>
+          {(runtimeDiscoveryReport.discovered?.length ?? 0) > 0 && (
+            <div className="mt-3 text-xs space-y-1">
+              <div className="font-semibold">Discovered &amp; Verified Alternatives</div>
+              {runtimeDiscoveryReport.discovered.slice(0, 10).map((d: any) => (
+                <div key={`${d.case_id}-${d.label}`} className="flex flex-wrap items-center gap-2 rounded bg-emerald-50/40 dark:bg-emerald-950/20 px-2.5 py-1.5 font-mono">
+                  <span className="font-semibold">{d.label}</span>
+                  <Badge className={statusBadge('verified')}>{d.strategy}</Badge>
+                  <span>{d.value}</span>
+                  <span className="text-muted">({d.matched_via}, {Math.round((d.confidence ?? 0) * 100)}%, v{d.app_version})</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {(runtimeDiscoveryReport.unresolved?.length ?? 0) > 0 && (
+            <div className="mt-3 text-xs space-y-1">
+              <div className="font-semibold">Unresolved Targets (Need Navigation to Screen or Dev ID)</div>
+              {runtimeDiscoveryReport.unresolved.slice(0, 10).map((u: any) => (
+                <div key={`${u.case_id}-${u.label}`} className="flex flex-wrap items-center gap-2 rounded bg-amber-50/40 dark:bg-amber-950/20 px-2.5 py-1.5">
+                  <span className="font-semibold">{u.case_id}</span>
+                  <span>{u.label}</span>
+                  <span className="text-muted">— {u.unresolved_reason || u.source_reason}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          {(() => {
+            const inventory: any[] = runtimeDiscoveryReport.targets || runtimeDiscoveryReport.unresolved || []
+            const needle = runtimeSearch.trim().toLowerCase()
+            const filtered = needle
+              ? inventory.filter((row) =>
+                  `${row.case_id} ${row.screen_name || ''} ${row.label || ''} ${row.expected_figma_id || ''} ${row.unresolved_reason || row.source_reason || ''}`
+                    .toLowerCase()
+                    .includes(needle),
+                )
+              : inventory
+            if (inventory.length === 0) return null
+            return (
+              <div className="mt-4 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold">
+                    Missing / Unverified Locator Inventory ({filtered.length} of {inventory.length})
+                  </div>
+                  <Input
+                    className="h-8 w-64 text-xs"
+                    placeholder="Filter by case, screen, element, reason..."
+                    value={runtimeSearch}
+                    onChange={(e) => setRuntimeSearch(e.target.value)}
+                  />
+                </div>
+                <div className="overflow-x-auto rounded border border-border max-h-80">
+                  <table className="w-full text-[11px]">
+                    <thead className="bg-slate-50/80 dark:bg-slate-900/50 border-b border-border sticky top-0">
+                      <tr className="text-left text-muted">
+                        <th className="p-2">Case ID</th>
+                        <th className="p-2">Screen</th>
+                        <th className="p-2">Element / Control</th>
+                        <th className="p-2">Expected Figma ID</th>
+                        <th className="p-2">Platform</th>
+                        <th className="p-2">Interactivity</th>
+                        <th className="p-2">Locator Status</th>
+                        <th className="p-2">Discovery Status</th>
+                        <th className="p-2">Runtime Alt</th>
+                        <th className="p-2">Unresolved Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/60">
+                      {filtered.map((row, idx) => (
+                        <tr key={`${row.case_id}-${row.screen_id}-${row.label}-${idx}`}>
+                          <td className="p-2 font-mono font-semibold whitespace-nowrap">{row.case_id}</td>
+                          <td className="p-2">{row.screen_name || `#${row.screen_id ?? '—'}`}</td>
+                          <td className="p-2 font-medium">{row.label}</td>
+                          <td className="p-2 font-mono text-muted">{row.expected_figma_id || '—'}</td>
+                          <td className="p-2 uppercase">{row.platform || platform}</td>
+                          <td className="p-2">{row.interactivity || row.target_kind || '—'}</td>
+                          <td className="p-2">{row.current_locator_status || 'missing'}</td>
+                          <td className="p-2">{row.runtime_discovery_status || 'pending_discovery'}</td>
+                          <td className="p-2 font-mono text-pass">{row.existing_runtime_alternative || '—'}</td>
+                          <td className="p-2 text-muted">{row.unresolved_reason || row.source_reason || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )
+          })()}
+        </SectionCard>
       )}
 
       {/* Simplified Design-Time Locator Repository KPIs (no runtime verification prerequisite) */}

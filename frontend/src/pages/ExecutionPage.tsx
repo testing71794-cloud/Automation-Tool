@@ -1302,9 +1302,13 @@ export function ExecutionPage() {
                 </Button>
               )}
               {runId && (
-                <Button variant="danger" onClick={cancel} disabled={!isRunActive || cancelling}>
+                <Button
+                  variant="danger"
+                  onClick={cancel}
+                  disabled={!isRunActive || cancelling || run?.status === 'cancelling' || Boolean(run?.cancel_requested)}
+                >
                   <Square className="h-3.5 w-3.5" />
-                  {cancelling ? 'Stopping…' : 'Stop Run'}
+                  {cancelling || run?.status === 'cancelling' || Boolean(run?.cancel_requested) ? 'Stopping…' : 'Stop Run'}
                 </Button>
               )}
               {detail?.execution?.report_excel && (
@@ -1504,28 +1508,34 @@ export function ExecutionPage() {
           }
         >
           <div className="space-y-4">
-            {Object.entries(preflightByDevice).map(([devKey, pf]) => (
+            {Object.entries(preflightByDevice).map(([devKey, pf]) => {
+              const checks: any[] = pf.checks || []
+              const checkOk = (c: any) =>
+                c.ok === true || c.status === 'pass' || c.status === 'ok' || c.status === 'not_applicable'
+              const allPassed = checks.every(checkOk)
+              const effectiveOk = Boolean(pf.ok) && allPassed
+              return (
               <div key={devKey} className="space-y-2">
                 <div className="flex items-center gap-2 text-xs font-semibold">
                   <Smartphone className="h-3.5 w-3.5 text-muted" />
                   <span>Target: {devKey}</span>
-                  <Badge className={statusBadge(pf.ok ? 'passed' : 'failed')}>
-                    {pf.ok ? 'All Checks Passed' : 'Attention Required'}
+                  <Badge className={statusBadge(effectiveOk ? 'passed' : 'failed')}>
+                    {effectiveOk ? 'All Checks Passed' : 'Attention Required'}
                   </Badge>
                 </div>
                 <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  {(pf.checks || []).map((c: any) => (
+                  {checks.map((c: any) => (
                     <div
                       key={`${devKey}-${c.name}`}
                       className={cn(
                         'rounded-lg border p-3 text-xs space-y-1',
-                        c.ok || c.status === 'pass'
+                        checkOk(c)
                           ? 'border-emerald-200 bg-emerald-50/40 dark:border-emerald-900/50 dark:bg-emerald-950/20'
                           : 'border-red-200 bg-red-50/40 dark:border-red-900/50 dark:bg-red-950/20',
                       )}
                     >
                       <div className="font-semibold flex items-center gap-1.5">
-                        {c.ok || c.status === 'pass' ? (
+                        {checkOk(c) ? (
                           <CheckCircle2 className="h-3.5 w-3.5 text-pass shrink-0" />
                         ) : (
                           <XCircle className="h-3.5 w-3.5 text-fail shrink-0" />
@@ -1533,14 +1543,15 @@ export function ExecutionPage() {
                         <span>{c.name}</span>
                       </div>
                       <div className="text-muted">{c.detail}</div>
-                      {!(c.ok || c.status === 'pass') && c.remediation && (
+                      {!checkOk(c) && c.remediation && (
                         <div className="text-blocked font-medium pt-0.5">{c.remediation}</div>
                       )}
                     </div>
                   ))}
                 </div>
               </div>
-            ))}
+              )
+            })}
           </div>
         </SectionCard>
       )}
@@ -1551,7 +1562,33 @@ export function ExecutionPage() {
           title="Live Execution Console"
           subtitle={
             detail?.execution
-              ? `Run ${detail.execution.run_id} · Passed ${detail.execution.passed} · Failed ${detail.execution.failed} · Blocked ${detail.execution.blocked}`
+              ? (() => {
+                  const res: any[] = detail.results || []
+                  const passed = res.length ? res.filter((r) => r.status === 'passed').length : (detail.execution.passed ?? 0)
+                  const failed = res.length ? res.filter((r) => r.status === 'failed').length : (detail.execution.failed ?? 0)
+                  const skipped = res.length ? res.filter((r) => r.status === 'skipped').length : (detail.execution.skipped ?? 0)
+                  const blocked = res.length ? res.filter((r) => r.status === 'blocked').length : (detail.execution.blocked ?? 0)
+                  const errored = res.length
+                    ? res.filter((r) => r.status === 'error' || r.status === 'error_infra').length
+                    : (detail.execution.error_infra ?? 0)
+                  const aborted = res.length
+                    ? res.filter((r) => r.status === 'aborted' || r.status === 'cancelled').length
+                    : 0
+                  const pending = res.length
+                    ? res.filter((r) => r.status === 'pending' || r.status === 'queued' || r.status === 'running').length
+                    : Math.max(0, (detail.execution.total ?? 0) - passed - failed - skipped - blocked - errored)
+                  const parts = [
+                    `Run ${detail.execution.run_id}`,
+                    `Passed ${passed}`,
+                    `Failed ${failed}`,
+                    `Skipped ${skipped}`,
+                    `Blocked ${blocked}`,
+                  ]
+                  if (errored) parts.push(`Error ${errored}`)
+                  if (aborted) parts.push(`Aborted ${aborted}`)
+                  if (pending) parts.push(`Pending ${pending}`)
+                  return parts.join(' · ')
+                })()
               : 'Logs stream in real time once execution starts'
           }
         >

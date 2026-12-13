@@ -641,6 +641,18 @@ def simulate_script_offline(
                     "skipped_without_driver": True,
                     "defects": [],
                 }
+            except Exception as exc:  # noqa: BLE001
+                defects.append(
+                    _defect("SIM_SKIP_ERROR", f"Offline simulation raised {type(exc).__name__}: {exc}")
+                )
+                return {
+                    "executed": True,
+                    "passed": False,
+                    "positive_passed": False,
+                    "negative_caught": False,
+                    "skipped_without_driver": False,
+                    "defects": defects,
+                }
 
         # Fast-forward time.sleep & shorten WebDriverWait timeout during offline mock execution
         class _FastWait:
@@ -801,8 +813,11 @@ def validate_script_full(
     # Never promote incomplete or semantically/simulation-failing scripts to Design Ready!
     eff_readiness = readiness_status
     pending_dev = readiness_status == ScriptReadinessStatus.PENDING_DEVELOPER_ID.value
+    no_ui_cov = readiness_status == ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE.value
     runtime_verified = readiness_status == ScriptReadinessStatus.RUNTIME_VERIFIED.value
-    if not static_ok or not logic_ok or (simulate and sim_ok is False):
+    if no_ui_cov and static_ok:
+        validation_status = "No Automated UI Coverage"
+    elif not static_ok or not logic_ok or (simulate and sim_ok is False):
         validation_status = "Validation Failed"
         if eff_readiness in {
             ScriptReadinessStatus.DESIGN_READY.value,

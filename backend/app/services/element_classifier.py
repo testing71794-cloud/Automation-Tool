@@ -43,7 +43,22 @@ EXCLUDED_FROM_MANDATORY_LOCATORS = frozenset(
     }
 )
 
-_ANNOTATION_NAMES = frozenset({"notes", "note", "screen name", "design notes", "annotation", "annotations"})
+_ANNOTATION_NAMES = frozenset({
+    "notes",
+    "note",
+    "screen name",
+    "design notes",
+    "annotation",
+    "annotations",
+    "recommendation",
+    "recommendations",
+    "ai recommendation",
+    "ai_recommendation",
+    "advisory",
+    "semantic suggestion",
+    "suggested correction",
+    "inferred control",
+})
 _OS_NAMES = frozenset(
     {
         "time",

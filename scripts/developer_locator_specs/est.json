@@ -1,0 +1,159 @@
+{
+  "project_slug": "est",
+  "description": "Mapping of 'QA_AUTOMATION_IDENTIFIERS 1 (1).md' + 'QA_FIGMA_SCREEN_MAPPING.md' to Project EST (14 imported Figma screens from node 40000019:77515). Priority: Figma test IDs > developer-provided > device-captured (LOC-PRIORITY-001).",
+  "module_aliases": {
+    "Home": "shell_home_screen",
+    "Legal": "settings_legal_privacy_screen",
+    "Dialog": "settings_account_settings_screen",
+    "Gallery": "gallery_screen",
+    "Albums / gallery": "gallery_albums_screen",
+    "Result": "print_result_screen",
+    "Results": "ai_tools_screen",
+    "Printer": "printer_screen",
+    "Scanning": "printer_screen",
+    "Offline": "printer_screen",
+    "Choose": "printer_choose_options_screen",
+    "Setup": "printer_setup_screen",
+    "Settings": "printer_settings_screen",
+    "FW ready": "printer_update_ready_screen",
+    "Layout": "creative_collage_layout_screen",
+    "Hub": "ai_tools_screen",
+    "Tool screens": "ai_tools_screen",
+    "Prompt tools": "ai_tools_screen",
+    "Frame picker": "ai_video_frame_picker_screen"
+  },
+  "identifier_screen": {
+    "shell_nav_bar": "shell_main_page",
+    "shell_nav_tab_more": "shell_main_page",
+    "shell_nav_tab_create": "shell_main_page",
+    "shell_nav_tab_printer": "shell_main_page",
+    "auth_signup_btn_continue_without_login": "auth_signup_options_screen",
+    "auth_signup_link_login": "auth_signup_options_screen"
+  },
+  "shared_sections": ["3.9 Common"],
+  "conditional": {
+    "auth_onboarding_btn_next": "Doc says 'Next (if present)'; Sprocket Sense onboarding screens (ON_06B-06E) use swipe gestures (no Next button in Figma).",
+    "auth_onboarding_btn_skip": "Doc says 'Skip (if present)'; no Skip button drawn on Sprocket Sense onboarding screens (ON_06B-06E)."
+  },
+  "identifier_codes": {
+    "auth_onboarding_btn_get_started": ["ON_06E"],
+    "auth_login_btn_apple": ["ON_03A"]
+  },
+  "screens": {
+    "auth_onboarding_screen": {
+      "both": ["ON_06B", "ON_06C", "ON_06D", "ON_06E"],
+      "evidence": "Figma onboarding frames ON_06B-ON_06E all carry exact layer ID 'auth_onboarding_screen'."
+    },
+    "auth_signup_options_screen": {
+      "both": ["ON_02B"],
+      "evidence": "Figma 'ON_02B · Sign Up Options · Android' carries exact layer ID 'auth_signup_options_screen'."
+    },
+    "auth_signup_email_screen": {
+      "both": ["ON_02C", "ON_05A"],
+      "evidence": "Figma 'ON_02C · Sign Up with Email' and 'ON_05A · Sign Up · Invalid email' carry exact layer ID 'auth_signup_email_screen'."
+    },
+    "auth_privacy_policy_screen": {
+      "both": ["ON_02G"],
+      "evidence": "Figma 'ON_02G · Privacy Policy' carries exact layer ID 'auth_privacy_policy_screen'."
+    },
+    "auth_login_screen": {
+      "both": ["ON_03B"],
+      "evidence": "Figma 'ON_03B · Log In Options · Android' carries exact layer ID 'auth_login_screen'."
+    },
+    "auth_login_email_screen": {
+      "both": ["ON_03C", "ON_05F"],
+      "evidence": "Figma 'ON_03C · Log In with Email' and 'ON_05F · Log In · Invalid credentials' carry exact layer ID 'auth_login_email_screen'."
+    },
+    "auth_forgot_password_screen": {
+      "both": ["ON_04A"],
+      "evidence": "Figma 'ON_04A · Forgot Password' carries exact layer ID 'auth_forgot_password_screen'."
+    },
+    "shell_main_page": {
+      "both": ["CR_01B"],
+      "evidence": "Figma 'CR_01B · Home · Logged out' hosts exact layer IDs 'shell_main_page', 'shell_nav_bar', and bottom nav tabs."
+    },
+    "shell_home_screen": {
+      "both": ["CR_01B"],
+      "evidence": "Figma 'CR_01B · Home · Logged out' carries exact layer ID 'shell_home_screen' and all 7 home tiles/banners."
+    },
+    "shell_more_menu_screen": {
+      "missing_in_figma_note": "Outside Project EST's 14-screen Figma node 40000019:77515."
+    }
+  },
+  "elements": {
+    "auth_onboarding_screen": [{"name": "auth_onboarding_screen"}],
+    "auth_onboarding_page_indicator": [{"name": "auth_onboarding_page_indicator"}],
+    "auth_onboarding_btn_get_started": [{"name": "auth_onboarding_btn_get_started"}],
+    "auth_signup_options_screen": [{"name": "auth_signup_options_screen"}],
+    "auth_signup_link_login": [{"name": "auth_signup_link_login"}],
+    "auth_signup_btn_continue_without_login": [{"name": "auth_signup_btn_continue_without_login"}],
+    "auth_login_screen": [{"name": "auth_login_screen"}],
+    "auth_login_btn_google": [{"name": "auth_login_btn_google"}],
+    "auth_login_btn_facebook": [{"name": "auth_login_btn_facebook"}],
+    "auth_login_btn_continue_email": [{"name": "auth_login_btn_continue_email"}],
+    "auth_login_btn_sign_up": [{"name": "auth_login_btn_sign_up"}],
+    "auth_login_email_screen": [{"name": "auth_login_email_screen"}],
+    "auth_login_field_email": [{"name": "auth_login_field_email"}],
+    "auth_login_field_password": [{"name": "auth_login_field_password"}],
+    "auth_login_toggle_password_visibility": [{"name": "auth_login_toggle_password_visibility"}],
+    "auth_login_link_forgot_password": [{"name": "auth_login_link_forgot_password"}],
+    "auth_login_btn_submit": [{"name": "auth_login_btn_submit"}],
+    "auth_login_btn_back": [{"name": "auth_login_btn_back"}],
+    "auth_signup_email_screen": [{"name": "auth_signup_email_screen"}],
+    "auth_signup_field_name": [{"name": "auth_signup_field_name"}],
+    "auth_signup_field_email": [{"name": "auth_signup_field_email"}],
+    "auth_signup_field_password": [{"name": "auth_signup_field_password"}],
+    "auth_signup_btn_submit": [{"name": "auth_signup_btn_submit"}],
+    "auth_forgot_password_screen": [{"name": "auth_forgot_password_screen"}],
+    "auth_forgot_password_field_email": [{"name": "auth_forgot_password_field_email"}],
+    "auth_forgot_password_btn_submit": [{"name": "auth_forgot_password_btn_submit"}],
+    "auth_forgot_password_btn_back": [{"name": "auth_forgot_password_btn_back"}],
+    "auth_privacy_policy_screen": [{"name": "auth_privacy_policy_screen"}],
+    "shell_home_screen": [{"name": "shell_home_screen"}],
+    "shell_main_page": [{"name": "shell_main_page"}],
+    "shell_nav_bar": [{"name": "shell_nav_bar"}],
+    "shell_nav_tab_more": [{"name": "shell_nav_tab_more"}],
+    "shell_nav_tab_create": [{"name": "shell_nav_tab_create"}],
+    "shell_nav_tab_printer": [{"name": "shell_nav_tab_printer"}],
+    "shell_home_banner_ai_tools": [{"name": "shell_home_banner_ai_tools"}],
+    "shell_home_tile_quick_print": [{"name": "shell_home_tile_quick_print"}],
+    "shell_home_tile_collage": [{"name": "shell_home_tile_collage"}],
+    "shell_home_tile_precut": [{"name": "shell_home_tile_precut"}],
+    "shell_home_tile_tiles": [{"name": "shell_home_tile_tiles"}],
+    "shell_home_tile_photo_booth": [{"name": "shell_home_tile_photo_booth"}],
+    "shell_home_tile_photo_id": [{"name": "shell_home_tile_photo_id"}]
+  },
+  "ambiguous": [],
+  "doc_gaps": [
+    {
+      "key": "signup-email-option",
+      "codes": ["ON_02B"],
+      "question": "On 'ON_02B · Sign Up Options · Android', the 'Sign up with Email' button (which opens ON_02C) has no Automation ID in Figma or QA_AUTOMATION_IDENTIFIERS 1 (1).md. Please provide its Flutter Semantics.identifier / Automation ID (blocks ON_02C and ON_05A launch paths).",
+      "reason": "Interactive navigation button 'Sign up with Email' is absent from both Figma layer IDs and AuthAutomationKeys."
+    },
+    {
+      "key": "onboarding-privacy-link",
+      "codes": ["ON_06E"],
+      "question": "On 'ON_06E · Unleash Your Creativity', the 'Privacy Policy' link (which opens ON_02G) has no Automation ID in Figma or QA_AUTOMATION_IDENTIFIERS 1 (1).md. Please provide its Flutter Semantics.identifier / Automation ID (blocks ON_02G launch path).",
+      "reason": "Interactive navigation link 'Privacy Policy' is absent from both Figma layer IDs and AuthAutomationKeys."
+    },
+    {
+      "key": "login-guest-continue",
+      "codes": ["ON_03B"],
+      "question": "On 'ON_03B · Log In Options · Android', 'Continue without Logging In' has no Automation ID in Figma or QA_AUTOMATION_IDENTIFIERS 1 (1).md (doc only lists auth_signup_btn_continue_without_login on Sign Up Options). Does it reuse auth_signup_btn_continue_without_login or have its own ID?",
+      "reason": "Guest continue CTA on Log In Options lacks an identifier in both Figma and AuthAutomationKeys."
+    },
+    {
+      "key": "home-guest-login-cta",
+      "codes": ["CR_01B"],
+      "question": "On 'CR_01B · Home · Logged out', the header 'Log in' button has no Automation ID in Figma or QA_AUTOMATION_IDENTIFIERS 1 (1).md (doc only lists shell_more_menu_btn_login on More menu). Please provide its Automation ID.",
+      "reason": "Guest 'Log in' header button on Home lacks an identifier in both Figma and ShellAutomationKeys."
+    },
+    {
+      "key": "signup-email-back",
+      "codes": ["ON_02C", "ON_05A"],
+      "question": "On 'ON_02C · Sign Up with Email' and 'ON_05A · Sign Up · Invalid email', 'Back to Sign Up Options' has no Automation ID in Figma or QA_AUTOMATION_IDENTIFIERS 1 (1).md (unlike auth_login_btn_back / auth_forgot_password_btn_back). Please provide its Automation ID.",
+      "reason": "Back button on Sign Up with Email lacks an identifier in both Figma and AuthAutomationKeys."
+    }
+  ]
+}

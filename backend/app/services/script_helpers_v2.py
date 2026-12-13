@@ -58,33 +58,38 @@ def _candidate_strategies(driver, strategy: str, value: str) -> list[str]:
     return [primary]
 
 
-def _find_with_recovery(driver, strategy: str, value: str, *, timeout: float = 20, visible: bool = True):
-    """Automatically validate locator availability during execution with strategy fallback & bounded retry."""
+def _find_with_recovery(driver, strategy: str, value: str, *, timeout: float = 8, visible: bool = True):
+    """Validate locator availability within a single shared polling deadline (no timeout multiplication)."""
     configure_android_locator_settings(driver)
     strategies = _candidate_strategies(driver, strategy, value)
     condition = EC.visibility_of_element_located if visible else EC.presence_of_element_located
+    deadline = time.monotonic() + max(0.5, float(timeout))
     last_exc: Exception | None = None
-    for attempt in range(2):
-        for idx, strat in enumerate(strategies):
-            per_timeout = timeout if (idx == 0 and attempt == 0) else min(float(timeout), 4.0)
+    while True:
+        for strat in strategies:
             try:
-                return WebDriverWait(driver, per_timeout).until(condition(by(strat, value)))
+                el = WebDriverWait(driver, 0.25).until(condition(by(strat, value)))
+                if el is not None:
+                    return el
             except (TimeoutException, StaleElementReferenceException) as exc:
                 last_exc = exc
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.15)
     raise TimeoutException(
         f"Runtime locator validation failed for exact Figma ID {value!r} (tried {', '.join(strategies)})"
     ) from last_exc
 
 
-def wait_visible(driver, strategy: str, value: str, timeout: float = 20):
+def wait_visible(driver, strategy: str, value: str, timeout: float = 8):
     return _find_with_recovery(driver, strategy, value, timeout=timeout, visible=True)
 
 
-def wait_present(driver, strategy: str, value: str, timeout: float = 20):
+def wait_present(driver, strategy: str, value: str, timeout: float = 8):
     return _find_with_recovery(driver, strategy, value, timeout=timeout, visible=False)
 
 
-def assert_visible(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
+def assert_visible(driver, strategy: str, value: str, timeout: float = 8, label: str = ""):
     try:
         el = wait_visible(driver, strategy, value, timeout=timeout)
         assert el.is_displayed(), f"Element not displayed: {label or value}"
@@ -103,6 +108,12 @@ def assert_not_visible(driver, strategy: str, value: str, timeout: float = 5, la
 def assert_enabled(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
     el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
     assert el.is_enabled(), f"Element not enabled: {label or value}"
+    return el
+
+
+def assert_disabled(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
+    el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
+    assert not el.is_enabled(), f"Element expected disabled but was enabled: {label or value}"
     return el
 
 
@@ -417,14 +428,25 @@ def wait_for_auto_transition(
         time.sleep(min(max(0.05, float(poll_interval_s)), remaining))
 
 
-def launch_app(driver):
+def launch_app(driver, *, async_android: bool = False):
     """Launch target application from its configured entry point after clean-state reset."""
     configure_android_locator_settings(driver)
     caps = driver.capabilities or {}
     package = caps.get("appPackage") or caps.get("bundleId")
     activity = caps.get("appActivity")
+    udid = caps.get("udid")
     if not package:
         raise AssertionError("NAV-PATH-001: launch requires appPackage/bundleId capability")
+    if async_android and str(caps.get("platformName") or "").lower() == "android" and udid and activity:
+        import subprocess
+        comp = f"{package}/{activity}"
+        subprocess.Popen(
+            [os.environ.get("ADB_PATH", "adb"), "-s", str(udid), "shell", "am", "start", "-n", comp],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        return
     start_activity = getattr(driver, "start_activity", None)
     if str(caps.get("platformName") or "").lower() == "android" and activity and callable(start_activity):
         start_activity(package, activity)
@@ -496,41 +518,84 @@ def fill_input_fields(driver, step: dict[str, Any]):
             pass
 
 
-def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state: bool | None = None):
-    """NAV-PATH-001 shared path executor: clean state, launch, then verify every screen before each action.
+def _is_skip_splash_verification() -> bool:
+    """Return True when SKIP_SPLASH_VERIFICATION is enabled via env var or project_settings.json."""
+    raw = os.getenv("SKIP_SPLASH_VERIFICATION")
+    if raw is not None and str(raw).strip() != "":
+        return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+    try:
+        import json as _json
+        from pathlib import Path as _Path
+        cfg_path = _Path(__file__).resolve().parents[1] / "project_settings.json"
+        if cfg_path.is_file():
+            data = _json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and "SKIP_SPLASH_VERIFICATION" in data:
+                return bool(data["SKIP_SPLASH_VERIFICATION"])
+    except Exception:
+        pass
+    return False
 
-    With reuse_verified_state (continuous journeys, MAP_REUSE_VERIFIED_STATE=1) the full path is skipped
-    only when the final target screen is already verified on the device; otherwise the full path runs.
+
+def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state: bool | None = None):
+    """NAV-PATH-001 shared path executor: reach the target through actionable transitions and minimum sync.
+
+    Intermediate screens are never verified independently — each actionable step synchronizes
+    directly on its next actionable locator or destination state anchor (no blind sleeps).
     """
     if reuse_verified_state is None:
         reuse_verified_state = os.getenv("MAP_REUSE_VERIFIED_STATE") == "1"
     configure_android_locator_settings(driver)
-    verify_steps = [s for s in path if s.get("kind") == "verify_screen"]
-    if reuse_verified_state and verify_steps and verify_steps[-1].get("anchors"):
+    sync_steps = [s for s in path if s.get("kind") in {"sync_target", "verify_screen"}]
+    skip_splash = _is_skip_splash_verification()
+    is_splash_only = bool(sync_steps) and all(
+        bool(s.get("is_transient")) or "splash" in str(s.get("screen_name", "")).lower()
+        for s in sync_steps
+    )
+    if skip_splash and is_splash_only:
+        import pytest
+        pytest.skip("SKIP_SPLASH_VERIFICATION=true: Splash screen verification disabled for this project")
+    final_sync = sync_steps[-1] if sync_steps else None
+    if reuse_verified_state and final_sync and final_sync.get("anchors"):
         try:
-            assert_screen_loaded(driver, [tuple(a) for a in verify_steps[-1]["anchors"]], timeout=3,
-                                 label=verify_steps[-1].get("screen_name", ""))
+            assert_screen_loaded(driver, [tuple(a) for a in final_sync["anchors"]], timeout=3,
+                                 label=final_sync.get("screen_name", ""))
             return
         except Exception:
             pass
-    for step in path:
+    has_transient_launch = any(
+        s.get("kind") == "auto" or bool(s.get("is_transient"))
+        for s in path[:3]
+    )
+    for idx_step, step in enumerate(path):
         kind = step.get("kind")
         if kind == "clean_state_init":
             clean_state_init(driver)
         elif kind == "launch":
-            launch_app(driver)
-        elif kind == "verify_screen":
+            launch_app(driver, async_android=has_transient_launch)
+        elif kind == "sync_target":
             anchors = [tuple(a) for a in step.get("anchors") or []]
-            is_trans = bool(step.get("is_transient"))
-            obs_win = step.get("observation_window_s")
-            if not anchors and is_trans:
-                _capture_transient_evidence(driver, step.get("screen_name", "transient"))
-                wait_for_auto_transition(driver, timeout_s=min(float(obs_win or 1.0), 1.0), tolerance_s=0.0)
-            else:
+            if anchors:
+                is_trans = bool(step.get("is_transient"))
+                obs_win = step.get("observation_window_s")
                 assert_screen_loaded(
                     driver,
                     anchors,
-                    timeout=float(obs_win) if (is_trans and obs_win) else (6.0 if is_trans else 20.0),
+                    timeout=float(obs_win) if (is_trans and obs_win) else (7.0 if is_trans else 10.0),
+                    label=step.get("screen_name", ""),
+                    is_transient=is_trans,
+                    observation_window_s=float(obs_win) if obs_win is not None else None,
+                )
+        elif kind == "verify_screen":
+            # Legacy compatibility: never assert intermediate screens; synchronize ONLY on final target.
+            is_final_target = idx_step == len(path) - 1
+            anchors = [tuple(a) for a in step.get("anchors") or []]
+            if is_final_target and anchors:
+                is_trans = bool(step.get("is_transient"))
+                obs_win = step.get("observation_window_s")
+                assert_screen_loaded(
+                    driver,
+                    anchors,
+                    timeout=float(obs_win) if (is_trans and obs_win) else (7.0 if is_trans else 10.0),
                     label=step.get("screen_name", ""),
                     is_transient=is_trans,
                     observation_window_s=float(obs_win) if obs_win is not None else None,
@@ -541,6 +606,11 @@ def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state
             fill_input_fields(driver, step)
         elif kind == "swipe":
             swipe_direction(driver, direction=step["direction"])
+            dst_anchors = [tuple(a) for a in step.get("destination_anchors") or []]
+            next_step = path[idx_step + 1] if idx_step + 1 < len(path) else None
+            # Only wait on destination anchor here if next step does not already wait on a locator
+            if dst_anchors and (next_step is None or next_step.get("kind") in {"swipe", "auto", "back"}):
+                assert_screen_loaded(driver, dst_anchors, timeout=5.0, label=str(step.get("to_screen_id") or "swipe_dest"))
         elif kind == "auto":
             t_ms = step.get("timeout_ms")
             exp_s = step.get("expected_duration_s")

@@ -53,6 +53,177 @@ def _script_metadata(script: GeneratedScript) -> dict:
     return metadata if isinstance(metadata, dict) else {}
 
 
+def _is_non_interactive_trigger_label(label: str, *, trigger_type: str = "") -> bool:
+    """Return True when a transition trigger describes an automatic, system, or validation response
+    rather than a clickable UI control — such transitions must NOT demand a clickable Automation ID."""
+    tt = (trigger_type or "").strip().upper()
+    if tt in {"AFTER_TIMEOUT", "AUTO", "SYSTEM", "TIMER", "TIMEOUT", "ON_LOAD", "AUTOMATIC"}:
+        return True
+    text = re.sub(r"^prototype\s*[·:\-/]\s*", "", (label or "").strip(), flags=re.IGNORECASE).lower()
+    if not text:
+        return False
+    # Error / validation / status message patterns (universal across apps, zero app-specific hardcoding)
+    non_interactive_patterns = (
+        r"\bnot tied to an account\b",
+        r"\balready in use\b",
+        r"\balready exists\b",
+        r"\balready registered\b",
+        r"\binvalid\b",
+        r"\bincorrect\b",
+        r"\bnot found\b",
+        r"\bfailed to\b",
+        r"\bunable to\b",
+        r"\berror\b",
+        r"\bvalidation\b",
+        r"\bmust be\b",
+        r"\brequired\b",
+        r"\bauto[\s_-]?transition\b",
+        r"\bafter timeout\b",
+        r"\btimeout\b",
+        r"\bsystem[\s_-]?(?:response|message|prompt|alert)\b",
+        r"^all\s+fields?\s+filled$",
+        r"^form\s+filled$",
+        r"^fields?\s+entered$",
+        r"^navigate$",
+        r"^user\s+enters?\b",
+    )
+    return any(re.search(pat, text) for pat in non_interactive_patterns)
+
+
+def _is_form_focus_trigger_label(label: str) -> bool:
+    """Return True for generic field-focus prose like 'Tap form field' or 'Tap email field'."""
+    text = re.sub(r"^prototype\s*[·:\-/]\s*", "", (label or "").strip(), flags=re.IGNORECASE).strip().lower()
+    return bool(re.match(r"^(?:tap|click|focus|select)\s+(?:the\s+)?(?:[a-z]+\s+)?(?:form\s+)?field$", text))
+
+
+def _resolve_form_focus_input_locator(candidates: list[Locator], label: str) -> Locator | None:
+    """Map generic form-focus transition prose to an actual active input locator on the screen."""
+    active = [
+        loc for loc in candidates
+        if (loc.provenance_status or "") not in {"superseded_by_figma", "superseded_by_sheet"}
+        and (loc.verification_status or "") != "superseded"
+    ]
+    inputs = [
+        loc for loc in active
+        if "_input_" in (loc.element_key or "").lower()
+        or "_input_" in (loc.value or "").lower()
+        or "input" in (loc.figma_element_name or "").lower()
+        or "field" in (loc.figma_element_name or "").lower()
+    ]
+    if not inputs:
+        return None
+    text = (label or "").strip().lower()
+    for kw in ("email", "password", "phone", "username", "name"):
+        if kw in text:
+            hits = [loc for loc in inputs if kw in f"{loc.element_key or ''} {loc.value or ''} {loc.figma_element_name or ''}".lower()]
+            if hits:
+                return hits[0]
+    return inputs[0]
+
+
+def _find_alt_nav_trigger_locator(
+    candidates: list[Locator],
+    label: str,
+    *,
+    platform: str = "android",
+) -> Locator | None:
+    """Deterministically resolve an existing authoritative locator by Figma name, observed copy,
+    or normalized key tokens when the exact trigger key wasn't attached directly.
+    Supports slash-separated compound triggers with platform-aware filtering (e.g. skips iOS-only
+    'Apple' on Android). Never fabricates a locator or XPath."""
+    active = [
+        loc for loc in candidates
+        if (loc.provenance_status or "") not in {"superseded_by_figma", "superseded_by_sheet"}
+        and (loc.verification_status or "") != "superseded"
+    ]
+    if _is_form_focus_trigger_label(label):
+        return _resolve_form_focus_input_locator(active, label)
+    raw_label = re.sub(r"^prototype\s*[·:\-/]\s*", "", (label or "").strip(), flags=re.IGNORECASE).strip()
+    parts = [p.strip() for p in re.split(r"\s*/\s*", raw_label) if p.strip()]
+    if (platform or "").strip().lower() == "android" and len(parts) > 1:
+        android_parts = [p for p in parts if not re.search(r"\bapple\b", p, re.IGNORECASE)]
+        if android_parts:
+            parts = android_parts
+    for part in parts:
+        norm_tokens = re.sub(r"[^a-z0-9]+", " ", part.lower()).strip()
+        if not norm_tokens or len(norm_tokens) < 2:
+            continue
+        exact_matches: list[Locator] = []
+        for loc in active:
+            fields = [
+                (loc.element_key or ""),
+                (loc.figma_element_name or ""),
+                (loc.observed_content or ""),
+            ]
+            for raw in fields:
+                cleaned = re.sub(r"[^a-z0-9]+", " ", raw.lower()).strip()
+                if cleaned and cleaned == norm_tokens:
+                    exact_matches.append(loc)
+                    break
+        if len(exact_matches) == 1:
+            return exact_matches[0]
+        # Token match on interactive controls for concise trigger names (e.g. 'Google', 'Privacy Policy')
+        ptoks = {t for t in norm_tokens.split() if t not in {"tap", "click", "on", "the", "button", "link", "control"}}
+        if ptoks:
+            tok_hits = [
+                loc for loc in active
+                if ("_btn_" in (loc.value or "").lower() or "_link_" in (loc.value or "").lower() or "_tab_" in (loc.value or "").lower())
+                and ptoks <= set(re.findall(r"[a-z0-9]+", f"{loc.value or ''} {loc.figma_element_name or ''}".lower()))
+            ]
+            if len(tok_hits) >= 1:
+                return tok_hits[0]
+    return None
+
+
+def _domain_prefix_for_screen_locs(locs: list[Locator]) -> str | None:
+    """Derive a universal flow/domain prefix (e.g. 'auth_signup', 'auth_login', 'auth_recovery') from
+    a screen's own authoritative locator values without hardcoding any project-specific IDs."""
+    counts: dict[str, int] = {}
+    for loc in locs:
+        val = (loc.value or "").strip().lower()
+        parts = [p for p in val.split("_") if p]
+        if len(parts) >= 3:
+            pref = "_".join(parts[:2])
+            counts[pref] = counts.get(pref, 0) + 1
+    if not counts:
+        return None
+    best, cnt = max(counts.items(), key=lambda kv: kv[1])
+    return best if cnt >= 2 else None
+
+
+def _resolve_flow_error_locators(
+    own_screen_locs: list[Locator],
+    screen_locs_map: dict[int, list[Locator]],
+) -> list[Locator]:
+    """Return authoritative error/validation locators on the current screen, or on sibling
+    error-state screens sharing the exact same flow locator prefix (never inventing locators)."""
+    _err_re = re.compile(r"(error|invalid|validation|alert|warning)", re.IGNORECASE)
+    own_errs = [
+        c for c in own_screen_locs
+        if (c.provenance_status or "") not in {"superseded_by_figma", "superseded_by_sheet"}
+        and (c.verification_status or "") != "superseded"
+        and _err_re.search(f"{c.element_key or ''} {c.figma_element_name or ''}")
+    ]
+    if own_errs:
+        return own_errs
+    pref = _domain_prefix_for_screen_locs(own_screen_locs)
+    if not pref:
+        return []
+    seen_vals: set[str] = set()
+    sibling_errs: list[Locator] = []
+    for slist in screen_locs_map.values():
+        for loc in slist:
+            if (loc.provenance_status or "") in {"superseded_by_figma", "superseded_by_sheet"} or (loc.verification_status or "") == "superseded":
+                continue
+            val = (loc.value or "").strip()
+            if not val or val in seen_vals:
+                continue
+            if val.lower().startswith(f"{pref}_") and _err_re.search(f"{loc.element_key or ''} {loc.figma_element_name or ''}"):
+                seen_vals.add(val)
+                sibling_errs.append(loc)
+    return sibling_errs
+
+
 def _validate_syntax(content: str) -> tuple[bool, str]:
     try:
         compile(content, "<generated script>", "exec", dont_inherit=True)
@@ -105,37 +276,43 @@ def _locators_for_case(
     *,
     allow_figma_extracted: bool = True,
 ) -> list[Locator]:
-    """Return case + screen + project-referenced locators ordered by reliability (verified > mapped > figma)."""
-    tc = db.scalar(
-        select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id)
-    )
-    allowed_statuses = (
-        ("verified", "mapped", "imported", "figma_extracted", "developer_provided", "unverified")
-        if allow_figma_extracted
-        else ("verified", "mapped", "imported", "developer_provided")
-    )
-    rows: list[Locator] = list(
-        db.scalars(
-            select(Locator).where(
-                Locator.project_id == project_id,
-                Locator.case_id == case_id,
-                Locator.platform == platform,
-                Locator.verification_status.in_(allowed_statuses),
-            )
-        ).all()
-    )
-    if tc and tc.screen_id:
-        screen_rows = list(
+    """Return case + screen + project-referenced locators ordered by reliability (verified > mapped > figma).
+    Uses a session-scoped bulk preload in ``db.info`` to avoid N+1 SQLite queries."""
+    bulk_key = (int(project_id), str(platform or "android"))
+    bulk_store: dict = db.info.setdefault("_locators_for_case_bulk", {})
+    bulk = bulk_store.get(bulk_key)
+    if bulk is None:
+        tc_map = {
+            t.case_id: t
+            for t in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all()
+        }
+        all_locs = list(
             db.scalars(
-                select(Locator).where(
-                    Locator.project_id == project_id,
-                    Locator.platform == platform,
-                    Locator.screen_id == tc.screen_id,
-                    Locator.verification_status.in_(allowed_statuses),
-                )
+                select(Locator).where(Locator.project_id == project_id, Locator.platform == platform)
             ).all()
         )
-        rows.extend(screen_rows)
+        by_case: dict[str, list[Locator]] = {}
+        by_screen: dict[int, list[Locator]] = {}
+        by_key_map: dict[str, list[Locator]] = {}
+        for l in all_locs:
+            if l.case_id:
+                by_case.setdefault(l.case_id, []).append(l)
+            if l.screen_id is not None:
+                by_screen.setdefault(l.screen_id, []).append(l)
+            if l.element_key:
+                by_key_map.setdefault(l.element_key, []).append(l)
+        bulk = {"tc_map": tc_map, "by_case": by_case, "by_screen": by_screen, "by_key": by_key_map}
+        bulk_store[bulk_key] = bulk
+
+    tc = bulk["tc_map"].get(case_id)
+    allowed_statuses = (
+        {"verified", "mapped", "imported", "figma_extracted", "developer_provided", "unverified"}
+        if allow_figma_extracted
+        else {"verified", "mapped", "imported", "developer_provided"}
+    )
+    rows: list[Locator] = [l for l in bulk["by_case"].get(case_id, []) if (l.verification_status or "") in allowed_statuses]
+    if tc and tc.screen_id is not None:
+        rows.extend(l for l in bulk["by_screen"].get(tc.screen_id, []) if (l.verification_status or "") in allowed_statuses)
 
     # Also resolve any trigger_locator / locator_key referenced in structured test_data across project
     structured = parse_structured_test_data(tc) if tc else None
@@ -156,17 +333,8 @@ def _locators_for_case(
             if isinstance(item, dict) and item.get("locator_key"):
                 wanted_keys.add(str(item["locator_key"]))
     if wanted_keys:
-        extra = list(
-            db.scalars(
-                select(Locator).where(
-                    Locator.project_id == project_id,
-                    Locator.platform == platform,
-                    Locator.element_key.in_(wanted_keys),
-                    Locator.verification_status.in_(allowed_statuses),
-                )
-            ).all()
-        )
-        rows.extend(extra)
+        for wk in wanted_keys:
+            rows.extend(l for l in bulk["by_key"].get(wk, []) if (l.verification_status or "") in allowed_statuses)
 
     rank = {"verified": 0, "mapped": 1, "imported": 1, "discovered": 2, "figma_extracted": 3, "developer_provided": 3,
             "unverified": 4, "duplicate": 5}
@@ -260,14 +428,26 @@ def _parse_free_text_steps(case: TestCase, locators: list[Locator]) -> tuple[lis
     unsupported: list[str] = []
     steps_txt = case.steps or ""
     expected_txt = case.expected_result or ""
-    if _NAV_PATH_EXPECTED_MARK in expected_txt:
-        # NAV-PATH-001 path steps are compiled via run_navigation_path; parse only the case's own actions.
-        steps_txt = steps_txt.split("\nExecution:\n", 1)[1] if "\nExecution:\n" in steps_txt else ""
-        expected_txt = expected_txt.split("\n\nTest results:\n", 1)[1] if "\n\nTest results:\n" in expected_txt else ""
+    if _NAV_PATH_EXPECTED_MARK in expected_txt or re.search(r"^\s*Navigation:\s*$", steps_txt, re.IGNORECASE | re.MULTILINE):
+        # NAV-PATH-001 path steps are compiled via run_navigation_path; parse only the case's own Execution actions.
+        m_exec = re.search(r"^\s*Execution:\s*$", steps_txt, re.IGNORECASE | re.MULTILINE)
+        steps_txt = steps_txt[m_exec.end():] if m_exec else ""
+        if _NAV_PATH_EXPECTED_MARK in expected_txt and "\n\nTest results:\n" in expected_txt:
+            expected_txt = expected_txt.split("\n\nTest results:\n", 1)[1]
     text = f"{steps_txt}\n{expected_txt}"
     for raw_line in text.splitlines():
         line = re.sub(r"^\s*\d+[\.\)]\s*", "", raw_line).strip()
         if not line or line.lower() in {"navigation:", "execution:"}:
+            continue
+        if line.startswith(("[SoftAssert/", "[TC-SEQ-001]")):
+            continue
+        if line.lower().startswith("confirm screen "):
+            continue
+        if re.match(
+            r"^(?:Navigate from launch|Reach and verify|Wait for and verify)\b",
+            line,
+            re.IGNORECASE,
+        ):
             continue
         if _UNSUPPORTED_STEP_RE.search(line):
             unsupported.append(line)
@@ -282,6 +462,23 @@ def _parse_free_text_steps(case: TestCase, locators: list[Locator]) -> tuple[lis
             ),
             None,
         )
+        if matched_loc is None:
+            exact_label_matches = [
+                l
+                for l in locators
+                if (
+                    l.observed_content
+                    and len(l.observed_content.strip()) >= 3
+                    and re.search(rf"\b{re.escape(l.observed_content.strip().lower())}\b", low)
+                )
+                or (
+                    l.figma_element_name
+                    and len(l.figma_element_name.strip()) >= 3
+                    and re.search(rf"\b{re.escape(l.figma_element_name.strip().lower())}\b", low)
+                )
+            ]
+            if len(exact_label_matches) == 1:
+                matched_loc = exact_label_matches[0]
         if any(w in low for w in ("enter ", "type ", "input ", "fill ")):
             if matched_loc:
                 m_quote = re.search(r"['\"]([^'\"]+)['\"]", line)
@@ -522,6 +719,7 @@ def _compile_semantic_script(
     screen_elements: list[Element] | None = None,
     editable_approval: dict[str, Any] | None = None,
     flow_src_by_id: dict[int, int] | None = None,
+    approved_validation_rows: list[QAClarification] | None = None,
     platform: str = "android",
 ) -> tuple[str, dict[str, Any]]:
     """Compile a test case into real executable Appium Python code + structured semantic audit."""
@@ -529,6 +727,18 @@ def _compile_semantic_script(
     by_key = {(l.element_key or "").strip(): l for l in locators if l.element_key}
     screen_locs_map = screen_locs_by_id or {}
     own_screen_locs = screen_locs_map.get(case.screen_id, []) if case.screen_id is not None else locators
+    validation_oracles_used: list[dict[str, Any]] = []
+    excluded_ui_elements: list[dict[str, Any]] = []
+    _all_active_by_val: dict[str, list[Locator]] = {}
+    if approved_validation_rows:
+        for _slist in screen_locs_map.values():
+            for _l in _slist:
+                if (
+                    (_l.provenance_status or "") not in {"superseded_by_figma", "superseded_by_sheet"}
+                    and (_l.verification_status or "") != "superseded"
+                    and (_l.value or "").strip()
+                ):
+                    _all_active_by_val.setdefault((_l.value or "").strip().lower(), []).append(_l)
 
     nav_struct = list(structured.get("navigation_steps_structured") or [])
     raw_actions = list(structured.get("actions") or [])
@@ -564,21 +774,56 @@ def _compile_semantic_script(
         nav_path = list(((nav_gate or {}).get("validation") or {}).get("expected_path_steps") or [])
         nav_struct = []
         for st in nav_path:
-            if st.get("kind") == "verify_screen" and not st.get("anchors") and not st.get("is_transient"):
-                blocked_reasons.append(f"NAV-PATH-001: no Figma anchor locator to verify '{st.get('screen_name')}'")
+            if st.get("kind") in {"verify_screen", "sync_target"} and not st.get("anchors") and not st.get("is_transient"):
+                v_sid = st.get("screen_id")
+                v_pool = screen_locs_map.get(v_sid, []) if v_sid is not None else []
+                verified_anchors = [
+                    [l.strategy, l.value, l.element_key]
+                    for l in v_pool
+                    if (l.provenance_status or "") not in {"superseded_by_figma", "superseded_by_sheet"}
+                    and (l.verification_status or "") in {"verified", "device_captured_approved", "figma_extracted", "developer_provided"}
+                ]
+                if verified_anchors:
+                    st["anchors"] = verified_anchors[:3]
+                elif st.get("kind") == "verify_screen":
+                    blocked_reasons.append(f"NAV-PATH-001: no Figma anchor locator to verify '{st.get('screen_name')}'")
             if st.get("requires_test_data"):
                 blocked_reasons.append(f"NAV-PATH-001: path step needs QA-provided test data ({st.get('condition')})")
             if st.get("kind") == "tap" and not st.get("figma_locator_found"):
                 trig_label = st.get("trigger_name") or st.get("locator_key") or "navigation control"
-                blocked_reasons.append(
-                    f"NAV-PATH-001: Figma trigger '{trig_label}' has no Automation ID in Figma"
-                )
+                trig_type = str(st.get("trigger_type") or "")
+                if _is_non_interactive_trigger_label(trig_label, trigger_type=trig_type):
+                    manual_checks.append(
+                        f"non_interactive_transition: Verify validation/system response '{trig_label}' "
+                        "(no clickable Automation ID required)"
+                    )
+                else:
+                    src_sid = st.get("screen_id") or st.get("source_screen_id")
+                    cand_pool = list(screen_locs_map.get(src_sid, []) if src_sid is not None else locators)
+                    # For platform-aware compound triggers (e.g. 'Google / Facebook / Apple' on Android), also search sibling pool
+                    if " / " in str(trig_label) or _is_form_focus_trigger_label(str(trig_label)):
+                        for sl in screen_locs_map.values():
+                            if sl is not cand_pool:
+                                cand_pool.extend(sl)
+                    alt_loc = _find_alt_nav_trigger_locator(cand_pool, str(trig_label), platform=platform)
+                    if alt_loc is not None:
+                        st["figma_locator_found"] = True
+                        st["strategy"] = alt_loc.strategy
+                        st["value"] = alt_loc.value
+                        st["locator_key"] = alt_loc.element_key
+                    else:
+                        blocked_reasons.append(
+                            f"NAV-PATH-001: Figma trigger '{trig_label}' has no Automation ID in Figma"
+                        )
     elif nav_status == "blocked_by_qa":
         blocked_reasons.append(f"NAV-PATH-001: {(nav_gate or {}).get('reasons', ['navigation blocked'])[0]}")
     elif nav_status == "incomplete":
         blocked_reasons.append("NAV-PATH-001: complete the documented launch path before execution")
     seq_status = (seq_gate or {}).get("status")
-    seq_elements = list(((seq_gate or {}).get("validation") or {}).get("element_verification") or [])
+    seq_val = (seq_gate or {}).get("validation") or {}
+    seq_elements = list(seq_val.get("element_verification") or [])
+    seq_excluded = list(seq_val.get("excluded_elements") or [])
+    seq_extracted_total = int(seq_val.get("element_extracted_total") or (len(seq_elements) + len(seq_excluded)))
     if seq_gate is not None and seq_status != "complete":
         blocked_reasons.extend(((seq_gate or {}).get("reasons") or ["TC-SEQ-001: sequence unresolved"])[:2])
 
@@ -712,8 +957,30 @@ def _compile_semantic_script(
                     assertion_count += 1
             else:
                 clean_tr = re.sub(r"^prototype\s*[·:\-/]\s*", "", tr_name, flags=re.IGNORECASE).strip() or "transition trigger"
-                missing_locators.append(clean_tr)
-                blocked_reasons.append(f"Figma trigger '{clean_tr}' has no Automation ID in Figma")
+                if _is_non_interactive_trigger_label(clean_tr, trigger_type=tr_type):
+                    body_lines.append(
+                        f"    # Non-interactive transition/validation response: {clean_tr} -> {dst_code}"
+                    )
+                    if dst_anchors:
+                        body_lines.append(f"    assert_screen_loaded(driver, {dst_anchors!r}, label={dst_code!r})")
+                        assertion_count += 1
+                    manual_checks.append(
+                        f"non_interactive_transition: Confirm '{clean_tr}' triggers transition to '{dst_code}'"
+                    )
+                else:
+                    alt_loc = _find_alt_nav_trigger_locator(cand_locs, clean_tr)
+                    if alt_loc is not None:
+                        body_lines.append(f"    # Figma transition (resolved alt label match): {clean_tr} -> {dst_code}")
+                        body_lines.append(
+                            f"    tap(driver, {alt_loc.strategy!r}, {alt_loc.value!r}, label={alt_loc.element_key!r})"
+                        )
+                        action_count += 1
+                        if dst_anchors:
+                            body_lines.append(f"    assert_screen_loaded(driver, {dst_anchors!r}, label={dst_code!r})")
+                            assertion_count += 1
+                    else:
+                        missing_locators.append(clean_tr)
+                        blocked_reasons.append(f"Figma trigger '{clean_tr}' has no Automation ID in Figma")
             continue
         if akind == "verify_screen_controls":
             target_locs = [
@@ -766,11 +1033,28 @@ def _compile_semantic_script(
                 f"    tap(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
             )
             action_count += 1
-        elif akind == "type":
-            if act.get("sample") is None:
+        elif akind in {"type", "input", "enter", "fill"}:
+            data_obj = act.get("data") if isinstance(act.get("data"), dict) else {}
+            sample_val = act.get("sample")
+            if sample_val is None and "value" in data_obj:
+                sample_val = data_obj.get("value")
+            if sample_val is None and data_obj.get("fixture_ref"):
+                fref = str(data_obj["fixture_ref"])
+                body_lines.append(
+                    f"    _fixture_val = os.getenv({fref!r})"
+                )
+                body_lines.append(
+                    f"    if _fixture_val is None: pytest.skip('Missing approved fixture env var {fref}')"
+                )
+                body_lines.append(
+                    f"    enter_text(driver, {loc.strategy!r}, {loc.value!r}, _fixture_val, label={loc.element_key!r})"
+                )
+                action_count += 1
+                continue
+            if sample_val is None:
                 unsupported_steps.append(f"Missing approved input value for '{lkey}'")
                 continue
-            sample = str(act["sample"])
+            sample = str(sample_val)
             body_lines.append(
                 f"    enter_text(driver, {loc.strategy!r}, {loc.value!r}, {sample!r}, label={loc.element_key!r})"
             )
@@ -828,11 +1112,14 @@ def _compile_semantic_script(
             else:
                 missing_locators.append(str(asrt.get("screen_code") or "screen_anchor"))
             continue
-        if askind == "no_unintended_navigation":
-            anchors = [(l.strategy, l.value, l.element_key) for l in locators[:3]]
+        if askind in {"no_unintended_navigation", "stays_on_screen", "no_crash_or_unexpected_nav"}:
+            anchors = [(l.strategy, l.value, l.element_key) for l in (own_screen_locs or locators)[:3]]
             if anchors:
                 body_lines.append(
-                    "    # Approved Knowledge Base Rule: remain on source screen on error/unsuccessful action"
+                    "    # TC-GEN-UNIV-003: verify BOTH active Appium session health AND source screen stability"
+                )
+                body_lines.append(
+                    "    assert getattr(driver, 'session_id', None), 'Appium session terminated unexpectedly (possible crash)'"
                 )
                 body_lines.append(
                     f"    assert_no_unintended_navigation(driver, {anchors!r}, expected_screen_label={str(asrt.get('screen_name') or asrt.get('screen_code') or case.scenario or case.case_id)!r})"
@@ -840,6 +1127,141 @@ def _compile_semantic_script(
                 assertion_count += 1
             else:
                 missing_locators.append(str(asrt.get("screen_code") or "source_screen_anchor"))
+            continue
+        if askind in {
+            "input_accepted",
+            "boundary_accepted",
+            "no_validation_error",
+            "validation_error_displayed",
+            "boundary_rejected",
+            "edge_behavior_verified",
+        }:
+            expected_copy = str(asrt.get("expected_copy") or "").strip()
+            lkey_b = str(asrt.get("locator_key") or asrt.get("element_key") or "").strip()
+            loc_b = _resolve_locator(by_key, lkey_b) if lkey_b else None
+            # Auto-resolve authoritative error/validation locators on the same screen or sibling flow error screens (TC-GEN-UNIV-003)
+            error_locs = _resolve_flow_error_locators(own_screen_locs or locators, screen_locs_map)
+            if askind in {"validation_error_displayed", "boundary_rejected"}:
+                part_low = str(asrt.get("expected_partition") or asrt.get("partition") or "").lower()
+                target_err = loc_b if (loc_b and loc_b in error_locs) else None
+                if target_err is None and error_locs:
+                    if len(error_locs) == 1:
+                        target_err = error_locs[0]
+                    elif part_low in {"missing_at_and_domain", "invalid_email", "malformed_email"}:
+                        target_err = next((e for e in error_locs if "invalid_email" in (e.value or "").lower()), None)
+                    elif part_low in {"approved_invalid_credential", "invalid_credentials", "wrong_password"}:
+                        target_err = next((e for e in error_locs if "invalid_credentials" in (e.value or "").lower() or "wrong" in (e.figma_element_name or "").lower()), None)
+                    if target_err is None and ("password" in part_low or "password" in lkey_b.lower()):
+                        target_err = next((e for e in error_locs if "password" in (e.value or "").lower()), None)
+                resolved_copy = expected_copy or (str(target_err.observed_content or "").strip() if target_err else "")
+                if target_err and resolved_copy:
+                    body_lines.append(
+                        f"    assert_text_contains(driver, {target_err.strategy!r}, {target_err.value!r}, {resolved_copy!r}, label={target_err.element_key!r})"
+                    )
+                    assertion_count += 1
+                    continue
+                if target_err:
+                    body_lines.append(
+                        f"    assert_visible(driver, {target_err.strategy!r}, {target_err.value!r}, label={target_err.element_key!r})"
+                    )
+                    assertion_count += 1
+                    continue
+                # Consult approved QA validation oracles (validation:<partition>:<flow_group> or linked case_id)
+                if approved_validation_rows:
+                    from app.services.validation_oracles import find_approved_validation_oracle, flow_group_for_case
+
+                    _part_raw = str(asrt.get("expected_partition") or asrt.get("partition") or askind).strip()
+                    _fg = flow_group_for_case(
+                        locator_key=lkey_b,
+                        screen_locs=own_screen_locs or locators,
+                        module=case.module,
+                    )
+                    _oracle = find_approved_validation_oracle(
+                        approved_rows=approved_validation_rows,
+                        case_id=case.case_id,
+                        partition=_part_raw,
+                        flow_group=_fg,
+                        own_screen_locs=own_screen_locs or locators,
+                        all_active_by_value=_all_active_by_val,
+                    )
+                    if _oracle is not None:
+                        _oloc = _oracle.get("locator")
+                        _okey = _oracle.get("question_key")
+                        _oid = _oracle.get("clarification_id")
+                        validation_oracles_used.append({
+                            "clarification_id": _oid,
+                            "question_key": _okey,
+                            "kind": _oracle["kind"],
+                            "locator_value": _oracle.get("locator_value"),
+                            "expected_copy": _oracle.get("expected_copy") or None,
+                        })
+                        if _oracle["kind"] == "disabled_control" and _oloc is not None:
+                            body_lines.append(
+                                f"    # Approved QA oracle QA-{_oid} ({_okey}): control stays disabled"
+                            )
+                            body_lines.append(
+                                f"    assert_disabled(driver, {_oloc.strategy!r}, {_oloc.value!r}, label={_oloc.element_key!r})"
+                            )
+                            assertion_count += 1
+                            continue
+                        if _oracle["kind"] == "error_locator" and _oloc is not None:
+                            _ocopy = str(_oracle.get("expected_copy") or "").strip()
+                            body_lines.append(
+                                f"    # Approved QA oracle QA-{_oid} ({_okey}): expected validation error locator"
+                            )
+                            if _ocopy:
+                                body_lines.append(
+                                    f"    assert_text_contains(driver, {_oloc.strategy!r}, {_oloc.value!r}, {_ocopy!r}, label={_oloc.element_key!r})"
+                                )
+                            else:
+                                body_lines.append(
+                                    f"    assert_visible(driver, {_oloc.strategy!r}, {_oloc.value!r}, label={_oloc.element_key!r})"
+                                )
+                            assertion_count += 1
+                            continue
+                        if _oracle["kind"] == "stay_no_error":
+                            body_lines.append(
+                                f"    # Approved QA oracle QA-{_oid} ({_okey}): remain on screen with no error text"
+                            )
+                            for _eloc in error_locs[:2]:
+                                body_lines.append(
+                                    f"    assert_not_visible(driver, {_eloc.strategy!r}, {_eloc.value!r}, label={_eloc.element_key!r})"
+                                )
+                            assertion_count += 1
+                            continue
+            elif askind == "no_validation_error":
+                if error_locs:
+                    for eloc in error_locs[:3]:
+                        body_lines.append(
+                            f"    assert_not_visible(driver, {eloc.strategy!r}, {eloc.value!r}, label={eloc.element_key!r})"
+                        )
+                        assertion_count += 1
+                    continue
+            elif askind in {"input_accepted", "boundary_accepted"}:
+                if loc_b:
+                    body_lines.append(
+                        f"    assert_enabled(driver, {loc_b.strategy!r}, {loc_b.value!r}, label={loc_b.element_key!r})"
+                    )
+                    assertion_count += 1
+                    for eloc in error_locs[:2]:
+                        body_lines.append(
+                            f"    assert_not_visible(driver, {eloc.strategy!r}, {eloc.value!r}, label={eloc.element_key!r})"
+                        )
+                        assertion_count += 1
+                    continue
+            elif askind == "edge_behavior_verified":
+                resolved_copy = expected_copy or (str(loc_b.observed_content or "").strip() if loc_b else "")
+                if loc_b and resolved_copy:
+                    body_lines.append(
+                        f"    assert_text_contains(driver, {loc_b.strategy!r}, {loc_b.value!r}, {resolved_copy!r}, label={loc_b.element_key!r})"
+                    )
+                    assertion_count += 1
+                    continue
+            # Fail closed: NEVER silently skip or emit a false-pass assertion without concrete evidence!
+            part = asrt.get("expected_partition") or asrt.get("partition") or askind
+            unsupported_steps.append(
+                f"Behavioral assertion '{askind}' ({part}) requires approved expected oracle/validation message locator for automated execution"
+            )
             continue
         lkey = str(asrt.get("locator_key") or asrt.get("element_key") or "").strip()
         loc = _resolve_locator(by_key, lkey)
@@ -868,14 +1290,43 @@ def _compile_semantic_script(
                 loc = matching[0]
         if not loc:
             target = lkey or asrt.get("expected_copy") or asrt.get("figma_element_label") or f"{askind or 'assertion'} target"
-            if asrt.get("method") == "appium_or_manual":
-                manual_checks.append(f"{askind}: {target}")
+            is_ui_partial = (
+                kind == "screen_verification"
+                or asrt.get("method") in {"appium_or_manual", "manual_missing_locator", "visual"}
+            )
+            if is_ui_partial:
+                # RULE 1 & RULE 2: ordinary UI verification elements without a valid locator
+                # must NOT block the script, generate manual verification comments, or trigger SKIP.
+                # Track them separately as informational coverage metadata only.
+                excluded_ui_elements.append({
+                    "target": target,
+                    "kind": askind,
+                    "figma_node_id": asrt.get("figma_node_id"),
+                    "reason": "no_valid_locator",
+                })
             else:
+                # RULE 5: critical action / functional / validation locators still fail closed!
                 missing_locators.append(target)
             continue
         if askind in {"visible", "error_visible"}:
             body_lines.append(
                 f"    assert_visible(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
+            )
+            assertion_count += 1
+        elif askind == "visible_and_enabled":
+            body_lines.append(
+                f"    assert_visible(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
+            )
+            body_lines.append(
+                f"    assert_enabled(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
+            )
+            assertion_count += 1
+        elif askind == "input_state":
+            body_lines.append(
+                f"    assert_visible(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
+            )
+            body_lines.append(
+                f"    assert_enabled(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
             )
             assertion_count += 1
         elif askind == "not_visible":
@@ -892,8 +1343,9 @@ def _compile_semantic_script(
         elif askind in {"text", "text_contains", "validation_message"}:
             expected_copy = str(asrt.get("expected_copy") or loc.observed_content or "").strip()
             if expected_copy:
+                fn = "assert_text_equals" if (kind == "screen_verification" and askind == "text") else "assert_text_contains"
                 body_lines.append(
-                    f"    assert_text_contains(driver, {loc.strategy!r}, {loc.value!r}, {expected_copy!r}, label={loc.element_key!r})"
+                    f"    {fn}(driver, {loc.strategy!r}, {loc.value!r}, {expected_copy!r}, label={loc.element_key!r})"
                 )
             else:
                 unsupported_steps.append(f"Missing expected text for '{loc.element_key}'")
@@ -908,18 +1360,14 @@ def _compile_semantic_script(
         else:
             unsupported_steps.append(f"Unsupported assertion kind '{askind}'")
 
-    # 4. Screen/UI verification cases with repository locators but no explicit structured assertions
-    if kind == "screen_verification" and assertion_count == 0 and locators:
-        if use_page_object_layout:
-            body_lines.extend(
-                [
-                    "    for loc in LOCATORS:",
-                    "        assert_visible(driver, loc['strategy'], loc['value'], label=loc['element_key'])",
-                ]
-            )
-            assertion_count += len(locators)
-        else:
-            for loc in locators:
+    # UI Verification (RULE 1/2/4): use SoftAssertionCollector ONLY over eligible locator-supported elements.
+    # Non-UI cases verify ONLY their actual functional/validation/transition objective.
+    if kind == "screen_verification":
+        if assertion_count == 0 and own_screen_locs and seq_elements:
+            eligible_vals = {str(m.get("value") or "") for m in seq_elements if m.get("value")}
+            for loc in own_screen_locs:
+                if eligible_vals and loc.value not in eligible_vals:
+                    continue
                 if loc.observed_content:
                     body_lines.append(
                         f"    assert_text_contains(driver, {loc.strategy!r}, {loc.value!r}, {loc.observed_content!r}, label={loc.element_key!r})"
@@ -929,20 +1377,38 @@ def _compile_semantic_script(
                         f"    assert_visible(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
                     )
                 assertion_count += 1
-
-    # TC-SEQ-001: verify every target-screen element with a Figma locator on arrival, before the case's actions.
-    compiled = "\n".join(body_lines)
-    element_lines: list[str] = []
-    for item in seq_elements:
-        lab = item.get("locator_key")
-        if item.get("automation") not in SEQ_AUTOMATABLE or not item.get("value") or f"label={lab!r}" in compiled:
-            continue
-        element_lines.append(
-            f"    assert_visible(driver, {item['strategy']!r}, {item['value']!r}, label={lab!r})"
-        )
-        compiled += f"\nlabel={lab!r}"
-    body_lines[:0] = element_lines
-    assertion_count += len(element_lines)
+        compiled = "\n".join(body_lines)
+        element_lines: list[str] = []
+        for item in seq_elements:
+            lab = item.get("locator_key")
+            if item.get("automation") not in SEQ_AUTOMATABLE or not item.get("value") or f"label={lab!r}" in compiled:
+                continue
+            element_lines.append(
+                f"    assert_visible(driver, {item['strategy']!r}, {item['value']!r}, label={lab!r})"
+            )
+            compiled += f"\nlabel={lab!r}"
+        body_lines.extend(element_lines)
+        assertion_count += len(element_lines)
+        # Wrap UI verification assertions in SoftAssertionCollector so one failure doesn't abort siblings.
+        if body_lines:
+            wrapped: list[str] = [
+                f"    collector = SoftAssertionCollector(screen_name={str(case.scenario or case.title or case.case_id)!r}, case_id=CASE_ID)"
+            ]
+            for idx_b, bl in enumerate(body_lines):
+                stripped = bl.strip()
+                m_call = re.match(r"^(assert_visible|assert_enabled|assert_text_contains|assert_text_equals)\((.+)\)$", stripped)
+                if m_call:
+                    fn_name, arg_str = m_call.group(1), m_call.group(2)
+                    m_lbl = re.search(r"label=('[^']*'|\"[^\"]*\")", arg_str)
+                    el_key_expr = m_lbl.group(1) if m_lbl else repr(f"el_{idx_b + 1}")
+                    clean_args = re.sub(r",\s*label=(?:'[^']*'|\"[^\"]*\")", "", arg_str).strip()
+                    wrapped.append(
+                        f"    collector.check({el_key_expr}, {fn_name}, {clean_args}, label={el_key_expr})"
+                    )
+                else:
+                    wrapped.append(bl)
+            wrapped.append("    collector.finalize()")
+            body_lines = wrapped
 
     # Check required_keys coverage
     for rk in required_keys:
@@ -957,7 +1423,28 @@ def _compile_semantic_script(
         blocked_reasons.append(f"{len(unsupported_steps)} unsupported/manual step(s): {unsupported_steps[0]}")
     if missing_locators:
         blocked_reasons.append(f"Required Automation ID missing or unresolved: {', '.join(missing_locators)}")
-    if kind in {"functional", "negative", "boundary", "navigation"} and action_count == 0 and assertion_count == 0 and not nav_path:
+
+    real_blockers = [r for r in blocked_reasons if r != "No repository locators available for this case"]
+    no_ui_coverage = (
+        kind == "screen_verification"
+        and not seq_elements
+        and action_count == 0
+        and assertion_count == 0
+    )
+    if no_ui_coverage:
+        # RULE 2: Never generate an empty passing UI verification test when 0 eligible UI elements exist.
+        # Keep genuine NAV-PATH-001 / TC-SEQ-001 blockers first when present.
+        blocked_reasons = [
+            r for r in blocked_reasons if r != "No repository locators available for this case"
+        ]
+        blocked_reasons.append(
+            "No automated UI verification coverage is available (0 applicable elements with valid Figma or approved developer-provided locators)"
+        )
+    elif kind in {"functional", "negative", "boundary"} and assertion_count == 0 and not real_blockers:
+        blocked_reasons.append(
+            "No executable functional/outcome assertions could be compiled from steps (missing approved oracle or assertion locator)"
+        )
+    elif kind == "navigation" and action_count == 0 and assertion_count == 0 and not nav_path:
         blocked_reasons.append("No executable Appium actions or assertions could be compiled from steps")
 
     blocked_reasons = list(dict.fromkeys(blocked_reasons))
@@ -966,6 +1453,8 @@ def _compile_semantic_script(
     # Assemble clean Appium Python pytest file
     helper_imports = (
         "from support.helpers import (\n"
+        "    SoftAssertionCollector,\n"
+        "    assert_disabled,\n"
         "    assert_enabled,\n"
         "    assert_no_unintended_navigation,\n"
         "    assert_not_visible,\n"
@@ -995,6 +1484,13 @@ def _compile_semantic_script(
         for l in locators
     )
 
+    # RULE 3: strip intermediate NAV-PATH-001 verification block from script EXPECTED comment
+    _raw_expected = case.expected_result or ""
+    if _NAV_PATH_EXPECTED_MARK in _raw_expected and "\n\nTest results:\n" in _raw_expected:
+        _clean_expected = _raw_expected.split("\n\nTest results:\n", 1)[1].strip()
+    else:
+        _clean_expected = _raw_expected
+
     lines = [
         '"""Executable Appium Python test script generated by Mobile Automation Portal.',
         f"Case ID: {case.case_id}",
@@ -1011,27 +1507,23 @@ def _compile_semantic_script(
         helper_imports,
         "",
         f"CASE_ID = {case.case_id!r}",
-        f"EXPECTED = {case.expected_result!r}",
+        f"EXPECTED = {_clean_expected!r}",
     ]
+    exec_path: list[dict[str, Any]] = []
     if nav_path:
         exec_path = [
             {k: v for k, v in st.items() if k not in {"text", "expected", "figma_locator_found"}} for st in nav_path
         ]
-        lines.append("# NAV-PATH-001 complete launch-to-target path (Figma locators, verified screen by screen)")
+        lines.append("# NAV-PATH-001 launch-to-target transition path")
         lines.append(f"NAV_PATH = {exec_path!r}")
-    if seq_elements:
-        blocked_els = [m for m in seq_elements if m.get("automation") not in SEQ_AUTOMATABLE]
+    if seq_elements or seq_excluded:
         dev_els = sum(1 for m in seq_elements if m.get("automation") == "developer_locator")
+        located_els = len(seq_elements)
         lines.append(
-            f"# TC-SEQ-001 target-screen element verification: {len(seq_elements)} element(s), "
-            f"{len(seq_elements) - len(blocked_els) - dev_els} with Figma locator, {dev_els} with developer-provided "
-            f"locator, {len(blocked_els)} blocked for automation"
+            f"# UI verification coverage (UI-LOC-001): {located_els} locator-supported element(s) to verify "
+            f"({located_els - dev_els} Figma, {dev_els} developer-provided); "
+            f"{len(seq_excluded)} elements excluded without locators (informational)"
         )
-        for m in blocked_els:
-            lines.append(
-                f"# BLOCKED FOR AUTOMATION: {m.get('figma_element_name') or m.get('element_key')} "
-                f"(Figma node {m.get('figma_node_id') or 'n/a'}) — {m.get('note')}"
-            )
     lines += [
         "",
         "",
@@ -1054,7 +1546,19 @@ def _compile_semantic_script(
             for bl in body_lines:
                 lines.append(f"    # {bl.strip()}")
     else:
-        lines.extend(body_lines)
+        last_verify = exec_path[-1] if exec_path and exec_path[-1].get("kind") in {"verify_screen", "sync_target"} else None
+        if last_verify and last_verify.get("is_transient") and last_verify.get("anchors"):
+            transient_vals = {str(a[1]) for a in last_verify["anchors"] if len(a) >= 2}
+            filtered_body = [
+                bl for bl in body_lines
+                if not (
+                    (bl.lstrip().startswith("assert_visible(") or bl.lstrip().startswith("assert_screen_loaded("))
+                    and any(repr(v) in bl for v in transient_vals)
+                )
+            ]
+            lines.extend(filtered_body)
+        else:
+            lines.extend(body_lines)
         for check in manual_checks:
             lines.extend(_comment_block("Manual verification", check))
         if checks:
@@ -1063,8 +1567,19 @@ def _compile_semantic_script(
                 lines.append(
                     f"    # CHECK {check.check_id}: {check.element_name} | expected={check.expected_copy or check.expected_state}"
                 )
-        lines.extend(_comment_block("Expected", case.expected_result))
+        lines.extend(_comment_block("Expected", _clean_expected))
     lines.append("")
+
+    has_auto = action_count > 0 or assertion_count > 0
+    is_partial = bool(manual_checks and has_auto)
+    if is_blocked:
+        auto_class = "Blocked"
+    elif is_partial:
+        auto_class = "Partially Automatable"
+    elif manual_checks and not has_auto:
+        auto_class = "Manual Only"
+    else:
+        auto_class = "Automatable"
 
     semantic = {
         "compiler_version": "3",
@@ -1074,8 +1589,13 @@ def _compile_semantic_script(
         "locator_count": len(locators),
         "missing_locators": missing_locators,
         "manual_checks": manual_checks,
+        "excluded_ui_elements": excluded_ui_elements,
+        "coverage_status": "no_automated_ui_coverage" if no_ui_coverage else ("design_ready" if not is_blocked else "blocked"),
+        "partially_automatable": is_partial,
+        "automation_classification": auto_class,
         "locator_reconciliation": locator_reconciliation,
         "editable_field_approval": editable_approval,
+        "validation_oracles_used": validation_oracles_used,
         "unsupported_steps": unsupported_steps,
         "blocked": is_blocked,
         "blocked_reasons": blocked_reasons,
@@ -1093,12 +1613,15 @@ def _compile_semantic_script(
             "rule": "TC-SEQ-001",
             "status": seq_status,
             "reasons": (seq_gate or {}).get("reasons") or [],
+            "element_extracted_total": seq_extracted_total,
             "element_total": len(seq_elements),
-            "element_assertions": len(element_lines),
-            "elements_blocked_for_automation": [
+            "elements_excluded_without_locator": len(seq_excluded),
+            "element_assertions": assertion_count if kind == "screen_verification" else 0,
+            "elements_blocked_for_automation": 0,
+            "excluded_elements": [
                 {"element_id": m.get("element_id"), "figma_element_name": m.get("figma_element_name"),
                  "figma_node_id": m.get("figma_node_id"), "note": m.get("note")}
-                for m in seq_elements if m.get("automation") not in SEQ_AUTOMATABLE
+                for m in seq_excluded
             ],
         },
     }
@@ -1266,6 +1789,8 @@ def generate_script_for_case(
         if f.from_screen_id is not None
     }
 
+    from app.services.validation_oracles import load_approved_validation_clarifications
+
     content, semantic = _compile_semantic_script(
         case,
         locators,
@@ -1281,6 +1806,7 @@ def generate_script_for_case(
             Element.screen_removed.is_not(True),
         ).order_by(Element.id))),
         flow_src_by_id=flow_src_by_id,
+        approved_validation_rows=load_approved_validation_clarifications(db, project.id),
         platform=platform,
     )
     valid, message = _validate_syntax(content)
