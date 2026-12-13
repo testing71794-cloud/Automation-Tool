@@ -1,12 +1,12 @@
 {
-  "locked": false,
-  "holder_ide": null,
-  "holder_agent": null,
+  "locked": true,
+  "holder_ide": "cursor",
+  "holder_agent": "cursor-global-gen-qa-approval-sync",
   "branch": "feature/figma-flow-pipeline",
-  "scope": null,
-  "acquired_at": null,
-  "heartbeat_at": null,
-  "released_at": "2026-12-13T21:05:00+05:30",
+  "scope": "global-generation-qa-approval-sync-ui-loc",
+  "acquired_at": "2026-12-13T21:15:00+05:30",
+  "heartbeat_at": "2026-12-13T21:15:00+05:30",
+  "released_at": null,
   "last_holder_ide": "cursor",
-  "last_checkpoint": "docs/CHECKPOINT.md — Global Platform Applicability, Canonical Screen Mapping & QA Eligibility"
+  "last_checkpoint": "docs/CHECKPOINT.md"
 }
