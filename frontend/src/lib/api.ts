@@ -280,10 +280,27 @@ export type TestCaseGenerateCandidate = {
   decorative_skipped?: number | null
 }
 
+export type TestCaseGenerationPreview = {
+  existing_total?: number
+  existing_active?: number
+  existing_historical?: number
+  unchanged_active_cases?: number
+  new_cases_to_generate?: number
+  existing_cases_requiring_review?: number
+  duplicate_candidates_excluded?: number
+  blocked_by_requirements_or_qa?: number
+  obsolete_for_review?: number
+  source_fingerprint_current?: string
+  source_fingerprint_stored?: string | null
+  source_unchanged_since_last_insert?: boolean
+}
+
 export type TestCaseGenerateResult = {
   dry_run: boolean
   project_id: number
   existing_case_count: number
+  existing_active_case_count?: number
+  generation_preview?: TestCaseGenerationPreview
   candidates: TestCaseGenerateCandidate[]
   candidate_count: number
   inserted: number
@@ -294,6 +311,7 @@ export type TestCaseGenerateResult = {
   skipped_decorative_only: number
   skipped_no_elements: number
   skipped_gaps_already_covered?: number
+  skipped_duplicate_inventory?: number
   coverage_inventory?: Record<string, unknown>
   coverage_report?: TestCaseCoverageReport
   message: string
@@ -973,6 +991,11 @@ export interface AiActionResult {
   provider: string | null
   model: string | null
   suggestions: AiModuleSuggestion[]
+  operation?: string
+  cases_analyzed?: number
+  ai_summary?: string | null
+  no_issues_message?: string | null
+  previously_decided_suggestions?: AiModuleSuggestion[]
   explanation?: any
   diff?: { counts: Record<string, number>; [k: string]: any } | null
   summary?: any
@@ -1061,6 +1084,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export type TestCasesSummary = {
   total: number
+  active_total?: number
+  historical_total?: number
   approved: number
   draft: number
   rejected: number
@@ -1280,6 +1305,7 @@ export const api = {
   fixCoverageGaps: (
     body: {
       screen_id?: number
+      case_ids?: string[]
       use_ai?: boolean
       platform?: string
     } = {},
@@ -1491,8 +1517,11 @@ export const api = {
     request('/api/locators/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   generateScripts: (body: any) =>
     request<any[]>('/api/scripts/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
-  scriptsSummary: () =>
-    request<{
+  scriptsSummary: (params: { platform?: string } = {}) => {
+    const q = new URLSearchParams()
+    if (params.platform) q.set('platform', params.platform)
+    const qs = q.toString()
+    return request<{
       project_id: number
       total_cases: number
       approved_cases: number
@@ -1504,7 +1533,20 @@ export const api = {
       total_script_files: number
       duplicates_found: number
       orphans_found: number
-    }>('/api/scripts/summary'),
+      readiness?: {
+        platform: string
+        total: number
+        design_ready: number
+        ready_for_execution: number
+        runtime_verified: number
+        pending_developer_id: number
+        blocked: number
+        no_ui_coverage: number
+        draft: number
+        by_status: Record<string, number>
+      }
+    }>(`/api/scripts/summary${qs ? `?${qs}` : ''}`, { cache: 'no-store' })
+  },
   scripts: (params: Record<string, string | undefined> = {}) => {
     const q = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => v && q.set(k, v))
@@ -1557,6 +1599,23 @@ export const api = {
     request<any[]>(`/api/devices?platform=${platform}${appPackage ? `&app_package=${encodeURIComponent(appPackage)}` : ''}`),
   preflight: (body: any) =>
     request('/api/execution/preflight', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+  executionSmokeTest: (
+    body: {
+      platform: string
+      device_udid?: string
+      appium_url?: string
+      app_package?: string
+      app_activity?: string
+      bundle_id?: string
+      app_path?: string
+    },
+    repeat = 1,
+  ) =>
+    request<any>(`/api/execution/smoke-test?repeat=${encodeURIComponent(String(repeat))}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
   executionAppConfig: (params: { platform?: string; device_udid?: string; app_build_path?: string } = {}) => {
     const q = new URLSearchParams()
     if (params.platform) q.set('platform', params.platform)

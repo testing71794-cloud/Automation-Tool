@@ -19,6 +19,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import NavFlow, Project, QAClarification, Screen, TestCase
+from app.services.dfd_canonical import (
+    DFD_EXTRACTION_VERSION,
+    _apply_rt,
+    _compose_rt,
+    associate_connector_labels,
+    classify_dfd_box,
+    classify_edge_type,
+    extract_platform_tag,
+    extract_screen_code,
+    parse_canonical_action,
+    resolve_connector_geometry,
+)
 from app.services.dfd_navigation import (
     _screen_code_token,
     normalize_screen_name,
@@ -47,8 +59,7 @@ _BULLET_PREFIX_RE = re.compile(r"^(?:[•●▪◦\-*]|\d+[.)])\s+(.+)$")
 _NAMING_HEADING_RE = re.compile(r"(?:frame\s*naming|naming\s*(?:cleanup|correction|fixes?))", re.IGNORECASE)
 _OPEN_Q_HEADING_RE = re.compile(r"(?:open\s*questions?|gaps?\s*(?:&|and)?\s*questions?|qa\s*questions?)", re.IGNORECASE)
 _CONFLICT_HEADING_RE = re.compile(r"(?:conflicts?|discrepanc(?:y|ies)|mismatches?)", re.IGNORECASE)
-_CODE_IN_TEXT_RE = re.compile(r"\b([A-Z]{2,3}_\d{2}[A-Z](?:\.\d+)?)\b")
-_SVG_NUM_PAIR_RE = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
+_CODE_IN_TEXT_RE = re.compile(r"\b([A-Z]{2,4}_\d{2}[A-Z](?:\.\d+)?)\b")
 _SPECIAL_STATE_RE = re.compile(r"\b(not\s*designed|end\s*state|exit|tbd|undesigned)\b", re.IGNORECASE)
 
 _DFD_PROGRESS_LOCK = threading.Lock()
@@ -181,18 +192,20 @@ def parse_figma_dfd_url(figma_url: str) -> tuple[str, str | None]:
 
 def _find_node_and_siblings(
     document: dict[str, Any], target_node_id: str
-) -> tuple[dict[str, Any] | None, list[str]]:
-    """Find the page/parent owning target_node_id and relevant sibling node IDs (Gaps & Questions, Notes, etc.)."""
+) -> tuple[dict[str, Any] | None, list[str], dict[str, Any]]:
+    """Find the page/parent owning target_node_id, relevant sibling node IDs, and hierarchy metadata."""
     owning_canvas: dict[str, Any] | None = None
     parent_container: dict[str, Any] | None = None
+    target_node_meta: dict[str, Any] | None = None
 
     def _walk(node: dict[str, Any], canvas: dict[str, Any] | None, parent: dict[str, Any] | None) -> bool:
-        nonlocal owning_canvas, parent_container
+        nonlocal owning_canvas, parent_container, target_node_meta
         nid = normalize_figma_node_id(node.get("id"))
         cur_canvas = node if node.get("type") == "CANVAS" else canvas
         if nid == target_node_id:
             owning_canvas = cur_canvas
             parent_container = parent
+            target_node_meta = node
             return True
         for child in node.get("children") or []:
             if isinstance(child, dict) and _walk(child, cur_canvas, node):
@@ -200,21 +213,38 @@ def _find_node_and_siblings(
         return False
 
     if not _walk(document, None, None):
-        return None, [target_node_id]
+        return None, [target_node_id], {"target_found_in_shallow_scan": False, "qa_siblings": []}
 
     relevant_ids: list[str] = [target_node_id]
+    qa_siblings: list[dict[str, str]] = []
     containers = [c for c in (parent_container, owning_canvas) if isinstance(c, dict)]
-    for container in containers:
+
+    def _collect_qa_descendants(container: dict[str, Any], *, depth_left: int = 3) -> None:
+        if depth_left < 0:
+            return
         for sib in container.get("children") or []:
             if not isinstance(sib, dict):
                 continue
             sid = normalize_figma_node_id(sib.get("id"))
-            if not sid or sid in relevant_ids:
-                continue
             sname = str(sib.get("name") or "").strip()
-            if sname and _QA_NODE_NAME_RE.search(sname):
+            if sid and sid != target_node_id and sid not in relevant_ids and sname and _QA_NODE_NAME_RE.search(sname):
                 relevant_ids.append(sid)
-    return owning_canvas, relevant_ids
+                qa_siblings.append({"id": sid, "name": sname})
+                continue
+            if depth_left > 0 and sib.get("type") in {"CANVAS", "SECTION", "GROUP", "FRAME"}:
+                _collect_qa_descendants(sib, depth_left=depth_left - 1)
+
+    for container in containers:
+        _collect_qa_descendants(container, depth_left=2)
+
+    meta = {
+        "target_found_in_shallow_scan": True,
+        "page_id": normalize_figma_node_id((owning_canvas or {}).get("id")) if isinstance(owning_canvas, dict) else None,
+        "page_name": str((owning_canvas or {}).get("name") or "") if isinstance(owning_canvas, dict) else None,
+        "node_name": str((target_node_meta or {}).get("name") or "") if isinstance(target_node_meta, dict) else None,
+        "qa_siblings": qa_siblings,
+    }
+    return owning_canvas, relevant_ids, meta
 
 
 def _check_figma_http(resp: Any, *, label: str) -> dict[str, Any]:
@@ -254,6 +284,14 @@ def fetch_figma_dfd_document(
         )
 
     client = FigmaHttpClient(token)
+    discovery_warnings: list[str] = []
+    source_meta: dict[str, Any] = {
+        "figma_file_key": file_key,
+        "figma_node_id": node_id,
+        "extraction_version": DFD_EXTRACTION_VERSION,
+        "geometry_requested": "paths",
+    }
+    fetch_timestamp = datetime.now(timezone.utc).isoformat()
     if node_id:
         set_dfd_fetch_progress(
             project.id,
@@ -264,8 +302,8 @@ def fetch_figma_dfd_document(
             file_key=file_key,
             scope_node_id=node_id,
         )
-        # Shallow depth=3 discovery on the file to find adjacent Gaps & Questions / QA sibling nodes
-        # on the same page/parent without downloading full trees of unrelated pages.
+        # Depth=4 discovery finds target nodes nested inside SECTION/GROUP frames as well as
+        # adjacent Gaps & Questions / QA sibling nodes without downloading full file trees.
         fetch_ids = [node_id]
         canvas_name = "DFD"
         canvas_id = "0:1"
@@ -273,26 +311,56 @@ def fetch_figma_dfd_document(
             shallow_resp = client.request(
                 "GET",
                 f"/files/{file_key}",
-                params={"depth": 3},
+                params={"depth": 4},
                 db=db,
                 project_id=project.id,
             )
             if shallow_resp.status_code == 200 and isinstance(shallow_resp.json_data, dict):
+                source_meta["figma_version"] = shallow_resp.json_data.get("version")
+                source_meta["figma_last_modified"] = shallow_resp.json_data.get("lastModified")
+                source_meta["figma_file_name"] = shallow_resp.json_data.get("name")
                 shallow_doc = shallow_resp.json_data.get("document")
                 if isinstance(shallow_doc, dict):
-                    owning_canvas, discovered = _find_node_and_siblings(shallow_doc, node_id)
+                    owning_canvas, discovered, disc_meta = _find_node_and_siblings(shallow_doc, node_id)
                     fetch_ids = discovered
+                    source_meta.update({k: v for k, v in disc_meta.items() if v is not None})
                     if isinstance(owning_canvas, dict):
                         canvas_name = str(owning_canvas.get("name") or canvas_name)
                         canvas_id = str(owning_canvas.get("id") or canvas_id)
-        except Exception:
+                        # If target had no QA siblings spotted at shallow depth, probe canvas children at depth=3
+                        if not disc_meta.get("qa_siblings") and owning_canvas.get("id"):
+                            try:
+                                c_resp = client.request(
+                                    "GET",
+                                    f"/files/{file_key}/nodes",
+                                    params={"ids": str(owning_canvas["id"]), "depth": 3},
+                                    db=db,
+                                    project_id=project.id,
+                                )
+                                if c_resp.status_code == 200 and isinstance(c_resp.json_data, dict):
+                                    c_node = ((c_resp.json_data.get("nodes") or {}).get(str(owning_canvas["id"])) or {}).get("document")
+                                    if isinstance(c_node, dict):
+                                        _, c_discovered, c_meta = _find_node_and_siblings({"id": "0:0", "type": "DOCUMENT", "children": [c_node]}, node_id)
+                                        for fid in c_discovered:
+                                            if fid not in fetch_ids:
+                                                fetch_ids.append(fid)
+                                        if c_meta.get("qa_siblings"):
+                                            source_meta["qa_siblings"] = c_meta["qa_siblings"]
+                            except Exception as exc:
+                                discovery_warnings.append(f"Canvas QA sibling lookup warning: {exc}")
+            elif shallow_resp.status_code >= 400:
+                discovery_warnings.append(
+                    f"Sibling discovery returned HTTP {shallow_resp.status_code}; fetched scoped DFD node directly."
+                )
+        except Exception as exc:
             fetch_ids = [node_id]
+            discovery_warnings.append(f"Sibling discovery failed ({exc}); fetched scoped DFD node directly.")
 
         set_dfd_fetch_progress(
             project.id,
             status="running",
             stage="downloading",
-            label=f"Downloading {len(fetch_ids)} Figma DFD / QA node(s)…",
+            label=f"Downloading {len(fetch_ids)} Figma DFD / QA node(s) with vector path geometry…",
             percent=45,
             file_key=file_key,
             scope_node_id=node_id,
@@ -300,22 +368,29 @@ def fetch_figma_dfd_document(
         resp = client.request(
             "GET",
             f"/files/{file_key}/nodes",
-            params={"ids": ",".join(fetch_ids)},
+            params={"ids": ",".join(fetch_ids), "geometry": "paths"},
             db=db,
             project_id=project.id,
         )
         data = _check_figma_http(resp, label="DFD node")
+        raw_rest_bytes = getattr(resp, "content", None) or json.dumps(data, ensure_ascii=False).encode("utf-8")
         set_dfd_fetch_progress(
             project.id,
             status="running",
             stage="downloaded",
-            label="Downloaded Figma DFD & sibling nodes",
+            label="Downloaded Figma DFD & sibling nodes with geometry=paths",
             percent=60,
             file_key=file_key,
             scope_node_id=node_id,
-            bytes_received=len(getattr(resp, "content", b"") or b""),
+            bytes_received=len(raw_rest_bytes),
         )
         nodes = data.get("nodes") or {}
+        if data.get("version") and not source_meta.get("figma_version"):
+            source_meta["figma_version"] = data.get("version")
+        if data.get("lastModified") and not source_meta.get("figma_last_modified"):
+            source_meta["figma_last_modified"] = data.get("lastModified")
+        if data.get("name") and not source_meta.get("figma_file_name"):
+            source_meta["figma_file_name"] = data.get("name")
 
         subtrees: list[dict[str, Any]] = []
         primary_found = False
@@ -326,6 +401,7 @@ def fetch_figma_dfd_document(
                 subtrees.append(st)
                 if fid == node_id:
                     primary_found = True
+                    source_meta["node_name"] = str(st.get("name") or source_meta.get("node_name") or "")
         if not primary_found or not subtrees:
             raise DfdValidationError(
                 f"Selected Figma DFD node {node_id} was not returned by Figma."
@@ -356,16 +432,22 @@ def fetch_figma_dfd_document(
             }
         rest_payload = {
             "name": data.get("name") or subtrees[0].get("name") or f"DFD {file_key}",
-            "version": data.get("version"),
-            "lastModified": data.get("lastModified"),
+            "version": data.get("version") or source_meta.get("figma_version"),
+            "lastModified": data.get("lastModified") or source_meta.get("figma_last_modified"),
             "document": document,
         }
+        raw_evidence_payload = {
+            "source_metadata": {**source_meta, "fetched_at": fetch_timestamp},
+            "fetched_node_ids": fetch_ids,
+            "raw_nodes_response": data,
+        }
+        raw_content_digest_obj: Any = {"fetched_node_ids": fetch_ids, "raw_nodes_response": data}
     else:
         set_dfd_fetch_progress(
             project.id,
             status="running",
             stage="downloading",
-            label="Downloading Figma DFD file…",
+            label="Downloading Figma DFD file with vector path geometry…",
             percent=45,
             file_key=file_key,
             scope_node_id=None,
@@ -373,10 +455,12 @@ def fetch_figma_dfd_document(
         resp = client.request(
             "GET",
             f"/files/{file_key}",
+            params={"geometry": "paths"},
             db=db,
             project_id=project.id,
         )
         data = _check_figma_http(resp, label="DFD file")
+        raw_rest_bytes = getattr(resp, "content", None) or json.dumps(data, ensure_ascii=False).encode("utf-8")
         set_dfd_fetch_progress(
             project.id,
             status="running",
@@ -385,18 +469,31 @@ def fetch_figma_dfd_document(
             percent=60,
             file_key=file_key,
             scope_node_id=None,
-            bytes_received=len(getattr(resp, "content", b"") or b""),
+            bytes_received=len(raw_rest_bytes),
         )
         if not isinstance(data.get("document"), dict):
             raise DfdValidationError("Figma response did not contain a valid document tree.")
+        source_meta["figma_version"] = data.get("version")
+        source_meta["figma_last_modified"] = data.get("lastModified")
+        source_meta["figma_file_name"] = data.get("name")
         rest_payload = data
         fetch_ids = []
+        raw_evidence_payload = {"source_metadata": {**source_meta, "fetched_at": fetch_timestamp}, "fetched_node_ids": [], "raw_file_response": data}
+        raw_content_digest_obj = {"fetched_node_ids": [], "raw_file_response": data}
+
+    source_meta["discovery_warnings"] = discovery_warnings
+    raw_content_bytes = json.dumps(raw_content_digest_obj, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    source_meta["raw_sha256"] = hashlib.sha256(raw_content_bytes).hexdigest()
+    raw_bytes = json.dumps(raw_evidence_payload, ensure_ascii=False).encode("utf-8")
 
     return {
         "file_key": file_key,
         "node_id": node_id,
         "fetched_node_ids": fetch_ids,
         "rest_payload": rest_payload,
+        "source_metadata": source_meta,
+        "fetch_timestamp": fetch_timestamp,
+        "raw_evidence_bytes": raw_bytes,
     }
 
 
@@ -611,10 +708,15 @@ def extract_qa_clarification_items(document: dict[str, Any]) -> list[dict[str, A
                     continue
 
                 if pending_q is not None and pending_q["answer"] is None:
-                    pending_q["answer"] = line
-                    pending_q["note_type"] = "qa_pair"
-                    _add_item(**pending_q)
-                    pending_q = None
+                    # Only treat a subsequent unprefixed line as an answer outside open-question/naming sections
+                    if pending_q.get("note_type") == "question" and section_kind not in ("open_question", "naming_correction"):
+                        pending_q["answer"] = line
+                        pending_q["note_type"] = "qa_pair"
+                        _add_item(**pending_q)
+                        pending_q = None
+                    else:
+                        _add_item(**pending_q)
+                        pending_q = None
 
         if pending_q is not None:
             _add_item(**pending_q)
@@ -693,39 +795,33 @@ def _is_arrow_like(node: dict[str, Any]) -> bool:
     return False
 
 
-def _endpoints_from_vector(node: dict[str, Any]) -> tuple[tuple[float, float], tuple[float, float]] | None:
-    box = _box_of(node)
-    # Check vectorPaths / strokeGeometry for explicit start -> end coordinates in node local space
-    for key in ("vectorPaths", "strokeGeometry", "fillGeometry"):
-        paths = node.get(key)
-        if isinstance(paths, list) and paths:
-            p0 = paths[0]
-            data = p0.get("data") if isinstance(p0, dict) else None
-            if isinstance(data, str):
-                nums = [float(x) for x in _SVG_NUM_PAIR_RE.findall(data)]
-                if len(nums) >= 4:
-                    ox = box["x"] if box else 0.0
-                    oy = box["y"] if box else 0.0
-                    return (ox + nums[0], oy + nums[1]), (ox + nums[-2], oy + nums[-1])
-    if box is None:
-        return None
-    if box["w"] >= box["h"]:
-        cy = box["y"] + box["h"] / 2.0
-        return (box["x"], cy), (box["x"] + box["w"], cy)
-    cx = box["x"] + box["w"] / 2.0
-    return (cx, box["y"]), (cx, box["y"] + box["h"])
+def _endpoints_from_vector(
+    node: dict[str, Any], *, frame_transform: list[list[float]] | None = None
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """Resolve tail -> tip endpoints using geometric/vector arrowhead topology only (never bbox orientation)."""
+    geom = resolve_connector_geometry(node, frame_transform=frame_transform)
+    if geom.get("resolved") and geom.get("tail") and geom.get("tip"):
+        return geom["tail"], geom["tip"]
+    return None
 
 
-def _extract_visual_dfd_graph(
+def _extract_visual_dfd_graph_canonical(
     document: dict[str, Any],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Extract visual screen boxes, arrows (solid vs dashed), and labels from DFD Figma frames."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Extract semantically classified DFD boxes, directed connectors, labels, and diagnostics."""
     screen_nodes: list[dict[str, Any]] = []
     screen_by_id: dict[str, dict[str, Any]] = {}
-    arrows: list[dict[str, Any]] = []
-    free_texts: list[dict[str, Any]] = []
+    raw_connectors: list[dict[str, Any]] = []
+    label_candidates: list[dict[str, Any]] = []
+    container_titles: set[str] = set()
 
-    def _collect(node: dict[str, Any], *, inside_screen: bool = False) -> None:
+    def _collect(
+        node: dict[str, Any],
+        *,
+        inside_screen: bool = False,
+        parent_rt: list[list[float]] | None = None,
+        root_origin_applied: bool = False,
+    ) -> None:
         if node.get("visible") is False:
             return
         name = str(node.get("name") or "").strip()
@@ -735,49 +831,136 @@ def _extract_visual_dfd_graph(
         ntype = str(node.get("type") or "")
         box = _box_of(node)
 
-        if not inside_screen and ntype in {"FRAME", "GROUP", "COMPONENT", "INSTANCE", "RECTANGLE", "SHAPE_WITH_TEXT"} and box:
-            joined = _node_texts_joined(node)
-            codes = _CODE_IN_TEXT_RE.findall(f"{name} {joined}")
-            is_special = bool(_SPECIAL_STATE_RE.search(joined) or _SPECIAL_STATE_RE.search(name))
-            # Screen/state box in a visual DFD diagram
-            if (codes or is_special) and box["w"] >= 60 and box["h"] >= 24 and len(codes) <= 2:
-                label = joined or name
-                if codes and codes[0] not in label:
-                    label = f"{codes[0]} {label}".strip()
+        node_rt = node.get("relativeTransform")
+        if ntype in {"DOCUMENT", "CANVAS"}:
+            cur_rt = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+        elif not root_origin_applied and ntype == "FRAME" and box:
+            cur_rt = [[1.0, 0.0, float(box["x"])], [0.0, 1.0, float(box["y"])]]
+            root_origin_applied = True
+        elif parent_rt is not None and isinstance(node_rt, list) and len(node_rt) >= 2:
+            cur_rt = _compose_rt(parent_rt, node_rt)
+        else:
+            cur_rt = parent_rt
+
+        if (
+            not inside_screen
+            and ntype in {"FRAME", "GROUP"}
+            and name.lower().startswith("label /")
+            and box
+        ):
+            lbl_txt = _node_texts_joined(node)
+            if lbl_txt:
+                label_candidates.append(
+                    {"id": nid, "name": name, "text": lbl_txt, "box": box, "kind": "label_frame"}
+                )
+            return
+
+        if not inside_screen and ntype in {"FRAME", "GROUP", "COMPONENT", "INSTANCE", "RECTANGLE", "SHAPE_WITH_TEXT", "SECTION"} and box:
+            children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+            box_children = [
+                c for c in children
+                if c.get("type") in {"FRAME", "COMPONENT", "INSTANCE", "SECTION"}
+                and not str(c.get("name") or "").lower().startswith("label /")
+                and str(c.get("name") or "").strip().lower() != "legend"
+                and not _QA_NODE_NAME_RE.search(str(c.get("name") or ""))
+            ]
+            has_child_boxes = len(box_children) >= 2 or any(
+                extract_screen_code(c.get("name"))
+                or _SPECIAL_STATE_RE.search(str(c.get("name") or ""))
+                or extract_screen_code(_node_texts_joined(c))
+                for c in box_children
+            )
+            own_text = _node_texts_joined(node) if not has_child_boxes else ""
+            box_cls = classify_dfd_box(
+                name=name,
+                joined_text=own_text,
+                node_type=ntype,
+                has_child_boxes=has_child_boxes,
+            )
+            kind = box_cls["kind"]
+            if kind in ("legend", "qa_note"):
+                return
+            if kind == "diagram_container" and name:
+                # Strip prefix like "Group / Sign Up" -> "sign up" so its canvas header TEXT isn't mistaken for an arrow label
+                stripped_hdr = re.sub(r"^(?:group|section|container|cluster|flow\s*group)\s*/\s*", "", name, flags=re.IGNORECASE).strip().lower()
+                if stripped_hdr:
+                    container_titles.add(stripped_hdr)
+            if box_cls["is_screen_candidate"] and box["w"] >= 50 and box["h"] >= 22:
+                label = own_text or name
+                code = box_cls.get("screen_code")
+                if code and code not in label:
+                    label = f"{code} {label}".strip()
+                if code and len(name) > len(label) and code in name:
+                    label = name
                 entry = {
                     "id": nid,
                     "name": label[:240],
-                    "screen_code": codes[0] if codes else None,
+                    "raw_name": name[:240],
+                    "screen_code": code,
                     "box": box,
-                    "is_special": is_special,
+                    "box_kind": kind,
+                    "platform": box_cls.get("platform") or "unknown",
+                    "is_special": bool(box_cls.get("is_special")),
                 }
                 screen_nodes.append(entry)
                 screen_by_id[nid] = entry
                 return
 
         if _is_arrow_like(node):
-            arrows.append(node)
+            raw_connectors.append({"node": node, "parent_rt": parent_rt})
             return
 
-        if ntype == "TEXT" and not inside_screen and box:
+        if ntype in {"TEXT", "STICKY", "SHAPE_WITH_TEXT"} and not inside_screen and box:
             txt = str(node.get("characters") or "").strip()
-            if txt and not _SPECIAL_STATE_RE.fullmatch(txt):
-                free_texts.append({"id": nid, "text": re.sub(r"\s+", " ", txt).strip(), "box": box})
+            clean_txt = re.sub(r"\s+", " ", txt).strip()
+            if clean_txt and not _SPECIAL_STATE_RE.fullmatch(clean_txt) and clean_txt.lower() not in container_titles:
+                # Also skip full-canvas subtitle/banner lines (>= 900px wide or diagram header title)
+                if box["w"] < 650:
+                    label_candidates.append(
+                        {
+                            "id": nid,
+                            "name": name,
+                            "text": clean_txt,
+                            "box": box,
+                            "kind": "free_text",
+                        }
+                    )
             return
 
         for ch in node.get("children") or []:
             if isinstance(ch, dict):
-                _collect(ch, inside_screen=inside_screen)
+                _collect(
+                    ch,
+                    inside_screen=inside_screen,
+                    parent_rt=cur_rt,
+                    root_origin_applied=root_origin_applied,
+                )
 
-    _collect(document, inside_screen=False)
+    _collect(document, inside_screen=False, parent_rt=None, root_origin_applied=False)
 
-    if not screen_nodes or not arrows:
-        return screen_nodes, []
+    diag: dict[str, Any] = {
+        "screen_boxes_found": len(screen_nodes),
+        "application_screens": sum(1 for s in screen_nodes if not s.get("is_special")),
+        "decision_nodes": sum(1 for s in screen_nodes if s.get("box_kind") == "decision_node"),
+        "error_states": sum(1 for s in screen_nodes if s.get("box_kind") == "error_state"),
+        "end_states": sum(1 for s in screen_nodes if s.get("box_kind") == "end_state"),
+        "not_designed_states": sum(1 for s in screen_nodes if s.get("box_kind") == "not_designed"),
+        "connectors_found": len(raw_connectors),
+        "resolved_transitions": 0,
+        "unresolved_directions": 0,
+        "unresolved_labels": 0,
+        "unresolved_endpoints": 0,
+        "bidirectional_connectors": 0,
+        "platform_branches": 0,
+        "conditional_branches": 0,
+        "documented_transitions": 0,
+        "inferred_transitions": 0,
+    }
 
-    used_texts: set[int] = set()
-    edges: list[dict[str, Any]] = []
+    if not screen_nodes or not raw_connectors:
+        return screen_nodes, [], diag
 
-    def _nearest_screen(pt: tuple[float, float], *, max_dist: float = 160.0) -> dict[str, Any] | None:
+    def _nearest_screen(pt: tuple[float, float], *, max_dist: float = 160.0) -> tuple[dict[str, Any] | None, float | None]:
         best: dict[str, Any] | None = None
         best_d = max_dist
         for sn in screen_nodes:
@@ -785,83 +968,189 @@ def _extract_visual_dfd_graph(
             if d < best_d:
                 best_d = d
                 best = sn
-        return best
+        return best, (round(best_d, 2) if best is not None else None)
 
-    for arrow in arrows:
+    prepared: list[dict[str, Any]] = []
+    for item in raw_connectors:
+        arrow = item["node"]
+        parent_rt = item["parent_rt"]
+        aid = normalize_figma_node_id(arrow.get("id")) or str(arrow.get("id") or "")
         dashed = _has_dashed_stroke(arrow)
-        classification = "inferred" if dashed else "documented"
+        geom = resolve_connector_geometry(arrow, frame_transform=parent_rt)
+
+        explicit_lbl = None
+        if arrow.get("type") == "CONNECTOR" and isinstance(arrow.get("characters"), str) and arrow["characters"].strip():
+            explicit_lbl = re.sub(r"\s+", " ", arrow["characters"]).strip()
+        elif arrow.get("type") in {"GROUP", "FRAME"}:
+            child_txt = _node_texts_joined(arrow)
+            if child_txt:
+                explicit_lbl = child_txt
+
+        if not geom.get("resolved") and arrow.get("type") in {"GROUP", "FRAME"}:
+            for ch in arrow.get("children") or []:
+                if isinstance(ch, dict) and ch.get("type") in {"VECTOR", "LINE", "CONNECTOR"}:
+                    ch_geom = resolve_connector_geometry(ch, frame_transform=parent_rt)
+                    if ch_geom.get("resolved") or (ch_geom.get("polyline_pts") and not geom.get("polyline_pts")):
+                        geom = ch_geom
+                        break
+
         src_scr: dict[str, Any] | None = None
         dst_scr: dict[str, Any] | None = None
-        label_txt: str | None = None
+        tail_dist: float | None = None
+        tip_dist: float | None = None
 
-        if arrow.get("type") == "CONNECTOR":
-            cs = arrow.get("connectorStart") or {}
-            ce = arrow.get("connectorEnd") or {}
-            s_id = normalize_figma_node_id(cs.get("endpointNodeId"))
-            d_id = normalize_figma_node_id(ce.get("endpointNodeId"))
-            src_scr = screen_by_id.get(s_id or "")
-            dst_scr = screen_by_id.get(d_id or "")
-            if isinstance(arrow.get("characters"), str) and arrow["characters"].strip():
-                label_txt = re.sub(r"\s+", " ", arrow["characters"]).strip()
+        if geom.get("from_endpoint_id") or geom.get("to_endpoint_id"):
+            src_scr = screen_by_id.get(str(geom.get("from_endpoint_id") or ""))
+            dst_scr = screen_by_id.get(str(geom.get("to_endpoint_id") or ""))
+            if src_scr is not None:
+                tail_dist = 0.0
+            if dst_scr is not None:
+                tip_dist = 0.0
+        elif geom.get("resolved") and geom.get("tail") and geom.get("tip"):
+            src_scr, tail_dist = _nearest_screen(geom["tail"])
+            dst_scr, tip_dist = _nearest_screen(geom["tip"])
 
-        if src_scr is None or dst_scr is None:
-            pts = _endpoints_from_vector(arrow)
-            if pts:
-                p_start, p_end = pts
-                src_scr = src_scr or _nearest_screen(p_start)
-                dst_scr = dst_scr or _nearest_screen(p_end)
+        prepared.append(
+            {
+                "id": aid,
+                "name": str(arrow.get("name") or "").strip(),
+                "node": arrow,
+                "box": _box_of(arrow),
+                "dashed": dashed,
+                "geom": geom,
+                "polyline_pts": geom.get("polyline_pts") or [],
+                "polyline_segs": geom.get("polyline_segs"),
+                "explicit_label": explicit_lbl,
+                "src_scr": src_scr,
+                "dst_scr": dst_scr,
+                "tail_dist": tail_dist,
+                "tip_dist": tip_dist,
+            }
+        )
 
-        if src_scr is None and dst_scr is None:
+    label_matches = associate_connector_labels(prepared, label_candidates)
+    edges: list[dict[str, Any]] = []
+
+    for ci, item in enumerate(prepared):
+        geom = item["geom"]
+        dashed = bool(item["dashed"])
+        src_scr = item["src_scr"]
+        dst_scr = item["dst_scr"]
+        lmatch = label_matches.get(ci) or {}
+        raw_lbl = str(lmatch.get("label") or "").strip()
+
+        direction_resolved = bool(geom.get("resolved"))
+        dir_mode = str(geom.get("mode") or "unresolved")
+        if dir_mode == "bidirectional":
+            diag["bidirectional_connectors"] += 1
+
+        if not direction_resolved and item["box"] is not None:
+            pts = item["polyline_pts"] or [(item["box"]["x"], item["box"]["y"])]
+            any_near = any(_nearest_screen(pt)[0] is not None for pt in (pts[0], pts[-1]))
+            if not any_near:
+                continue
+
+        if direction_resolved and src_scr is None and dst_scr is None:
             continue
-        if src_scr and dst_scr and src_scr["id"] == dst_scr["id"]:
-            # Only keep self-loop if explicitly labeled
-            pass
-
-        if not label_txt:
-            abox = _box_of(arrow)
-            if abox:
-                mx = abox["x"] + abox["w"] / 2.0
-                my = abox["y"] + abox["h"] / 2.0
-                best_idx: int | None = None
-                best_d = 180.0
-                for idx, ft in enumerate(free_texts):
-                    if idx in used_texts:
-                        continue
-                    d = _point_to_box_dist(mx, my, ft["box"])
-                    if d < best_d:
-                        best_d = d
-                        best_idx = idx
-                if best_idx is not None:
-                    used_texts.add(best_idx)
-                    label_txt = free_texts[best_idx]["text"]
-
-        if dst_scr is None or dst_scr.get("is_special"):
-            classification = "unresolved"
 
         src_name = src_scr["name"] if src_scr else "UNRESOLVED_SOURCE"
         dst_name = dst_scr["name"] if dst_scr else "UNRESOLVED_DESTINATION"
-        lbl = label_txt or "Navigate"
-        edge_type = "alternative" if dashed else "navigation"
-        if "auto" in lbl.lower():
-            edge_type = "auto_transition"
-        elif any(k in lbl.lower() for k in ("invalid", "error", "fail", "not tied")):
-            edge_type = "error"
+
+        canon = parse_canonical_action(
+            label=raw_lbl,
+            trigger_type="AFTER_TIMEOUT" if "after_timeout" in str(item["name"]).lower() else None,
+            dashed=dashed,
+            target_name=dst_name if dst_scr else "",
+            source_name=src_name if src_scr else "",
+        )
+
+        sem_status = canon["semantic_resolution_status"]
+        if not direction_resolved:
+            sem_status = "unresolved_direction"
+            diag["unresolved_directions"] += 1
+        elif src_scr is None or dst_scr is None:
+            sem_status = "unresolved_endpoints"
+            diag["unresolved_endpoints"] += 1
+        elif sem_status == "unresolved_label":
+            diag["unresolved_labels"] += 1
+        elif not dst_scr.get("is_special") and not src_scr.get("is_special"):
+            diag["resolved_transitions"] += 1
+
+        classification = "inferred" if dashed else "documented"
+        if sem_status != "resolved" or dst_scr is None or dst_scr.get("is_special") or src_scr is None:
+            classification = "unresolved"
+
+        if dashed:
+            diag["inferred_transitions"] += 1
+        else:
+            diag["documented_transitions"] += 1
+        if canon["platform"] in ("android", "ios"):
+            diag["platform_branches"] += 1
+        if canon.get("condition"):
+            diag["conditional_branches"] += 1
+
+        edge_type = classify_edge_type(
+            dashed=dashed,
+            action=canon["action"],
+            outcome=canon["outcome"],
+            condition=canon.get("condition"),
+            is_automatic=bool(canon.get("is_automatic")),
+        )
+
+        evidence = {
+            "connector_node_id": item["id"],
+            "connector_name": item["name"],
+            "connector_bbox": item["box"],
+            "direction_resolution": dir_mode,
+            "tail_point": list(geom["tail"]) if geom.get("tail") else None,
+            "tip_point": list(geom["tip"]) if geom.get("tip") else None,
+            "tail_dist_px": item["tail_dist"],
+            "tip_dist_px": item["tip_dist"],
+            "source_box_node_id": src_scr["id"] if src_scr else None,
+            "target_box_node_id": dst_scr["id"] if dst_scr else None,
+            "source_box_kind": src_scr.get("box_kind") if src_scr else None,
+            "target_box_kind": dst_scr.get("box_kind") if dst_scr else None,
+            "label_node_id": lmatch.get("label_node_id"),
+            "label_source": lmatch.get("label_source"),
+            "label_distance_px": lmatch.get("distance_px"),
+            "dashed": dashed,
+        }
 
         edges.append(
             {
                 "from": src_name,
                 "to": dst_name,
+                "source_code": (src_scr or {}).get("screen_code") or extract_screen_code(src_name),
+                "target_code": (dst_scr or {}).get("screen_code") or extract_screen_code(dst_name),
                 "from_node_id": src_scr["id"] if src_scr else None,
                 "to_node_id": dst_scr["id"] if dst_scr else None,
-                "label": lbl,
-                "action": lbl,
+                "connector_node_id": item["id"],
+                "label": canon["label"],
+                "action": canon["action"],
+                "direction": canon["direction"],
+                "platform": canon["platform"],
+                "condition": canon["condition"],
+                "outcome": canon["outcome"],
+                "is_automatic": canon["is_automatic"],
                 "type": edge_type,
                 "dashed": dashed,
+                "documentation_status": canon["documentation_status"],
                 "classification": classification,
+                "direction_resolution": dir_mode,
+                "semantic_resolution_status": sem_status,
                 "evidence_source": f"figma_dfd_visual:{classification}",
+                "evidence": evidence,
             }
         )
 
+    return screen_nodes, edges, diag
+
+
+def _extract_visual_dfd_graph(
+    document: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Backwards-compatible 2-tuple wrapper returning (screen_nodes, canonical_edges)."""
+    screen_nodes, edges, _ = _extract_visual_dfd_graph_canonical(document)
     return screen_nodes, edges
 
 
@@ -871,8 +1160,9 @@ def build_dfd_json_from_figma(
     file_key: str,
     node_id: str | None,
     figma_url: str,
+    source_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Convert fetched Figma DFD (prototype interactions + visual DFD geometry) into DFD JSON."""
+    """Convert fetched Figma DFD (prototype interactions + visual DFD geometry) into canonical DFD JSON."""
     normalized = normalize_figma_rest_file(rest_payload, file_key=file_key)
     screens_raw = (normalized.get("analysis") or {}).get("screens") or normalized.get("screens") or []
     conns = (normalized.get("applicationFlow") or {}).get("connections") or []
@@ -881,14 +1171,20 @@ def build_dfd_json_from_figma(
         str(s.get("id")): s for s in screens_raw if s.get("id")
     }
     screens_out: list[dict[str, Any]] = [
-        {"name": str(s.get("name") or s.get("id")), "figma_node_id": str(s.get("id"))}
+        {
+            "name": str(s.get("name") or s.get("id")),
+            "figma_node_id": str(s.get("id")),
+            "screen_code": extract_screen_code(s.get("name")),
+            "platform": extract_platform_tag(s.get("name")),
+            "box_kind": "application_screen",
+        }
         for s in screens_raw
         if s.get("id") and s.get("name")
     ]
     seen_screen_names = {s["name"] for s in screens_out}
 
     edges_out: list[dict[str, Any]] = []
-    seen_edges: set[tuple[str, str, str, str, str, str]] = set()
+    seen_edges: set[tuple[str, str, str, str, str, str, str]] = set()
     start_screens: list[str] = []
 
     for c in conns:
@@ -921,24 +1217,33 @@ def build_dfd_json_from_figma(
         act = c.get("action") if isinstance(c.get("action"), dict) else {}
         trig_type = str(trig.get("type") or c.get("trigger") or "").strip()
         act_type = str(act.get("type") or c.get("actionType") or "").strip()
-        label = str(
+        raw_lbl = str(
             c.get("label")
             or c.get("transitionLabel")
             or c.get("triggerElementName")
             or (f"{trig_type} -> {act_type}".strip(" ->") if (trig_type or act_type) else "")
-            or "Navigate"
         ).strip()
         dashed = bool(c.get("dashed") or c.get("alternative"))
+        canon = parse_canonical_action(
+            label=raw_lbl,
+            raw_action=act_type or c.get("actionType"),
+            raw_direction=c.get("direction"),
+            raw_condition=c.get("condition"),
+            trigger_type=trig_type,
+            dashed=dashed,
+            target_name=dst_name,
+            source_name=src_name,
+        )
         classification = "inferred" if dashed else "documented"
-        edge_type = "alternative" if dashed else "navigation"
-        if trig_type.upper() == "AFTER_TIMEOUT":
-            edge_type = "auto_transition"
-        elif c.get("condition"):
-            edge_type = "conditional"
-        elif "error" in dst_name.lower() or "fail" in label.lower():
-            edge_type = "error"
-
-        dedup_key = (src_name, dst_name, label, src_id, dst_id, edge_type)
+        edge_type = classify_edge_type(
+            dashed=dashed,
+            action=canon["action"],
+            outcome=canon["outcome"],
+            condition=canon.get("condition"),
+            is_automatic=bool(canon.get("is_automatic")),
+        )
+        conn_id = str(c.get("connectorId") or c.get("triggerElementId") or "")
+        dedup_key = (src_name, dst_name, canon["label"], src_id, dst_id, edge_type, conn_id)
         if dedup_key in seen_edges:
             continue
         seen_edges.add(dedup_key)
@@ -947,24 +1252,53 @@ def build_dfd_json_from_figma(
             {
                 "from": src_name,
                 "to": dst_name,
+                "source_code": extract_screen_code(src_name),
+                "target_code": extract_screen_code(dst_name),
                 "from_node_id": src_id or None,
                 "to_node_id": dst_id or None,
-                "label": label,
-                "action": act_type or label,
-                "direction": c.get("direction"),
+                "connector_node_id": conn_id or None,
+                "label": canon["label"],
+                "action": canon["action"],
+                "direction": canon["direction"],
+                "platform": canon["platform"],
+                "condition": canon["condition"],
+                "outcome": canon["outcome"],
+                "is_automatic": canon["is_automatic"],
                 "type": edge_type,
                 "dashed": dashed,
+                "documentation_status": canon["documentation_status"],
                 "classification": classification,
-                "condition": c.get("condition"),
+                "direction_resolution": "prototype_connection",
+                "semantic_resolution_status": canon["semantic_resolution_status"],
                 "evidence_source": f"figma_dfd_url:{kind or 'connection'}",
+                "evidence": {
+                    "connector_node_id": conn_id or None,
+                    "trigger_type": trig_type,
+                    "trigger_element_id": c.get("triggerElementId"),
+                    "dashed": dashed,
+                },
             }
         )
 
-    # Supplement with visual DFD geometry extraction (connectors, vector arrows, solid/dashed strokes, labels)
-    visual_screens, visual_edges = _extract_visual_dfd_graph(rest_payload["document"])
+    visual_screens, visual_edges, visual_diag = _extract_visual_dfd_graph_canonical(rest_payload["document"])
+    decision_nodes: dict[str, dict[str, Any]] = {}
+    external_nodes: dict[str, dict[str, Any]] = {}
     for vs in visual_screens:
+        bkind = vs.get("box_kind")
+        if bkind == "decision_node":
+            decision_nodes[vs["name"]] = {"figma_node_id": vs["id"], "kind": bkind}
+        elif bkind in ("not_designed", "end_state"):
+            external_nodes[vs["name"]] = {"figma_node_id": vs["id"], "kind": bkind}
         if vs["name"] not in seen_screen_names and not vs.get("is_special"):
-            screens_out.append({"name": vs["name"], "figma_node_id": vs["id"]})
+            screens_out.append(
+                {
+                    "name": vs["name"],
+                    "figma_node_id": vs["id"],
+                    "screen_code": vs.get("screen_code"),
+                    "platform": vs.get("platform") or "unknown",
+                    "box_kind": bkind or "application_screen",
+                }
+            )
             seen_screen_names.add(vs["name"])
     for ve in visual_edges:
         dedup_key = (
@@ -974,6 +1308,7 @@ def build_dfd_json_from_figma(
             str(ve.get("from_node_id") or ""),
             str(ve.get("to_node_id") or ""),
             ve["type"],
+            str(ve.get("connector_node_id") or ""),
         )
         if dedup_key not in seen_edges:
             seen_edges.add(dedup_key)
@@ -986,9 +1321,15 @@ def build_dfd_json_from_figma(
                 "from": "START",
                 "to": sname,
                 "label": "App Launch",
+                "action": "launch",
+                "platform": "shared",
+                "outcome": "positive",
                 "type": "navigation",
                 "dashed": False,
+                "documentation_status": "documented",
                 "classification": "documented",
+                "direction_resolution": "flow_starting_point",
+                "semantic_resolution_status": "resolved",
                 "evidence_source": "figma_dfd_url:flowStartingPoints",
             },
         )
@@ -1004,9 +1345,14 @@ def build_dfd_json_from_figma(
     )
     return {
         "source": "figma_dfd_url",
+        "extraction_version": DFD_EXTRACTION_VERSION,
         "figma_url": canonical_url,
         "figma_file_key": file_key,
         "figma_node_id": node_id,
+        "source_metadata": source_metadata or {},
+        "diagnostics": visual_diag,
+        "decision_nodes": decision_nodes,
+        "external_nodes": external_nodes,
         "screens": screens_out,
         "edges": edges_out,
     }
@@ -1291,6 +1637,73 @@ def _resolve_open_nav_from_qa_node(
     return resolved_count
 
 
+def _fetch_rendered_dfd_image(
+    db: Session, project: Project, *, file_key: str, node_id: str
+) -> bytes | None:
+    """Task 11: Fetch rendered PNG of the DFD node ONLY when structured geometry has unresolved items."""
+    token = resolve_figma_token(db, project.id)
+    if not token:
+        return None
+    try:
+        client = FigmaHttpClient(token)
+        resp = client.request(
+            "GET",
+            f"/images/{file_key}",
+            params={"ids": node_id, "scale": 2, "format": "png"},
+            db=db,
+            project_id=project.id,
+        )
+        if resp.status_code != 200 or not isinstance(resp.json_data, dict):
+            return None
+        img_url = (resp.json_data.get("images") or {}).get(node_id) or (resp.json_data.get("images") or {}).get(
+            node_id.replace(":", "-")
+        )
+        if not img_url:
+            return None
+        import httpx
+
+        with httpx.Client(timeout=30.0) as hc:
+            img_resp = hc.get(str(img_url))
+        if img_resp.status_code == 200 and img_resp.content:
+            return img_resp.content
+    except Exception:
+        return None
+    return None
+
+
+def _persist_dfd_source_config(
+    db: Session, project: Project, *, dfd_json: dict[str, Any], qa_summary: dict[str, Any], fetched_at: str | None = None
+) -> None:
+    """Persist independent DFD URL & revision metadata in AppConfig without touching Main Flows config."""
+    from app.models import AppConfig
+
+    src_meta = dfd_json.get("source_metadata") or {}
+    payload = {
+        "figma_url": dfd_json.get("figma_url"),
+        "figma_file_key": dfd_json.get("figma_file_key"),
+        "figma_node_id": dfd_json.get("figma_node_id"),
+        "figma_file_name": src_meta.get("figma_file_name"),
+        "page_id": src_meta.get("page_id"),
+        "page_name": src_meta.get("page_name"),
+        "node_name": src_meta.get("node_name"),
+        "figma_version": src_meta.get("figma_version"),
+        "figma_last_modified": src_meta.get("figma_last_modified"),
+        "fetched_at": fetched_at or src_meta.get("fetched_at"),
+        "extraction_version": dfd_json.get("extraction_version"),
+        "diagnostics": dfd_json.get("diagnostics") or {},
+        "qa_summary": qa_summary,
+    }
+    row = db.scalar(
+        select(AppConfig).where(AppConfig.project_id == project.id, AppConfig.key == "dfd_figma_source")
+    )
+    val = json.dumps(payload, ensure_ascii=False)
+    if row is None:
+        db.add(AppConfig(project_id=project.id, key="dfd_figma_source", value=val))
+    else:
+        row.value = val
+    db.commit()
+
+
 def fetch_dfd_from_figma_url(
     db: Session,
     project: Project,
@@ -1332,18 +1745,28 @@ def fetch_dfd_from_figma_url(
             scope_node_id=node_id,
         )
         qa_items = extract_qa_clarification_items(rest_payload["document"])
+        source_meta = fetched.get("source_metadata") or {}
         dfd_json = build_dfd_json_from_figma(
             rest_payload,
             file_key=file_key,
             node_id=node_id,
             figma_url=figma_url.strip(),
+            source_metadata=source_meta,
         )
+
+        diag = dfd_json.get("diagnostics") or {}
+        needs_visual_fallback = bool(
+            (diag.get("unresolved_directions") or 0) > 0 or (diag.get("unresolved_labels") or 0) > 0
+        )
+        rendered_img_bytes: bytes | None = None
+        if needs_visual_fallback and node_id:
+            rendered_img_bytes = _fetch_rendered_dfd_image(db, project, file_key=file_key, node_id=node_id)
 
         set_dfd_fetch_progress(
             project.id,
             status="running",
             stage="persisting",
-            label="Persisting DFD version & QA clarifications to SQLite…",
+            label="Persisting DFD version, raw Figma evidence & QA clarifications to SQLite…",
             percent=90,
             file_key=file_key,
             scope_node_id=node_id,
@@ -1351,8 +1774,15 @@ def fetch_dfd_from_figma_url(
         qa_summary = sync_qa_clarification_node_items(
             db, project, qa_items, file_key=file_key, actor=actor
         )
-        raw_bytes = json.dumps(dfd_json, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
         scope_suffix = f"_{node_id.replace(':', '-')}" if node_id else ""
+        dfd_json["raw_evidence"] = {
+            "raw_filename": f"raw_figma_dfd_{file_key}{scope_suffix}.json",
+            "raw_sha256": source_meta.get("raw_sha256"),
+            "rendered_image_filename": f"rendered_dfd_{file_key}{scope_suffix}.png" if rendered_img_bytes else None,
+            "visual_fallback_triggered": needs_visual_fallback,
+            "fetched_node_ids": fetched.get("fetched_node_ids") or [],
+        }
+        raw_bytes = json.dumps(dfd_json, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
         filename = f"figma_dfd_{file_key}{scope_suffix}.json"
         stored = store_dfd_upload(
             db,
@@ -1361,6 +1791,19 @@ def fetch_dfd_from_figma_url(
             data=raw_bytes,
             actor=actor,
             document_name=document_name,
+        )
+        try:
+            from pathlib import Path
+
+            v_dir = Path(stored["version"].storage_path).parent
+            if fetched.get("raw_evidence_bytes"):
+                (v_dir / dfd_json["raw_evidence"]["raw_filename"]).write_bytes(fetched["raw_evidence_bytes"])
+            if rendered_img_bytes and dfd_json["raw_evidence"].get("rendered_image_filename"):
+                (v_dir / dfd_json["raw_evidence"]["rendered_image_filename"]).write_bytes(rendered_img_bytes)
+        except OSError:
+            pass
+        _persist_dfd_source_config(
+            db, project, dfd_json=dfd_json, qa_summary=qa_summary, fetched_at=fetched.get("fetch_timestamp")
         )
         set_dfd_fetch_progress(
             project.id,
@@ -1381,6 +1824,8 @@ def fetch_dfd_from_figma_url(
             "file_key": file_key,
             "node_id": node_id,
             "fetched_node_ids": fetched.get("fetched_node_ids") or [],
+            "source_metadata": source_meta,
+            "diagnostics": diag,
             "edges_found": len(dfd_json["edges"]),
             "screens_found": len(dfd_json["screens"]),
             "qa_clarification_node": qa_summary,

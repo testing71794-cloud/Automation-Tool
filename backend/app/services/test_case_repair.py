@@ -495,9 +495,14 @@ def repair_project_cases(
     db.flush()
 
     # Re-apply NAV-PATH-001 to repaired & newly created cases (and any draft case missing NAV-PATH)
+    from app.services.test_case_canonical import reconcile_case_canonical_mapping
+
     nav_ctx = build_nav_path_context(db, project_id)
     touched = set(repaired_ids) | set(created_ids)
     nav_updated = 0
+    for c in all_cases:
+        if c.case_id in touched:
+            reconcile_case_canonical_mapping(db, project_id, c, persist=True)
     for c in all_cases:
         if c.case_id in touched or (
             correct_draft_nav

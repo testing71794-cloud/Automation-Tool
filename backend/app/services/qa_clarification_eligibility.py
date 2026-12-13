@@ -1,0 +1,81 @@
+"""Centralized eligibility for creating QA clarifications (portal-wide).
+
+QA clarifies product requirements — not internal mapping defects or platform N/A.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import QAClarification, TestCase
+from app.services.portal_platform import evaluate_case_platform_applicability
+from app.services.test_case_canonical import resolve_screen_id_for_case
+
+
+def clarification_eligible_for_gap(
+    db: Session,
+    ctx: dict[str, Any],
+    gap: dict[str, Any],
+    case: TestCase | None,
+    *,
+    platform: str,
+) -> tuple[bool, str]:
+    plat = (platform or ctx.get("platform") or "android").strip().lower()
+    screens = ctx.get("screens") or {}
+    if case is not None and gap.get("gap") == "target_screen":
+        resolved = resolve_screen_id_for_case(db, ctx["project_id"], case)
+        if resolved is not None:
+            return False, "canonical_screen_resolved"
+    if case is not None:
+        screen = screens.get(case.screen_id) if case.screen_id in screens else None
+        if screen is None and case.screen_id is not None:
+            screen = screens.get(int(case.screen_id))
+        if screen is None:
+            resolved = resolve_screen_id_for_case(db, ctx["project_id"], case)
+            screen = screens.get(resolved) if resolved is not None else None
+        app = evaluate_case_platform_applicability(case, screen, platform=plat)
+        if app["status"] == "not_applicable":
+            return False, "platform_not_applicable"
+    if gap.get("gap") == "unreachable_target":
+        entry = (ctx.get("entry") or {}).get("screen_id")
+        target = gap.get("key", "").rsplit(":", 1)[-1]
+        if entry is not None and str(target).isdigit():
+            reach = set(gap.get("reachable_screen_ids") or [])
+            if int(target) not in reach and case is not None:
+                screen = screens.get(case.screen_id)
+                app = evaluate_case_platform_applicability(case, screen, platform=plat)
+                if app["status"] == "not_applicable":
+                    return False, "unreachable_due_to_platform_scope"
+    return True, "eligible"
+
+
+def reconcile_internal_mapping_clarifications(db: Session, project_id: int) -> int:
+    """Dismiss open internal mapping questions when canonical data now resolves them."""
+    from app.services.navigation_completeness import LAUNCH_SCREEN_QUESTION_KEY
+    from app.services.test_case_canonical import resolve_screen_id_for_case
+
+    dismissed = 0
+    rows = list(
+        db.scalars(
+            select(QAClarification).where(
+                QAClarification.project_id == project_id,
+                QAClarification.status.in_(("open", "answered")),
+            )
+        ).all()
+    )
+    for q in rows:
+        if q.question_key == LAUNCH_SCREEN_QUESTION_KEY and q.status == "approved":
+            continue
+        if not (q.question_key or "").startswith("nav-path:target-screen:"):
+            continue
+        case_id = (q.question_key or "").split(":")[-1]
+        tc = db.scalar(select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id))
+        if tc and resolve_screen_id_for_case(db, project_id, tc) is not None:
+            q.status = "dismissed"
+            q.answer = q.answer or "(Auto-reconciled: canonical screen mapping resolved from approved Figma data.)"
+            dismissed += 1
+    if dismissed:
+        db.flush()
+    return dismissed

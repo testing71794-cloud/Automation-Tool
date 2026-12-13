@@ -16,7 +16,7 @@
     "blocked_external_dependency": 1,
     "percent_incomplete_including_pending_and_blocked": 21.21,
     "percent_strict_dev_verified_only": 78.79,
-    "evidence": "Project 7 consolidated Appium integration & unified physical-device portal execution run-ac241e028d2e on ZA222RFQ75 (21/21 clean-state verified, 17 automated passed in unified run + AUTO-UI-0005 passed in run-1224b8d63fbf/run-a8a20de3d5e8 = 18/21 automated checks passed, 2 genuine APK defects AUTO-UI-0001/0017, 1 controlled fixture skip AUTO-UI-0105; report.xlsx/report.html generated); 35/35 targeted backend pytest passed across 6 modules; protected engine 0 diff."
+    "evidence": "Global PLAT-APPLIC-001 / CANON-SCREEN-001 / QA-ELIG-001 (portal_platform, test_case_canonical, qa_clarification_eligibility; test_portal_canonical_global 4/4); Project 7 P0 Figma DFD 28328:57 (v47), live UI, ZA222RFQ75 runs; protected engine 0 diff."
   },
   "status_legend": [
     "IMPLEMENTED & DEVELOPMENT VERIFIED",
@@ -321,6 +321,8 @@
       "figma_official_tier1_strategy": "implemented 2026-12-08: aligned to developers.figma.com rate-limits — Starter/unknown single GET /files + disk cache; Tier-3 /meta version check; no /nodes spam; sticky lock removed; test_figma_rate_limit.py 10/10",
       "coverage_dimensions": "implemented: navigation/functional/ui/element/requirement, floored pct; Moments nav 0/14, functional 25/25, ui 112/112, element 137/137, requirement 0/0; 14 unresolved",
       "scripts": "implemented: validate (static), view, issues, .py + ZIP; Moments 42 Draft, 0 Runtime Verified",
+      "scripts_page_readiness_kpi": "implemented 2026-12-13: GET /api/scripts/summary?platform= returns SQLite readiness KPIs; ScriptsPage binds totals, clears stale selection, disables Generate Selected without eligible cases; test_execution_handoff_integration 4/4",
+      "incremental_test_case_generation": "implemented 2026-12-13: generation_preview on POST /api/test-cases/generate dry_run; active-only inventory dedupe; source fingerprint AppConfig; clear-module invalidation; test_incremental_generation 2/2",
       "locators": "implemented: JSON import, edit, status labels, screen mapping; Moments 112 figma_extracted, 0 verified",
       "reports": "implemented: generation/coverage/locator/script-validation + execution (0 runs in SQLite)",
       "figma_live": "rate-limited until 2026-12-10T08:07:57Z; cache: 14 screens, 31 tids, 0 REST reactions (32 = 26 doc-map links + 6 tid button triggers, derived)"

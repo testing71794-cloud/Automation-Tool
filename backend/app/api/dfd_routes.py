@@ -40,10 +40,24 @@ def _version_or_404(db: Session, project: Project, version_id: int):
 def get_dfd_state(
     project: Project = Depends(current_project), db: Session = Depends(get_db), user: User = Depends(get_current_user)
 ) -> dict[str, Any]:
+    import json
+    from sqlalchemy import select
+    from app.models import AppConfig
     from app.services.ai.config_store import module_availability
 
+    cfg_row = db.scalar(
+        select(AppConfig).where(AppConfig.project_id == project.id, AppConfig.key == "dfd_figma_source")
+    )
+    dfd_source = None
+    if cfg_row and cfg_row.value:
+        try:
+            dfd_source = json.loads(cfg_row.value)
+        except Exception:
+            dfd_source = None
     return {
-        **list_dfd_state(db, project.id), "ai": module_availability(db, "dfd_analysis"),
+        **list_dfd_state(db, project.id),
+        "dfd_source": dfd_source,
+        "ai": module_availability(db, "dfd_analysis"),
         "can_approve": user_can(db, user, "dfd:approve", project_id=project.id),
         "can_suggest": user_can(db, user, "ai:suggest", project_id=project.id),
     }
@@ -177,6 +191,8 @@ def post_dfd_fetch_url(
         "file_key": res["file_key"],
         "node_id": res["node_id"],
         "fetched_node_ids": res.get("fetched_node_ids") or [],
+        "source_metadata": res.get("source_metadata") or {},
+        "diagnostics": res.get("diagnostics") or {},
         "edges_found": res["edges_found"],
         "screens_found": res["screens_found"],
         "qa_clarification_node": qa_info,

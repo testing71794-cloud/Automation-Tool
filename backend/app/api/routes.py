@@ -910,14 +910,22 @@ def list_test_cases(
     )
 
     # Project-wide summary cards (always reflect all cases in the project, independent of current filters/page)
+    from app.services.universal_tc_rules import is_active_case
+
     all_project_rows = list(db.scalars(select(TestCase).where(TestCase.project_id == project.id)).all())
     summary_approved = 0
     summary_draft = 0
     summary_rejected = 0
     summary_automatable_approved = 0
+    summary_active = 0
+    summary_historical = 0
     modules_set: set[str] = set()
     figma_flow_order: dict[str, int] = {}
     for r in all_project_rows:
+        if is_active_case(r):
+            summary_active += 1
+        else:
+            summary_historical += 1
         ap = (r.approval_status or "draft").strip().lower()
         if ap == "approved":
             summary_approved += 1
@@ -1023,6 +1031,8 @@ def list_test_cases(
         "modules": modules,
         "summary": {
             "total": len(all_project_rows),
+            "active_total": summary_active,
+            "historical_total": summary_historical,
             "approved": summary_approved,
             "draft": summary_draft,
             "rejected": summary_rejected,
@@ -1108,7 +1118,7 @@ def generate_test_case_drafts(
 
 @router.post("/test-cases/fix-coverage-gaps")
 def post_fix_coverage_gaps(
-    payload: dict[str, Any] | None = None,
+    payload: dict[str, Any] = Body(default_factory=dict),
     project: Project = Depends(current_project),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
@@ -2086,11 +2096,17 @@ def generate(
 
 @router.get("/scripts/summary")
 def scripts_summary(
+    platform: str | None = Query(None, description="When set, include readiness KPI counts for this platform"),
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Separated script counts: unique cases with scripts vs Android vs iOS vs total files."""
-    return get_script_metrics_summary(db, project.id)
+    from app.services.script_execution_adapter import get_script_readiness_platform_summary
+
+    summary = get_script_metrics_summary(db, project.id)
+    if platform:
+        summary["readiness"] = get_script_readiness_platform_summary(db, project.id, platform)
+    return summary
 
 
 @router.get("/scripts", response_model=list[ScriptOut])
@@ -2376,7 +2392,50 @@ def execution_preflight(
         raw_pf,
         platform=payload.platform,
         appium_url=payload.appium_url or app_cfg.get("appium_url"),
+        device_udid=payload.device_udid,
+        app_package=_default_app_package(payload, project) or app_cfg.get("app_package"),
+        app_activity=_default_app_activity(payload, project) or app_cfg.get("app_activity"),
     )
+
+
+@router.post("/execution/smoke-test")
+def execution_smoke_test(
+    payload: ExecutionStartRequest,
+    repeat: int = 1,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Run 1..N consecutive independent real-device Appium smoke tests cleanly."""
+    from app.services.script_execution_adapter import run_device_smoke_test
+
+    app_cfg = resolve_execution_app_config(
+        db,
+        project,
+        platform=payload.platform,
+        device_udid=payload.device_udid,
+        app_build_path=payload.app_path,
+    )
+    return run_device_smoke_test(
+        platform=payload.platform,
+        device_udid=payload.device_udid,
+        appium_url=payload.appium_url or app_cfg.get("appium_url"),
+        app_package=_default_app_package(payload, project) or app_cfg.get("app_package"),
+        app_activity=_default_app_activity(payload, project) or app_cfg.get("app_activity"),
+        bundle_id=payload.bundle_id or (project.bundle_id if payload.platform == "ios" else None) or app_cfg.get("bundle_id"),
+        repeat=repeat,
+    )
+
+
+@router.post("/execution/reconcile-classification")
+def execution_reconcile_classification(
+    run_id: str | None = None,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Reconcile stored infrastructure errors previously classified as assertion failures."""
+    from app.services.script_execution_adapter import reconcile_historical_infra_results
+
+    return reconcile_historical_infra_results(db, project_id=project.id, run_id=run_id)
 
 
 @router.get("/execution/app-config")
@@ -2674,10 +2733,22 @@ def get_execution(
         return (0 if (tc and tc.sequence_index is not None) else 1, seq, dfd, module, serial, r.case_id)
 
     results = sorted(results, key=_result_sort_key)
+    not_executed_cnt = sum(1 for row in results if row.status == "not_executed")
+    valid_product = (execution.passed or 0) + (execution.failed or 0)
+    product_pass_rate = round((execution.passed / valid_product) * 100, 2) if valid_product else None
     return {
         "execution": ExecutionOut.model_validate(execution),
         "results": [ExecutionResultOut.model_validate(r) for r in results],
         "progress": get_adapter_progress(run_id) or get_progress(run_id),
+        "summary_metrics": {
+            "passed": execution.passed,
+            "failed": execution.failed,
+            "blocked": execution.blocked,
+            "skipped": execution.skipped,
+            "error_infra": execution.error_infra,
+            "not_executed": not_executed_cnt,
+            "product_pass_rate": product_pass_rate,
+        },
     }
 
 
@@ -3535,13 +3606,14 @@ def post_automation_id_feedback(
     )
 
 
-@router.get("/locators/automation-id-review/export")
+@router.get("/locators/automation-id-review/export", response_model=None)
 def download_automation_id_review_csv(
     platform: str = Query("android"),
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
-) -> StreamingResponse:
+):
     from app.services.figma_hierarchy import export_automation_id_review_csv
+    from fastapi.responses import StreamingResponse
 
     csv_text = export_automation_id_review_csv(db, project.id, platform=platform)
     filename = f"{project.slug}_automation_id_review_{platform}.csv"

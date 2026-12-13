@@ -34,7 +34,9 @@ STRATEGY_MAP = {
 
 
 def by(strategy: str, value: str):
-    key = strategy.upper().replace(" ", "_")
+    if not strategy or not value:
+        raise AssertionError(f"Missing executable locator strategy/value: strategy={strategy!r}, value={value!r}")
+    key = str(strategy).upper().replace(" ", "_")
     if key not in STRATEGY_MAP:
         raise ValueError(f"Unsupported locator strategy: {strategy}")
     return STRATEGY_MAP[key], value
@@ -254,9 +256,15 @@ def _is_fatal_webdriver_error(exc: Exception) -> bool:
         tok in txt
         for tok in (
             "invalid session id",
+            "session not created",
             "instrumentation process is not running",
+            "instrumentation process cannot be initialized",
             "cannot be proxied to uiautomator2",
+            "could not proxy command to the remote server",
+            "uiautomation not connected",
+            "uiautomationservice",
             "socket hang up",
+            "econnreset",
             "connection refused",
         )
     )
@@ -402,8 +410,12 @@ def wait_for_auto_transition(
     src_gone = not src_list
     dst_visible = not dst_list
     while True:
-        src_gone = (not src_list) or (not _probe_any_anchor_visible(driver, src_list))
-        dst_visible = (not dst_list) or _probe_any_anchor_visible(driver, dst_list)
+        if dst_list:
+            dst_visible = _probe_any_anchor_visible(driver, dst_list)
+            src_gone = (not src_list) or (dst_visible and not _probe_any_anchor_visible(driver, src_list))
+        else:
+            src_gone = (not src_list) or (not _probe_any_anchor_visible(driver, src_list))
+            dst_visible = True
         if src_gone and dst_visible:
             elapsed = round(time.monotonic() - start_ts, 3)
             _capture_transient_evidence(driver, f"{label or 'auto_transition'}_done")
@@ -440,8 +452,9 @@ def launch_app(driver, *, async_android: bool = False):
     if async_android and str(caps.get("platformName") or "").lower() == "android" and udid and activity:
         import subprocess
         comp = f"{package}/{activity}"
+        adb_cmd = os.environ.get("MAP_ADB_PATH") or os.environ.get("ADB_PATH") or "adb"
         subprocess.Popen(
-            [os.environ.get("ADB_PATH", "adb"), "-s", str(udid), "shell", "am", "start", "-n", comp],
+            [adb_cmd, "-s", str(udid), "shell", "am", "start", "-n", comp],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -536,11 +549,19 @@ def _is_skip_splash_verification() -> bool:
     return False
 
 
-def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state: bool | None = None):
+def run_navigation_path(
+    driver,
+    path: list[dict[str, Any]],
+    reuse_verified_state: bool | None = None,
+    *,
+    dedicated_objective: bool = False,
+):
     """NAV-PATH-001 shared path executor: reach the target through actionable transitions and minimum sync.
 
     Intermediate screens are never verified independently — each actionable step synchronizes
     directly on its next actionable locator or destination state anchor (no blind sleeps).
+    Dedicated splash UI/transition objectives (`dedicated_objective=True`) are preserved even when
+    intermediate splash checks are skipped for navigation to downstream screens.
     """
     if reuse_verified_state is None:
         reuse_verified_state = os.getenv("MAP_REUSE_VERIFIED_STATE") == "1"
@@ -551,7 +572,7 @@ def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state
         bool(s.get("is_transient")) or "splash" in str(s.get("screen_name", "")).lower()
         for s in sync_steps
     )
-    if skip_splash and is_splash_only:
+    if skip_splash and is_splash_only and not dedicated_objective:
         import pytest
         pytest.skip("SKIP_SPLASH_VERIFICATION=true: Splash screen verification disabled for this project")
     final_sync = sync_steps[-1] if sync_steps else None
@@ -601,6 +622,12 @@ def run_navigation_path(driver, path: list[dict[str, Any]], reuse_verified_state
                     observation_window_s=float(obs_win) if obs_win is not None else None,
                 )
         elif kind == "tap":
+            if not step.get("strategy") or not step.get("value"):
+                trig = step.get("trigger_name") or step.get("locator_key") or "unnamed transition"
+                raise AssertionError(
+                    f"NAV-PATH-001: Missing executable locator for navigation tap step '{trig}' "
+                    f"(from screen {step.get('from_screen_id')} -> {step.get('to_screen_id')})"
+                )
             tap(driver, step["strategy"], step["value"], label=step.get("locator_key", ""))
         elif kind == "input":
             fill_input_fields(driver, step)

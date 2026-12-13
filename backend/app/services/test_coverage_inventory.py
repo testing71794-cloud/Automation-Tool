@@ -346,11 +346,15 @@ def _category_from_case(row: TestCase) -> str | None:
 
 def covered_inventory_ids(db: Session, project_id: int, screen_ids: set[int]) -> set[str]:
     """Return exact covered inventory_item_ids from existing test cases (element & path level)."""
+    from app.services.universal_tc_rules import is_active_case
+
     covered: set[str] = set()
     rows = db.scalars(
         select(TestCase).where(TestCase.project_id == project_id, TestCase.screen_id.in_(screen_ids))
     ).all()
     for row in rows:
+        if not is_active_case(row):
+            continue
         sid = row.screen_id
         if sid is None or row.approval_status == "rejected":
             continue

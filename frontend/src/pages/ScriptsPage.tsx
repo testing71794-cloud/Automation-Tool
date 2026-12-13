@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
 import { AiActionButton } from '@/components/AiActionButton'
 import { GenerationProgressBanner } from '@/components/GenerationProgressBanner'
@@ -147,11 +147,32 @@ export function ScriptsPage() {
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [scriptsLoadState, setScriptsLoadState] = useState<'loading' | 'ready' | 'error'>('loading')
+  const [casesScopeKey, setCasesScopeKey] = useState('')
   const [busy, setBusy] = useState(false)
   const [genProgress, setGenProgress] = useState<{ label: string; detail?: string } | null>(null)
   const [validation, setValidation] = useState<any | null>(null)
+  const prevCasesRef = useRef<{ scopeKey: string; ids: Set<string> }>({ scopeKey: '', ids: new Set() })
+  const loadGenerationRef = useRef(0)
 
-  const fetchAllProjectCases = async (plat: 'android' | 'ios') => {
+  const clearStaleScriptSelections = (projectId?: number) => {
+    try {
+      localStorage.removeItem(selectedCasesKey(undefined))
+      if (projectId != null) localStorage.removeItem(selectedCasesKey(projectId))
+      for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+        const k = localStorage.key(i)
+        if (k && k.startsWith('map-selected-cases:')) localStorage.removeItem(k)
+      }
+    } catch {
+      /* ignore browser storage errors */
+    }
+  }
+
+  const fetchAllProjectCases = async (
+    plat: 'android' | 'ios',
+    targetProjectId: number,
+    generation: number,
+  ) => {
+    const scopeKey = `${targetProjectId}:${plat}`
     setLoadingCases(true)
     try {
       const collected: TestCase[] = []
@@ -164,24 +185,35 @@ export function ScriptsPage() {
         if (!(res.items || []).length) break
         page += 1
       } while (collected.length < total && page <= 50)
+      if (generation !== loadGenerationRef.current) return
       setAllCases(collected)
+      setCasesScopeKey(scopeKey)
     } finally {
-      setLoadingCases(false)
+      if (generation === loadGenerationRef.current) setLoadingCases(false)
     }
   }
 
-  const load = async (plat = platform) => {
+  const load = async (plat: 'android' | 'ios', projectId: number) => {
+    const generation = ++loadGenerationRef.current
     setError(null)
     setScriptsLoadState('loading')
+    setSummary(null)
     try {
       const [rows, sum] = await Promise.all([
         api.scripts({ platform: plat }),
-        api.scriptsSummary().catch(() => null),
-        fetchAllProjectCases(plat),
+        api.scriptsSummary({ platform: plat }),
+        fetchAllProjectCases(plat, projectId, generation),
       ])
+      if (generation !== loadGenerationRef.current) return
       setScripts(rows)
       setSummary(sum)
       setScriptsLoadState('ready')
+      const apiTotal = sum?.readiness?.platform === plat ? sum.readiness.total : undefined
+      if (apiTotal != null && apiTotal !== rows.length) {
+        setError(
+          `Scripts inventory mismatch (API readiness total ${apiTotal} vs list ${rows.length}). Refresh or retry sync.`,
+        )
+      }
       if (rows.length > 0) {
         setSelected((prev: any | null) => {
           const match = prev ? rows.find((r) => r.id === prev.id) : null
@@ -189,21 +221,38 @@ export function ScriptsPage() {
           setContent(next.content || '')
           return next
         })
+        const validScriptIds = new Set(rows.map((r: any) => r.id))
+        setCheckedIds((prev) => {
+          let changed = false
+          const next = new Set<number>()
+          for (const id of prev) {
+            if (validScriptIds.has(id)) next.add(id)
+            else changed = true
+          }
+          return changed ? next : prev
+        })
       } else {
         setSelected(null)
         setContent('')
+        setCheckedIds(new Set())
       }
     } catch (e: unknown) {
+      if (generation !== loadGenerationRef.current) return
       setScriptsLoadState('error')
       throw e
     }
   }
 
   useEffect(() => {
-    // Reset all selection & project-specific filters on project or platform change
+    if (!project?.id) return
+    // Always start clean with zero preselected cases and purge stale browser storage entries.
+    clearStaleScriptSelections(project.id)
+    prevCasesRef.current = { scopeKey: `${project?.id ?? 'none'}:${platform}`, ids: new Set() }
+    setCasesScopeKey('')
     setSelected(null)
     setContent('')
     setCheckedIds(new Set())
+    setCaseIds('')
     setModuleFilter('')
     setReadinessFilter('')
     setSearch('')
@@ -216,18 +265,7 @@ export function ScriptsPage() {
     setAllCases([])
     setValidation(null)
     setMessage(null)
-    const stored = localStorage.getItem(selectedCasesKey(project?.id))
-    if (stored) {
-      try {
-        const ids = JSON.parse(stored)
-        setCaseIds(Array.isArray(ids) && ids.length ? ids.join(',') : '')
-      } catch {
-        setCaseIds('')
-      }
-    } else {
-      setCaseIds('')
-    }
-    load(platform).catch((e) => setError(String(e.message || e)))
+    load(platform, project.id).catch((e) => setError(String(e.message || e)))
   }, [project?.id, platform])
 
   const availableModules = useMemo(() => {
@@ -244,17 +282,52 @@ export function ScriptsPage() {
   const isCaseEligible = (tc: TestCase) =>
     (tc.approval_status || '').toLowerCase() === 'approved' && !tc.is_manual_only
 
+  const eligibleCaseIdSet = useMemo(
+    () => new Set(allCases.filter(isCaseEligible).map((tc) => tc.case_id)),
+    [allCases],
+  )
+
   const selectedCaseIdSet = useMemo(
     () => new Set(caseIds.split(',').map((s) => s.trim()).filter(Boolean)),
     [caseIds],
   )
 
+  const currentScopeKey = `${project?.id ?? 'none'}:${platform}`
+  const casesReadyForScope = !loadingCases && casesScopeKey === currentScopeKey
+
+  const validSelectedCaseIds = useMemo(
+    () => (casesReadyForScope ? [...selectedCaseIdSet].filter((id) => eligibleCaseIdSet.has(id)) : []),
+    [casesReadyForScope, selectedCaseIdSet, eligibleCaseIdSet],
+  )
+
+  const invalidSelectedCaseIds = useMemo(
+    () => (casesReadyForScope ? [...selectedCaseIdSet].filter((id) => !eligibleCaseIdSet.has(id)) : []),
+    [casesReadyForScope, selectedCaseIdSet, eligibleCaseIdSet],
+  )
+
+  // Clear deleted or newly ineligible test cases from active selections when inventory reloads
+  useEffect(() => {
+    if (!casesReadyForScope) return
+    const nextIds = new Set(allCases.map((tc) => tc.case_id))
+    const prev = prevCasesRef.current
+    if (prev.scopeKey === currentScopeKey && prev.ids.size > 0) {
+      const removed = new Set([...prev.ids].filter((id) => !nextIds.has(id)))
+      if (removed.size > 0) {
+        setCaseIds((cur) => {
+          const filtered = cur
+            .split(',')
+            .map((s) => s.trim())
+            .filter((id) => id && !removed.has(id) && eligibleCaseIdSet.has(id))
+          return filtered.join(',')
+        })
+      }
+    }
+    prevCasesRef.current = { scopeKey: currentScopeKey, ids: nextIds }
+  }, [allCases, casesReadyForScope, currentScopeKey, eligibleCaseIdSet])
+
   const setSelectedCaseIdList = (ids: string[]) => {
     const unique = [...new Set(ids.map((s) => s.trim()).filter(Boolean))]
     setCaseIds(unique.join(','))
-    if (project?.id) {
-      localStorage.setItem(selectedCasesKey(project.id), JSON.stringify(unique))
-    }
   }
 
   const toggleCaseSelection = (cid: string) => {
@@ -314,7 +387,7 @@ export function ScriptsPage() {
       s?.readiness_status === 'Ready for Execution' ||
       s?.readiness_status === 'Runtime Verified')
 
-  const counts = useMemo(() => {
+  const clientCounts = useMemo(() => {
     let designReady = 0
     let ready = 0
     let draft = 0
@@ -333,6 +406,34 @@ export function ScriptsPage() {
     }
     return { total: scripts.length, designReady, ready, draft, pendingDevId, blocked, noUiCoverage, runtimeVerified }
   }, [scripts])
+
+  const counts = useMemo(() => {
+    const rd = summary?.readiness
+    if (rd && rd.platform === platform && scriptsLoadState === 'ready') {
+      return {
+        total: rd.total,
+        designReady: rd.design_ready,
+        ready: rd.ready_for_execution,
+        draft: rd.draft,
+        pendingDevId: rd.pending_developer_id,
+        blocked: rd.blocked,
+        noUiCoverage: rd.no_ui_coverage,
+        runtimeVerified: rd.runtime_verified,
+      }
+    }
+    return clientCounts
+  }, [summary, platform, scriptsLoadState, clientCounts])
+
+  const showRuntimeVerifiedKpi =
+    scriptsLoadState === 'loading' || scriptsLoadState === 'error' || counts.runtimeVerified > 0
+  const showNoUiCoverageKpi =
+    scriptsLoadState === 'loading' || scriptsLoadState === 'error' || counts.noUiCoverage > 0
+  const kpiColumnClass =
+    showRuntimeVerifiedKpi && showNoUiCoverageKpi
+      ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-7'
+      : showRuntimeVerifiedKpi || showNoUiCoverageKpi
+        ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
+        : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5'
 
   const filteredScripts = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -438,7 +539,17 @@ export function ScriptsPage() {
       let label = `Generating Appium Python scripts (${platform.toUpperCase()})…`
       let detail = 'Compiling test steps, Figma locators, and assertions'
       if (mode === 'selected') {
-        const ids = caseIds.split(',').map((s) => s.trim()).filter(Boolean)
+        const ids =
+          validSelectedCaseIds.length > 0
+            ? validSelectedCaseIds
+            : caseIds
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean)
+        if (!ids.length) {
+          setMessage('Select at least one approved, automation-eligible case.')
+          return
+        }
         body.case_ids = ids
         label = `Generating ${ids.length} selected script(s) (${platform.toUpperCase()})…`
       }
@@ -474,7 +585,7 @@ export function ScriptsPage() {
       } else {
         setMessage('No eligible scripts matched the generation request.')
       }
-      await Promise.all([load(platform), refreshProjects()])
+      if (project?.id) await Promise.all([load(platform, project.id), refreshProjects()])
       if (rows[0]) {
         setSelected(rows[0])
         setContent(rows[0].content || '')
@@ -505,7 +616,7 @@ export function ScriptsPage() {
           `Offline Sim Passed: ${vs.offline_simulation_passed ?? 0} · Design Ready: ${vs.design_ready ?? 0} · ` +
           `Pending Dev ID: ${vs.pending_developer_id ?? 0} · Failed: ${vs.validation_failed ?? 0}`,
       )
-      await load(platform)
+      if (project?.id) await load(platform, project.id)
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -526,7 +637,7 @@ export function ScriptsPage() {
           `(failed ${res.before_failed} → ${res.after_failed}) · Static: ${vs.static_valid ?? 0} · Logic: ${vs.logic_valid ?? 0} · ` +
           `Offline Sim: ${vs.offline_simulation_passed ?? 0}${res.skipped_manual_edit_case_ids?.length ? ` · Manual edits preserved: ${res.skipped_manual_edit_case_ids.length}` : ''}`,
       )
-      await load(platform)
+      if (project?.id) await load(platform, project.id)
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -578,7 +689,7 @@ export function ScriptsPage() {
       setSelected(updated)
       setMessage(updated.syntax_valid ? 'Saved edits — Python AST syntax valid.' : `Saved — ${updated.syntax_message}`)
       setValidation(await api.scriptValidation({ ids: [updated.id] }))
-      await load(platform)
+      if (project?.id) await load(platform, project.id)
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -666,7 +777,7 @@ export function ScriptsPage() {
       {message && <AlertBanner tone="info" message={message} />}
 
       {/* Readiness KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
+      <div className={cn('grid gap-3', kpiColumnClass)}>
         <KpiCard
           label="Total Scripts"
           value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.total}
@@ -697,14 +808,16 @@ export function ScriptsPage() {
           onClick={() => setReadinessFilter(readinessFilter === 'Ready for Execution' ? '' : 'Ready for Execution')}
           active={readinessFilter === 'Ready for Execution'}
         />
-        <KpiCard
-          label="Runtime Verified"
-          value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.runtimeVerified}
-          hint="Passed on physical device"
-          tone="pass"
-          onClick={() => setReadinessFilter(readinessFilter === 'Runtime Verified' ? '' : 'Runtime Verified')}
-          active={readinessFilter === 'Runtime Verified'}
-        />
+        {showRuntimeVerifiedKpi && (
+          <KpiCard
+            label="Runtime Verified"
+            value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.runtimeVerified}
+            hint="Passed on physical device"
+            tone="pass"
+            onClick={() => setReadinessFilter(readinessFilter === 'Runtime Verified' ? '' : 'Runtime Verified')}
+            active={readinessFilter === 'Runtime Verified'}
+          />
+        )}
         <KpiCard
           label="Pending Dev ID"
           value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.pendingDevId}
@@ -727,17 +840,19 @@ export function ScriptsPage() {
           onClick={() => setReadinessFilter(readinessFilter === 'Blocked' ? '' : 'Blocked')}
           active={readinessFilter === 'Blocked'}
         />
-        <KpiCard
-          label="No UI Coverage"
-          value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.noUiCoverage}
-          hint="0 locator-supported UI elements"
-          onClick={() =>
-            setReadinessFilter(
-              readinessFilter === 'No Automated UI Coverage' ? '' : 'No Automated UI Coverage',
-            )
-          }
-          active={readinessFilter === 'No Automated UI Coverage'}
-        />
+        {showNoUiCoverageKpi && (
+          <KpiCard
+            label="No UI Coverage"
+            value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.noUiCoverage}
+            hint="0 locator-supported UI elements"
+            onClick={() =>
+              setReadinessFilter(
+                readinessFilter === 'No Automated UI Coverage' ? '' : 'No Automated UI Coverage',
+              )
+            }
+            active={readinessFilter === 'No Automated UI Coverage'}
+          />
+        )}
       </div>
 
       {/* Targeted Generation Controls */}
@@ -776,13 +891,25 @@ export function ScriptsPage() {
                 onChange={(e) => setCaseIds(e.target.value)}
                 placeholder="e.g. AUTO-UI-0001, AUTO-UI-0002"
               />
+              {invalidSelectedCaseIds.length > 0 && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  {invalidSelectedCaseIds.length} selected case(s) are ineligible and will not generate.
+                </p>
+              )}
             </div>
             <Button
-              disabled={busy || !caseIds.trim()}
-              title={!caseIds.trim() ? 'Enter or select at least one case ID' : undefined}
+              disabled={busy || !casesReadyForScope || validSelectedCaseIds.length === 0}
+              title={
+                !casesReadyForScope
+                  ? 'Loading test case inventory…'
+                  : validSelectedCaseIds.length === 0
+                    ? 'Select at least one approved, automation-eligible case'
+                    : undefined
+              }
               onClick={() => generate('selected')}
             >
               Generate Selected
+              {validSelectedCaseIds.length > 0 ? ` (${validSelectedCaseIds.length})` : ''}
             </Button>
           </div>
           <div className="flex items-end gap-2">
@@ -855,8 +982,8 @@ export function ScriptsPage() {
               <Button
                 size="sm"
                 variant="ghost"
-                disabled={loadingCases}
-                onClick={() => fetchAllProjectCases(platform)}
+                disabled={loadingCases || !project?.id}
+                onClick={() => project?.id && fetchAllProjectCases(platform, project.id, loadGenerationRef.current)}
               >
                 <RefreshCw className={cn('h-3.5 w-3.5', loadingCases && 'animate-spin')} />
                 Sync

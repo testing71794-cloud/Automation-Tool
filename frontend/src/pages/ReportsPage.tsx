@@ -393,12 +393,29 @@ export function ReportsPage() {
               }
             >
               <div className="space-y-4">
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5">
                   <KpiCard label="Passed" value={detail.execution.passed} tone="pass" icon={<CheckCircle2 className="h-3.5 w-3.5" />} />
-                  <KpiCard label="Failed" value={detail.execution.failed} tone="fail" icon={<XCircle className="h-3.5 w-3.5" />} />
+                  <KpiCard label="Test Failed" value={detail.execution.failed} tone="fail" icon={<XCircle className="h-3.5 w-3.5" />} />
+                  <KpiCard label="Infra Errors" value={detail.execution.error_infra} tone={detail.execution.error_infra > 0 ? 'fail' : 'default'} />
                   <KpiCard label="Blocked" value={detail.execution.blocked} tone="blocked" icon={<AlertTriangle className="h-3.5 w-3.5" />} />
                   <KpiCard label="Skipped" value={detail.execution.skipped} />
-                  <KpiCard label="Infra" value={detail.execution.error_infra} />
+                  <KpiCard
+                    label="Not Executed"
+                    value={
+                      detail.summary_metrics?.not_executed ??
+                      (detail.results || []).filter((r: any) => r.status === 'not_executed').length
+                    }
+                  />
+                </div>
+                <div className="text-xs text-muted flex flex-wrap gap-4">
+                  <span>
+                    Product Pass Rate:{' '}
+                    <strong className="text-navy-950 dark:text-white">
+                      {(detail.execution.passed || 0) + (detail.execution.failed || 0) > 0
+                        ? `${Math.round(((detail.execution.passed || 0) / ((detail.execution.passed || 0) + (detail.execution.failed || 0))) * 1000) / 10}%`
+                        : 'Not Available (0 valid product assertions)'}
+                    </strong>
+                  </span>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">

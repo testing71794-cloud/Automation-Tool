@@ -158,12 +158,22 @@ def get_unified_connectivity(
     )
 
     adb_ok = adb_available()
+    from app.services.appium_session_manager import (
+        GLOBAL_SLOT_MANAGER,
+        probe_android_device_health,
+        resolve_adb_binary,
+    )
+
+    adb_info = resolve_adb_binary()
+    adb_bin = adb_info.get("adb_path")
     adb_detail = "adb not found on PATH — install Android Platform Tools and add adb to PATH."
-    if adb_ok:
+    if adb_ok or adb_bin:
         try:
-            ver = _devices_run(["adb", "version"])
+            ver = _devices_run([adb_bin or "adb", "version"])
             first_line = (ver.stdout or "").splitlines()[0].strip() if ver.stdout else ""
             adb_detail = first_line or "adb available"
+            if adb_info.get("has_conflict"):
+                adb_detail += f" (pinned {adb_bin}; multiple adb installs detected)"
         except Exception as exc:
             adb_detail = f"adb available (version check warning: {exc})"
 
@@ -173,22 +183,28 @@ def get_unified_connectivity(
     ios_message = "Switch platform to iOS to probe macOS Appium / Xcode host."
 
     if plat == "android":
-        android_rows = list_android_devices(app_package=app_package) if adb_ok else []
-        android_payload = [
-            {
-                "udid": d.udid,
-                "name": d.name or d.udid,
-                "model": d.name or d.udid,
-                "platform": d.platform or "android",
-                "os_version": d.os_version or "Unknown",
-                "status": d.status,
-                "is_emulator": str(d.udid).startswith("emulator-"),
-                "app_installed": d.app_installed,
-                "execution_mode": "local_usb",
-                "action_hint": _device_action_hint(d.status),
-            }
-            for d in android_rows
-        ]
+        android_rows = list_android_devices(app_package=app_package) if (adb_ok or adb_bin) else []
+        for d in android_rows:
+            health = (
+                probe_android_device_health(d.udid, app_package=app_package, adb_path=adb_bin)
+                if d.status == "connected"
+                else {"ok": False, "state": d.status, "detail": _device_action_hint(d.status), "checks": {}}
+            )
+            android_payload.append(
+                {
+                    "udid": d.udid,
+                    "name": d.name or d.udid,
+                    "model": d.name or d.udid,
+                    "platform": d.platform or "android",
+                    "os_version": d.os_version or "Unknown",
+                    "status": d.status,
+                    "is_emulator": str(d.udid).startswith("emulator-"),
+                    "app_installed": d.app_installed if d.app_installed is not None else (health.get("checks") or {}).get("package_installed"),
+                    "execution_mode": "local_usb",
+                    "action_hint": _device_action_hint(d.status) or (None if health.get("ok") else health.get("detail")),
+                    "health": health,
+                }
+            )
         android_appium = _probe_appium_fast(resolved_appium, timeout=2.0)
         ios_appium = {
             "url": settings.ios_appium_url.rstrip("/"),
@@ -293,10 +309,45 @@ def get_unified_connectivity(
         )
     )
 
+    # Derive canonical runtime health state (Task 11)
+    active_slots = GLOBAL_SLOT_MANAGER.list_active_slots()
+    primary_dev = connected_devices[0] if connected_devices else (active_rows[0] if active_rows else None)
+    primary_health = (primary_dev or {}).get("health") or {}
+    if plat == "android" and not (adb_ok or adb_bin):
+        runtime_health_state = "ADB Unavailable"
+    elif not appium_reachable:
+        runtime_health_state = "Appium Unavailable"
+    elif unauthorized_devices and not connected_devices:
+        runtime_health_state = "Unauthorized"
+    elif not connected_devices:
+        runtime_health_state = "Device Disconnected"
+    elif plat == "android" and primary_health and not primary_health.get("ok"):
+        st_code = str(primary_health.get("state") or "")
+        runtime_health_state = {
+            "screen_locked": "Screen Locked",
+            "app_missing": "Application Missing",
+            "unresponsive": "Device Unresponsive",
+            "offline": "Device Disconnected",
+            "unauthorized": "Unauthorized",
+        }.get(st_code, "Session Initialization Failed")
+    elif active_slots:
+        runtime_health_state = "Executing"
+    else:
+        runtime_health_state = "Ready"
+
     return {
         "platform": plat,
         "checked_at": datetime.now(timezone.utc).isoformat(),
-        "adb": {"available": adb_ok, "detail": adb_detail},
+        "runtime_health_state": runtime_health_state,
+        "preflight_ready": bool(local_ready and (plat != "android" or not primary_health or primary_health.get("ok", True))),
+        "active_slots": active_slots,
+        "adb": {
+            "available": bool(adb_ok or adb_bin),
+            "path": adb_bin,
+            "has_conflict": bool(adb_info.get("has_conflict")),
+            "warning": adb_info.get("warning"),
+            "detail": adb_detail,
+        },
         "android": {
             "connected_count": len([d for d in android_payload if d["status"] == "connected"]),
             "devices": android_payload,

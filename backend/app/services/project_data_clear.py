@@ -196,7 +196,10 @@ def _module_tables(module: str) -> frozenset[str]:
 
 
 def clear_module_data(db: Session, project_id: int, module: str, *, commit: bool = True) -> ClearSummary:
-    """Delete one module's rows for ``project_id`` in a single transaction."""
+    """Delete one module's rows for ``project_id`` in a single transaction.
+
+    Clears incremental generation source fingerprint when design or test-case data is wiped.
+    """
     tables = _module_tables(module)
     summary = ClearSummary(project_id=project_id, module=module)
     try:
@@ -255,6 +258,11 @@ def clear_module_data(db: Session, project_id: int, module: str, *, commit: bool
         db.rollback()
         raise
     invalidate_dashboard_cache(project_id)
+    if module in {"test_cases", "figma_inventory", "figma_flow", "all_non_figma"}:
+        from app.services.test_case_incremental import clear_generation_source_fingerprint
+
+        clear_generation_source_fingerprint(db, project_id)
+        db.commit()
     return summary
 
 

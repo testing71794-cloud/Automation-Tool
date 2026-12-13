@@ -992,14 +992,22 @@ def refresh_locator_manifests_for_project(
     return {"refreshed_count": len(refreshed), "refreshed_case_ids": refreshed}
 
 
-def sequence_status_for_case(db: Session, project_id: int, case_id: str, *, platform: str = "android") -> dict[str, Any]:
+def sequence_status_for_case(
+    db: Session,
+    project_id: int,
+    case_id: str,
+    *,
+    platform: str = "android",
+    ctx: dict[str, Any] | None = None,
+    case: TestCase | None = None,
+) -> dict[str, Any]:
     """Gate helper (script generation / readiness): status + human-readable reasons."""
-    tc = db.scalar(select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id))
+    tc = case or db.scalar(select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id))
     if tc is None:
         return {"status": STATUS_BLOCKED, "reasons": [f"Test case {case_id} not found"], "validation": None}
-    ctx = build_sequence_context(db, project_id, platform=platform)
-    v = validate_sequence_case(ctx, tc)
-    bd = element_coverage_breakdown(ctx, tc.screen_id)
+    resolved_ctx = ctx if ctx is not None else build_sequence_context(db, project_id, platform=platform)
+    v = validate_sequence_case(resolved_ctx, tc)
+    bd = element_coverage_breakdown(resolved_ctx, tc.screen_id)
     v["element_verification"] = bd["eligible"]
     v["excluded_elements"] = bd["excluded"]
-    return {"status": v["status"], "reasons": reasons_for(ctx, v), "validation": v}
+    return {"status": v["status"], "reasons": reasons_for(resolved_ctx, v), "validation": v}

@@ -35,7 +35,9 @@ from app.services.devices import (
 )
 from app.services.reports import generate_all_reports
 from app.services.script_generator import (
+    _write_conftest,
     cleanup_stale_and_duplicate_scripts,
+    ensure_helpers,
     generate_script_for_case,
     is_case_manual_only,
     is_script_stale,
@@ -206,6 +208,37 @@ def get_script_metrics_summary(db: Session, project_id: int) -> dict[str, Any]:
         "total_script_files": len(scripts),
         "duplicates_found": duplicates,
         "orphans_found": orphans,
+    }
+
+
+def get_script_readiness_platform_summary(db: Session, project_id: int, platform: str) -> dict[str, Any]:
+    """Per-platform script readiness counts for Scripts page KPIs (SQLite-sourced)."""
+    from app.services.script_readiness import ScriptReadinessStatus, compute_script_readiness
+
+    plat = str(platform or "android").lower()
+    script_rows = list(
+        db.scalars(
+            select(GeneratedScript).where(
+                GeneratedScript.project_id == project_id,
+                GeneratedScript.platform == plat,
+            )
+        ).all()
+    )
+    by_status: dict[str, int] = {}
+    for row in script_rows:
+        st_val = compute_script_readiness(db, row).value
+        by_status[st_val] = by_status.get(st_val, 0) + 1
+    return {
+        "platform": plat,
+        "total": len(script_rows),
+        "design_ready": by_status.get(ScriptReadinessStatus.DESIGN_READY.value, 0),
+        "ready_for_execution": by_status.get(ScriptReadinessStatus.READY_FOR_EXECUTION.value, 0),
+        "runtime_verified": by_status.get(ScriptReadinessStatus.RUNTIME_VERIFIED.value, 0),
+        "pending_developer_id": by_status.get(ScriptReadinessStatus.PENDING_DEVELOPER_ID.value, 0),
+        "blocked": by_status.get(ScriptReadinessStatus.BLOCKED.value, 0),
+        "no_ui_coverage": by_status.get(ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE.value, 0),
+        "draft": by_status.get(ScriptReadinessStatus.DRAFT.value, 0),
+        "by_status": by_status,
     }
 
 
@@ -775,6 +808,290 @@ def set_project_skip_splash_verification(db: Session, project_id: int, enabled: 
     return {"project_id": project_id, "SKIP_SPLASH_VERIFICATION": bool(enabled), "synced_files": synced_files}
 
 
+def run_device_smoke_test(
+    *,
+    platform: str = "android",
+    device_udid: str | None = None,
+    appium_url: str | None = None,
+    app_package: str | None = None,
+    app_activity: str | None = None,
+    bundle_id: str | None = None,
+    repeat: int = 1,
+) -> dict[str, Any]:
+    """Run 1..N consecutive independent Appium session smoke tests against a real device.
+
+    Verifies Appium /status & driver, ADB responsiveness & unlock state, session creation,
+    app activation, current package/activity, page_source retrieval, screenshot capture,
+    harmless element query, and clean session teardown + port-forward cleanup.
+    """
+    from app.services.appium_session_manager import (
+        GLOBAL_SLOT_MANAGER,
+        cleanup_device_uiautomation,
+        probe_android_device_health,
+        resolve_adb_binary,
+    )
+    from app.services.preflight_reconcile import _discover_installed_uiautomator2, _probe_appium_sessions, _probe_appium_status
+
+    plat = (platform or "android").strip().lower()
+    url = (appium_url or (settings.default_appium_url if plat == "android" else settings.ios_appium_url)).rstrip("/")
+    eff_repeat = max(1, min(int(repeat or 1), 10))
+    runs: list[dict[str, Any]] = []
+    adb_info = resolve_adb_binary()
+    adb_bin = adb_info.get("adb_path") or "adb"
+
+    srv_ok, srv_ver, _srv_raw = _probe_appium_status(url)
+    if not srv_ok:
+        return {
+            "ok": False,
+            "platform": plat,
+            "device_udid": device_udid,
+            "appium_url": url,
+            "appium_version": srv_ver,
+            "detail": f"Appium server is unreachable at {url}. Start Appium first.",
+            "runs": [],
+        }
+
+    if plat == "android":
+        drv_ok, drv_detail = _discover_installed_uiautomator2()
+        if not drv_ok:
+            return {
+                "ok": False,
+                "platform": plat,
+                "device_udid": device_udid,
+                "appium_url": url,
+                "appium_version": srv_ver,
+                "detail": drv_detail,
+                "runs": [],
+            }
+        if not device_udid:
+            devs = list_android_devices(app_package=app_package)
+            connected = [d.udid for d in devs if d.status == "connected"]
+            device_udid = connected[0] if connected else None
+        if not device_udid:
+            return {
+                "ok": False,
+                "platform": plat,
+                "device_udid": None,
+                "appium_url": url,
+                "appium_version": srv_ver,
+                "detail": "No connected Android device detected by ADB.",
+                "runs": [],
+            }
+
+    from appium import webdriver
+    from appium.options.android import UiAutomator2Options
+    from appium.options.ios import XCUITestOptions
+    from appium.webdriver.appium_connection import AppiumConnection
+    from appium.webdriver.common.appiumby import AppiumBy
+    from selenium.webdriver.remote.client_config import ClientConfig
+
+    all_ok = True
+    first_error: str | None = None
+    for idx in range(1, eff_repeat + 1):
+        t0 = time.monotonic()
+        attempt_info: dict[str, Any] = {
+            "iteration": idx,
+            "ok": False,
+            "steps": [],
+            "duration_s": 0.0,
+            "current_package": None,
+            "current_activity": None,
+            "page_source_bytes": 0,
+            "screenshot_bytes": 0,
+            "element_count": 0,
+            "error": None,
+        }
+        drv = None
+        slot = None
+        try:
+            if plat == "android":
+                health = probe_android_device_health(
+                    device_udid,  # type: ignore[arg-type]
+                    app_package=app_package,
+                    app_activity=app_activity,
+                    adb_path=adb_bin,
+                )
+                attempt_info["steps"].append({"step": "adb_health", "ok": bool(health.get("ok")), "detail": health.get("detail")})
+                if not health.get("ok"):
+                    raise RuntimeError(str(health.get("detail") or "Android device health check failed"))
+                _sess_ok, active_sessions = _probe_appium_sessions(url)
+                if not active_sessions:
+                    cleanup_device_uiautomation(device_udid, adb_path=adb_bin, remove_all_worker_forwards=True)  # type: ignore[arg-type]
+                resolved_pkg = app_package
+                resolved_act = app_activity or (
+                    resolve_android_launch_activity(device_udid, resolved_pkg) if resolved_pkg else None  # type: ignore[arg-type]
+                )
+                if not resolved_act and isinstance((health.get("checks") or {}).get("resolved_activity"), str):
+                    ra = str((health.get("checks") or {})["resolved_activity"])
+                    if "/" in ra:
+                        resolved_act = ra.split("/", 1)[1]
+                slot = GLOBAL_SLOT_MANAGER.acquire_slot(
+                    udid=device_udid,  # type: ignore[arg-type]
+                    run_id=f"smoke-{uuid.uuid4().hex[:8]}",
+                    platform="android",
+                )
+                options = UiAutomator2Options()
+                options.set_capability("platformName", "Android")
+                options.set_capability("appium:automationName", "UiAutomator2")
+                options.set_capability("appium:udid", device_udid)
+                if resolved_pkg:
+                    options.set_capability("appium:appPackage", resolved_pkg)
+                if resolved_act:
+                    options.set_capability("appium:appActivity", resolved_act)
+                options.set_capability("appium:systemPort", slot.port)
+                options.set_capability("appium:autoLaunch", False)
+                options.set_capability("appium:forceAppLaunch", False)
+                options.set_capability("appium:noReset", True)
+                options.set_capability("appium:autoGrantPermissions", True)
+                options.set_capability("appium:newCommandTimeout", 120)
+                options.set_capability("appium:uiautomator2ServerLaunchTimeout", 90000)
+                options.set_capability("appium:uiautomator2ServerInstallTimeout", 90000)
+                options.set_capability("appium:uiautomator2ServerReadTimeout", 60000)
+                options.set_capability("appium:adbExecTimeout", 45000)
+                options.set_capability("appium:disableWindowAnimation", True)
+            else:
+                slot = GLOBAL_SLOT_MANAGER.acquire_slot(
+                    udid=device_udid or "ios-target",
+                    run_id=f"smoke-{uuid.uuid4().hex[:8]}",
+                    platform="ios",
+                )
+                options = XCUITestOptions()
+                options.set_capability("platformName", "iOS")
+                options.set_capability("appium:automationName", "XCUITest")
+                if device_udid:
+                    options.set_capability("appium:udid", device_udid)
+                if bundle_id:
+                    options.set_capability("appium:bundleId", bundle_id)
+                options.set_capability("appium:wdaLocalPort", slot.port)
+                options.set_capability("appium:autoLaunch", False)
+                options.set_capability("appium:noReset", True)
+
+            conn = AppiumConnection(client_config=ClientConfig(remote_server_addr=url))
+            drv = webdriver.Remote(conn, options=options)
+            attempt_info["steps"].append({"step": "create_session", "ok": True, "detail": f"Session {drv.session_id}"})
+
+            target_id = app_package if plat == "android" else bundle_id
+            if target_id:
+                drv.activate_app(target_id)
+                time.sleep(0.8)
+                attempt_info["steps"].append({"step": "activate_app", "ok": True, "detail": target_id})
+
+            if plat == "android":
+                attempt_info["current_package"] = getattr(drv, "current_package", None)
+                attempt_info["current_activity"] = getattr(drv, "current_activity", None)
+                attempt_info["steps"].append(
+                    {
+                        "step": "read_package_activity",
+                        "ok": bool(attempt_info["current_package"]),
+                        "detail": f"{attempt_info['current_package']}/{attempt_info['current_activity']}",
+                    }
+                )
+
+            xml = drv.page_source or ""
+            attempt_info["page_source_bytes"] = len(xml)
+            attempt_info["steps"].append({"step": "page_source", "ok": len(xml) > 0, "detail": f"{len(xml)} chars"})
+
+            png = drv.get_screenshot_as_png() or b""
+            attempt_info["screenshot_bytes"] = len(png)
+            attempt_info["steps"].append({"step": "screenshot", "ok": len(png) > 0, "detail": f"{len(png)} bytes"})
+
+            elems = drv.find_elements(AppiumBy.XPATH, "/*/*")
+            attempt_info["element_count"] = len(elems or [])
+            attempt_info["steps"].append({"step": "element_query", "ok": True, "detail": f"{len(elems or [])} top element(s)"})
+
+            drv.quit()
+            drv = None
+            attempt_info["steps"].append({"step": "close_session", "ok": True, "detail": "Closed cleanly"})
+            attempt_info["ok"] = True
+        except Exception as exc:  # noqa: BLE001
+            all_ok = False
+            attempt_info["error"] = str(exc)
+            if first_error is None:
+                first_error = str(exc)
+            attempt_info["steps"].append({"step": "smoke_error", "ok": False, "detail": str(exc)})
+        finally:
+            if drv is not None:
+                try:
+                    drv.quit()
+                except Exception:
+                    pass
+            if plat == "android" and device_udid:
+                cleanup_device_uiautomation(device_udid, slot.port if slot else None, adb_path=adb_bin)
+            if slot is not None:
+                GLOBAL_SLOT_MANAGER.release_slot(slot.udid, slot.run_id)
+            attempt_info["duration_s"] = round(time.monotonic() - t0, 3)
+            runs.append(attempt_info)
+        if not attempt_info["ok"]:
+            break
+
+    return {
+        "ok": all_ok and len(runs) == eff_repeat,
+        "platform": plat,
+        "device_udid": device_udid,
+        "appium_url": url,
+        "appium_version": srv_ver,
+        "repeat": eff_repeat,
+        "completed": len(runs),
+        "passed": sum(1 for r in runs if r["ok"]),
+        "detail": (
+            f"All {eff_repeat} consecutive real-device smoke test(s) passed on '{device_udid}'."
+            if all_ok and len(runs) == eff_repeat
+            else f"Smoke test failed on attempt {len(runs)}/{eff_repeat}: {first_error or 'unknown error'}"
+        ),
+        "runs": runs,
+    }
+
+
+def reconcile_historical_infra_results(
+    db: Session,
+    *,
+    project_id: int | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Reconcile stored ExecutionResult/Execution rows where infrastructure errors were previously tallied as 'failed'."""
+    from app.services.execution_recovery import classify_execution_failure
+
+    q = select(Execution)
+    if project_id is not None:
+        q = q.where(Execution.project_id == project_id)
+    if run_id is not None:
+        q = q.where(Execution.run_id == run_id)
+    executions = list(db.scalars(q).all())
+    updated_runs: list[str] = []
+    updated_rows = 0
+    for ex in executions:
+        rows = list(db.scalars(select(ExecutionResult).where(ExecutionResult.execution_id == ex.id)).all())
+        if not rows:
+            continue
+        changed_run = False
+        for row in rows:
+            cls = classify_execution_failure(row.message or row.actual or "")
+            is_infra = row.status in {"error", "error_infra"} or (row.failure_kind == "infra") or bool(cls.get("is_infrastructure_failure"))
+            if is_infra and row.status == "failed":
+                row.status = "error"
+                row.failure_kind = "infra"
+                changed_run = True
+                updated_rows += 1
+        passed = sum(1 for r in rows if r.status == "passed")
+        failed = sum(1 for r in rows if r.status == "failed")
+        blocked = sum(1 for r in rows if r.status == "blocked")
+        skipped = sum(1 for r in rows if r.status in {"skipped", "aborted", "cancelled"})
+        error_infra = sum(1 for r in rows if r.status in {"error", "error_infra"})
+        if changed_run or ex.passed != passed or ex.failed != failed or ex.blocked != blocked or ex.skipped != skipped or ex.error_infra != error_infra:
+            ex.passed = passed
+            ex.failed = failed
+            ex.blocked = blocked
+            ex.skipped = skipped
+            ex.error_infra = error_infra
+            changed_run = True
+        if changed_run:
+            db.commit()
+            db.refresh(ex)
+            generate_all_reports(db, ex)
+            updated_runs.append(ex.run_id)
+    return {"updated_runs": updated_runs, "updated_rows": updated_rows}
+
+
 def _default_pytest_runner(
     script_path: Path,
     junit_path: Path,
@@ -791,11 +1108,24 @@ def _default_pytest_runner(
     skip_splash_verification: bool | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> tuple[int, str, str]:
-    from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER
+    from app.services.appium_session_manager import (
+        GLOBAL_SLOT_MANAGER,
+        cleanup_device_uiautomation,
+        cleanup_stale_port_forwards,
+        resolve_adb_binary,
+    )
     from app.services.clean_state_lifecycle import prepare_clean_app_state
 
     if not device_udid:
         raise ValueError("An explicit device UDID is required for execution")
+    platform_root = script_path.parent.parent
+    try:
+        ensure_helpers(platform_root)
+        _write_conftest(platform_root)
+    except Exception:
+        pass
+    adb_info = resolve_adb_binary()
+    adb_bin = adb_info.get("adb_path") or "adb"
     cmd = [
         sys.executable,
         "-u",
@@ -855,6 +1185,11 @@ def _default_pytest_runner(
             else:
                 env["MAP_REUSE_VERIFIED_STATE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
+        env["MAP_ADB_PATH"] = adb_bin
+        env["ADB_PATH"] = adb_bin
+        adb_dir = str(Path(adb_bin).parent) if adb_bin and Path(adb_bin).exists() else None
+        if adb_dir:
+            env["PATH"] = adb_dir + os.pathsep + env.get("PATH", "")
         if skip_splash_verification is not None:
             env["SKIP_SPLASH_VERIFICATION"] = "true" if skip_splash_verification else "false"
         with _ACTIVE_PROCS_LOCK:
@@ -862,7 +1197,7 @@ def _default_pytest_runner(
                 return -1, "", f"Run {run_id} cancelled before pytest launch"
         proc = subprocess.Popen(
             cmd,
-            cwd=str(script_path.parent.parent),
+            cwd=str(platform_root),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -894,28 +1229,36 @@ def _default_pytest_runner(
         reader.start()
         deadline = time.monotonic() + timeout_s
         try:
-            while True:
-                rc_poll = proc.poll()
-                if rc_poll is not None:
-                    rc = rc_poll
-                    break
-                with _ACTIVE_PROCS_LOCK:
-                    is_cancelled = run_id in _CANCELLED_RUNS
-                if is_cancelled:
-                    _kill_process_tree(proc)
-                    reader.join(timeout=2)
-                    return -1, "".join(out_lines), f"Run {run_id} cancelled by user"
-                if time.monotonic() >= deadline:
-                    _kill_process_tree(proc)
-                    reader.join(timeout=3)
-                    return -1, "".join(out_lines), f"Pytest timed out after {timeout_s}s"
-                time.sleep(0.25)
+            poll_fn = getattr(proc, "poll", None)
+            if not callable(poll_fn):
+                rc = int(proc.wait(timeout=max(1, int(timeout_s))))
+            else:
+                while True:
+                    rc_poll = poll_fn()
+                    if rc_poll is not None:
+                        rc = rc_poll
+                        break
+                    with _ACTIVE_PROCS_LOCK:
+                        is_cancelled = run_id in _CANCELLED_RUNS
+                    if is_cancelled:
+                        _kill_process_tree(proc)
+                        reader.join(timeout=2)
+                        return -1, "".join(out_lines), f"Run {run_id} cancelled by user"
+                    if time.monotonic() >= deadline:
+                        _kill_process_tree(proc)
+                        reader.join(timeout=3)
+                        return -1, "".join(out_lines), f"Pytest timed out after {timeout_s}s"
+                    time.sleep(0.25)
         finally:
             with _ACTIVE_PROCS_LOCK:
                 if _ACTIVE_PROCS.get(run_id) is proc:
                     _ACTIVE_PROCS.pop(run_id, None)
         reader.join(timeout=3)
     finally:
+        if platform == "android" and device_udid:
+            cleanup_stale_port_forwards(device_udid, slot.port, adb_path=adb_bin)
+            if locals().get("rc", -1) != 0:
+                cleanup_device_uiautomation(device_udid, slot.port, adb_path=adb_bin)
         GLOBAL_SLOT_MANAGER.release_slot(device_udid, run_id)
     return rc, "".join(out_lines), ""
 
@@ -984,6 +1327,8 @@ def start_script_adapter_execution(
     device_name = device_udid
     os_version: str | None = None
     if runner is None:
+        from app.services.preflight_reconcile import reconcile_preflight_result
+
         pf = preflight(
             platform=platform,
             device_udid=device_udid,
@@ -993,11 +1338,19 @@ def start_script_adapter_execution(
             case_ids=[x["case_id"] for x in plan["executable"]],
             locator_ready=plan["executable_count"] > 0,
         )
+        pf = reconcile_preflight_result(
+            pf,
+            platform=platform,
+            appium_url=eff_appium,
+            device_udid=device_udid,
+            app_package=eff_package,
+            app_activity=app_activity,
+        )
         pf_dict = pf.model_dump()
         if not pf.ok:
             raise ValueError(
                 "Preflight failed: "
-                + "; ".join(c.detail for c in pf.checks if c.status == "fail")
+                + "; ".join(c.detail for c in pf.checks if not c.ok)
             )
         devs = list_android_devices(app_package=eff_package) if platform == "android" else list_ios_devices_via_host(appium_url=eff_appium)
         chosen = next((d for d in devs if d.udid == device_udid), None) if device_udid else next(iter(devs), None)
@@ -1007,6 +1360,24 @@ def start_script_adapter_execution(
             device_udid = chosen.udid
             device_name = chosen.name or chosen.udid
             os_version = chosen.os_version
+        # Real Appium session & command preflight probe before launching the suite (Task 3)
+        if platform == "android" and device_udid:
+            smoke = run_device_smoke_test(
+                platform=platform,
+                device_udid=device_udid,
+                appium_url=eff_appium,
+                app_package=eff_package,
+                app_activity=app_activity,
+                bundle_id=eff_bundle,
+                repeat=1,
+            )
+            pf_dict["session_smoke_probe"] = {
+                "ok": smoke["ok"],
+                "detail": smoke["detail"],
+                "duration_s": (smoke.get("runs") or [{}])[0].get("duration_s"),
+            }
+            if not smoke["ok"]:
+                raise ValueError(f"Runtime session preflight failed: {smoke['detail']}")
 
     if plan["total_selected"] == 0:
         raise ValueError("No generated scripts matched the selection for this project/platform")
@@ -1315,9 +1686,35 @@ def _execute_adapter_run(
                     with _ACTIVE_PROCS_LOCK:
                         if run_id in _CANCELLED_RUNS:
                             return False
-                    _append_log(run_id, f"[RECOVERY] {cid}: attempting bounded clean-state recovery #{next_attempt}")
+                    _append_log(run_id, f"[RECOVERY] {cid}: attempting bounded clean-state & session recovery #{next_attempt}")
                     if collect_device_artifacts and execution.device_udid:
                         try:
+                            if execution.platform == "android":
+                                from app.services.appium_session_manager import (
+                                    cleanup_device_uiautomation,
+                                    resolve_adb_binary,
+                                    wait_for_device_reconnect,
+                                )
+
+                                adb_bin = resolve_adb_binary().get("adb_path") or "adb"
+                                reconn = wait_for_device_reconnect(
+                                    execution.device_udid,
+                                    timeout_s=15.0,
+                                    poll_s=1.0,
+                                    app_package=app_package,
+                                    adb_path=adb_bin,
+                                )
+                                if not reconn.get("ok"):
+                                    _append_log(
+                                        run_id,
+                                        f"[RECOVERY] {cid}: device '{execution.device_udid}' did not recover cleanly ({reconn.get('detail')})",
+                                    )
+                                    return False
+                                cleanup_device_uiautomation(
+                                    execution.device_udid,
+                                    adb_path=adb_bin,
+                                    remove_all_worker_forwards=True,
+                                )
                             clean_r = prepare_clean_app_state(
                                 platform=execution.platform,
                                 device_udid=execution.device_udid,
@@ -1326,7 +1723,8 @@ def _execute_adapter_run(
                                 authorize_device=True,
                             )
                             return bool(clean_r.get("ok"))
-                        except Exception:
+                        except Exception as rec_exc:  # noqa: BLE001
+                            _append_log(run_id, f"[RECOVERY] {cid}: exception during recovery: {rec_exc}")
                             return False
                     return True
 
@@ -1365,29 +1763,40 @@ def _execute_adapter_run(
                     dur = 0.0
 
                 final_res = recovery["final_result"]
+                raw_st = (last_attempt.get("status") or "failed").lower()
+                cls_info = last_attempt.get("classification") or {}
+                is_infra_failure = bool(
+                    final_res == "error_infra"
+                    or raw_st == "error"
+                    or last_attempt.get("failure_kind") == "infra"
+                    or cls_info.get("is_infrastructure_failure")
+                )
                 if final_res == "passed":
                     status = "passed"
                     fkind = None
+                    msg = last_attempt.get("error") or ""
+                elif final_res == "skipped" or raw_st == "skipped":
+                    status = "skipped"
+                    fkind = last_attempt.get("failure_kind") or "skipped"
+                    msg = last_attempt.get("error") or ""
+                elif final_res == "blocked" or raw_st == "blocked":
+                    status = "blocked"
+                    fkind = last_attempt.get("failure_kind") or "blocked"
                     msg = last_attempt.get("error") or ""
                 elif final_res == "blocked_non_idempotent":
                     status = "blocked"
                     fkind = "non_idempotent_retry_blocked"
                     msg = recovery.get("replay_safety_reason") or last_attempt.get("error") or "Blocked non-idempotent retry"
-                elif final_res == "error_infra":
+                elif is_infra_failure:
                     status = "error"
-                    fkind = recovery.get("failure_category") or "recovery_exhausted"
-                    msg = last_attempt.get("error") or "Infrastructure recovery exhausted"
+                    fkind = "infra"
+                    cat_note = recovery.get("failure_category") or cls_info.get("category") or "recovery_exhausted"
+                    msg = last_attempt.get("error") or f"Infrastructure failure ({cat_note})"
                 else:
-                    raw_st = (last_attempt.get("status") or "failed").lower()
-                    if raw_st == "skipped":
-                        status = "skipped"
-                        fkind = last_attempt.get("failure_kind")
-                        msg = last_attempt.get("error") or ""
-                    else:
-                        status = "failed"
-                        cat = recovery.get("failure_category")
-                        fkind = cat if cat in {CAT_LOCATOR_NOT_FOUND, CAT_NAVIGATION_FAILURE} else (last_attempt.get("failure_kind") or cat)
-                        msg = last_attempt.get("error") or ""
+                    status = "failed"
+                    cat = recovery.get("failure_category")
+                    fkind = cat if cat in {CAT_LOCATOR_NOT_FOUND, CAT_NAVIGATION_FAILURE} else (last_attempt.get("failure_kind") or cat)
+                    msg = last_attempt.get("error") or ""
 
                 r.status = status
                 r.failure_kind = fkind
@@ -1443,6 +1852,24 @@ def _execute_adapter_run(
                     skipped=skipped,
                     error_infra=error_infra,
                 )
+                if status == "error":
+                    abort_reason = (
+                        f"Execution paused/aborted on device {execution.device_udid or 'target'} after unrecovered "
+                        f"infrastructure failure on {cid}: {msg[:240]}"
+                    )
+                    abort_line = f"[ABORTED] {abort_reason}"
+                    log_lines.append(abort_line)
+                    _append_log(run_id, abort_line)
+                    for rem_r in results_by_case.values():
+                        if rem_r.status in {"pending", "queued", "running"}:
+                            rem_r.status = "not_executed"
+                            rem_r.failure_kind = "infrastructure_aborted"
+                            rem_r.message = abort_reason
+                            rem_r.actual = abort_reason
+                            rem_r.duration_s = 0.0
+                            rem_r.finished_at = _utcnow()
+                    db.commit()
+                    break
 
         execution.passed = passed
         execution.failed = failed
@@ -1454,8 +1881,13 @@ def _execute_adapter_run(
         with _ACTIVE_PROCS_LOCK:
             was_cancelled = bool(execution.cancel_requested) or (run_id in _CANCELLED_RUNS)
             _CANCELLED_RUNS.discard(run_id)
-        execution.status = "cancelled" if was_cancelled else "completed"
-        done_msg = f"[{execution.status.upper()}] Completed {completed} case(s): {passed} passed, {failed} failed, {blocked} blocked, {skipped} skipped, {error_infra} infra."
+        has_not_executed = any(row.status == "not_executed" for row in results_by_case.values())
+        execution.status = "cancelled" if was_cancelled else ("failed" if (error_infra > 0 and has_not_executed) else "completed")
+        not_exec_cnt = sum(1 for row in results_by_case.values() if row.status == "not_executed")
+        done_msg = (
+            f"[{execution.status.upper()}] Completed {completed} case(s): {passed} passed, {failed} test failed, "
+            f"{blocked} blocked, {skipped} skipped, {error_infra} infra error(s), {not_exec_cnt} not executed."
+        )
         log_lines.append(done_msg)
         _append_log(run_id, done_msg)
         if execution.log_path:
@@ -1671,7 +2103,14 @@ def start_unified_execution(
                 case_ids=exec_case_ids,
                 locator_ready=plan["executable_count"] > 0,
             )
-            pf = reconcile_preflight_result(pf, platform=platform, appium_url=dev_appium)
+            pf = reconcile_preflight_result(
+                pf,
+                platform=platform,
+                appium_url=dev_appium,
+                device_udid=tgt,
+                app_package=eff_package,
+                app_activity=eff_activity,
+            )
             pf_dump = pf.model_dump()
             pf_dump["device_udid"] = tgt
             pf_dump["appium_url"] = dev_appium
@@ -1731,7 +2170,7 @@ def start_unified_execution(
         failing = []
         for dev_key, pfd in preflight_by_device.items():
             for chk in pfd.get("checks") or []:
-                if chk.get("status") == "fail":
+                if not chk.get("ok"):
                     failing.append(f"[{dev_key}] {chk.get('detail')}")
         raise ValueError("Automatic preflight failed: " + "; ".join(failing))
 

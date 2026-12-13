@@ -26,12 +26,15 @@ from app.schemas import HealthCheckItem, PreflightResult
 _SEMVER_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b")
 
 _MANDATORY_CHECKS = {
+    "ADB bridge",
     "Android device",
     "Selected Android UDID",
+    "Device health & lockscreen",
     "Application installed",
     "Appium server",
     "Appium",
     "UiAutomator2 driver",
+    "Appium session slot",
     "iOS Appium host",
     "Locator readiness",
     "Selected tests",
@@ -84,13 +87,37 @@ def _discover_installed_uiautomator2() -> tuple[bool, str]:
     return False, "UiAutomator2 driver not detected in APPIUM_HOME or ~/.appium"
 
 
+def _probe_appium_sessions(url: str) -> tuple[bool, list[dict[str, Any]]]:
+    """Query {url}/sessions safely without mutating state."""
+    target = url.rstrip("/")
+    try:
+        with httpx.Client(timeout=2.5) as client:
+            resp = client.get(f"{target}/sessions")
+            if resp.status_code != 200:
+                return False, []
+            data = resp.json() if resp.headers.get("content-type", "").lower().startswith("application/json") else {}
+            val = data.get("value") if isinstance(data, dict) else []
+            return True, (val if isinstance(val, list) else [])
+    except Exception:  # noqa: BLE001
+        return False, []
+
+
 def reconcile_preflight_result(
     pf: PreflightResult,
     *,
     platform: str,
     appium_url: str | None = None,
+    device_udid: str | None = None,
+    app_package: str | None = None,
+    app_activity: str | None = None,
 ) -> PreflightResult:
-    """Reconcile Appium/driver checks and overall ok flag without modifying protected devices.py."""
+    """Reconcile Appium/driver checks, ADB binary pinning, and deep device health without modifying devices.py."""
+    from app.services.appium_session_manager import (
+        GLOBAL_SLOT_MANAGER,
+        probe_android_device_health,
+        resolve_adb_binary,
+    )
+
     url = (
         appium_url
         or (settings.default_appium_url if platform == "android" else settings.ios_appium_url)
@@ -160,6 +187,74 @@ def reconcile_preflight_result(
                 remediation=None if u_ok else "Install UiAutomator2 driver: appium driver install uiautomator2",
             )
         )
+
+    # Android deep runtime health: ADB resolution, device responsiveness/lockscreen, and slot ownership
+    if platform == "android":
+        adb_info = resolve_adb_binary()
+        adb_path = adb_info.get("adb_path")
+        updated_checks.append(
+            HealthCheckItem(
+                name="ADB bridge",
+                ok=bool(adb_path),
+                detail=(
+                    f"Pinned ADB: {adb_path}" + (" (conflict warning: multiple adb binaries detected)" if adb_info.get("has_conflict") else "")
+                    if adb_path
+                    else "ADB executable not found on PATH or standard SDK directories"
+                ),
+                remediation=adb_info.get("warning") or (None if adb_path else "Install Android SDK Platform Tools and set ANDROID_HOME/MAP_ADB_PATH."),
+            )
+        )
+        eff_udid = device_udid or next((d.udid for d in pf.devices if d.status == "connected"), None)
+        if eff_udid and adb_path:
+            dev_health = probe_android_device_health(
+                eff_udid,
+                app_package=app_package,
+                app_activity=app_activity,
+                adb_path=adb_path,
+            )
+            hc = dev_health.get("checks") or {}
+            act_info = f" · launch={hc['resolved_activity']}" if hc.get("resolved_activity") else ""
+            updated_checks.append(
+                HealthCheckItem(
+                    name="Device health & lockscreen",
+                    ok=bool(dev_health.get("ok")),
+                    detail=f"{dev_health.get('detail')}{act_info}",
+                    remediation=(
+                        None
+                        if dev_health.get("ok")
+                        else (
+                            "Unlock the device screen, confirm USB debugging authorization, or reconnect USB cable."
+                            if dev_health.get("state") in {"screen_locked", "disconnected", "offline", "unauthorized", "unresponsive"}
+                            else f"Install package '{app_package}' on {eff_udid} before running."
+                        )
+                    ),
+                )
+            )
+            active_slots = {s["udid"]: s for s in GLOBAL_SLOT_MANAGER.list_active_slots()}
+            slot_owner = active_slots.get(eff_udid)
+            _sess_ok, active_sessions = _probe_appium_sessions(url) if server_ok else (False, [])
+            conflicting_sessions = [
+                s for s in active_sessions
+                if isinstance(s, dict) and str(((s.get("capabilities") or {}).get("udid") or "")).strip() == eff_udid
+            ]
+            slot_ok = (slot_owner is None) and (len(conflicting_sessions) == 0)
+            slot_detail = (
+                f"No conflicting automation session owns '{eff_udid}' ({len(active_sessions)} active Appium session(s))"
+                if slot_ok
+                else (
+                    f"Device '{eff_udid}' is currently reserved by run '{slot_owner['run_id']}'"
+                    if slot_owner
+                    else f"Conflicting active Appium session detected for '{eff_udid}' on {url}"
+                )
+            )
+            updated_checks.append(
+                HealthCheckItem(
+                    name="Appium session slot",
+                    ok=slot_ok,
+                    detail=slot_detail,
+                    remediation=None if slot_ok else "Wait for the active run to finish or stop/clean the conflicting session first.",
+                )
+            )
 
     # Honest overall readiness: NEVER report ok=True when any mandatory check failed.
     overall_ok = all(c.ok for c in updated_checks if c.name in _MANDATORY_CHECKS)

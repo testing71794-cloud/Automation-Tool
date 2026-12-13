@@ -385,6 +385,11 @@ def test_unified_multi_device_execution_and_api_endpoints():
         r_sum = client.get(f"/api/scripts/summary?project_id={pid}")
         assert r_sum.status_code == 200
         assert r_sum.json()["unique_cases_with_scripts"] == 3
+        r_plat = client.get(f"/api/scripts/summary?project_id={pid}&platform=android")
+        assert r_plat.status_code == 200
+        readiness = r_plat.json().get("readiness") or {}
+        assert readiness.get("total") == 3
+        assert readiness.get("platform") == "android"
 
         r_cfg = client.get(f"/api/execution/app-config?project_id={pid}&platform=android")
         assert r_cfg.status_code == 200

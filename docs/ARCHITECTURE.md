@@ -8,7 +8,7 @@ Local-first **Intelligent Mobile Automation Portal** — React/Vite UI (`:5173`)
 |-------|----------|--------|
 | UI | `frontend/src/pages/*`, `AppShell.tsx`, `AutomationWorkflowPage.tsx` | Primary portal routes + centralized Workflow + execution WS |
 | API | `backend/app/api/routes.py`, `auth/permissions.py` | `/api` prefix + strict RBAC route allowlist |
-| Services | `backend/app/services/*` | Workflow orchestration, locator management, semantic script gen, `script_execution_adapter.py` + **protected** `executor.py` |
+| Services | `backend/app/services/*` | Workflow orchestration, locator management, semantic script gen, `script_execution_adapter.py` + **protected** `executor.py`; shared gates: `portal_platform.py` (PLAT-APPLIC-001), `test_case_canonical.py` (CANON-SCREEN-001), `qa_clarification_eligibility.py` (QA-ELIG-001) before `navigation_completeness.py` NAV/QA/script approvals |
 | Runtime automation | `backend/app/automation/*` | Session, **nav.py** (DFD), helpers (**protected**) |
 | Data | `data/portal.db`, `data/suite_build/`, `data/uploads/`, `data/dfd/<slug>/` | SQLite active (SCHEMA_VERSION=15, Module/Flow/Screen hierarchy + Automation ID review columns, WAL + `busy_timeout=15000`, composite indexes, PostgreSQL-compatible DDL & migrations) |
 

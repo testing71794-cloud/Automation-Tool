@@ -1148,13 +1148,16 @@ export function FigmaFlowPage() {
 
       <section className="rounded-xl border border-border bg-surface">
         <div className="border-b border-border px-4 py-3">
-          <h2 className="font-display font-semibold">Figma configuration</h2>
+          <h2 className="font-display font-semibold">Figma Design URL — Main Flows (Dev)</h2>
           <p className="text-xs text-muted">
-            Project URL / file_key stored per project. Universal personal access token is encrypted in{' '}
-            <span className="font-mono">ai_settings</span> and reused across all projects (masked on GET, never logged). Optional env:{' '}
-            <span className="font-mono">FIGMA_ACCESS_TOKEN</span>.
+            Main Flows design screens, elements, TestIDs &amp; locators (independent from the Flow Diagrams DFD URL below).
+            {config?.figma_file_key ? ` · file ${config.figma_file_key}` : ''}
+            {versions[0]?.version_id ? ` · active v${versions[0].version_id}` : ''}
+            {' · '}Universal token{' '}
             {config
-              ? ` · token ${config.token_configured ? `yes (${config.token_source})` : 'not set'}`
+              ? config.token_configured
+                ? `yes (${config.token_source})`
+                : 'not set'
               : ''}
             {config?.account?.email || config?.account?.handle
               ? ` · Figma account ${config.account.email || config.account.handle}${
@@ -1184,7 +1187,7 @@ export function FigmaFlowPage() {
         <div className="flex flex-wrap items-end gap-3 px-4 py-3">
           <div className="min-w-[280px] flex-1">
             <label className="mb-1 block text-xs text-muted" htmlFor="figma-url">
-              Figma file URL or key
+              Figma Design URL — Main Flows (Dev) or file key
             </label>
             <Input
               id="figma-url"

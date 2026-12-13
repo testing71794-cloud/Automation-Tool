@@ -102,10 +102,23 @@ def build_prompt(instruction: str, schema: type[BaseModel], payload_json: str) -
     return f"{SYSTEM_RULES}\n\nTASK: {instruction}\n\nJSON_SCHEMA: {schema_json}\n\nINPUT: {payload_json}"
 
 
+RULES_CACHE_VERSION = "v16-nav-act-verify-2"
+
+
 def cache_key_for(module: str, task: str, payload_json: str, schema: type[BaseModel],
-                  source_versions: dict[str, Any] | None, image_hashes: list[str]) -> str:
+                  source_versions: dict[str, Any] | None, image_hashes: list[str],
+                  instruction: str | None = None) -> str:
     material = json.dumps(
-        {"m": module, "t": task, "s": schema.__name__, "p": payload_json, "v": source_versions or {}, "i": image_hashes},
+        {
+            "m": module,
+            "t": task,
+            "s": schema.__name__,
+            "r": RULES_CACHE_VERSION,
+            "ins": hashlib.sha256(instruction.encode("utf-8")).hexdigest()[:16] if instruction else None,
+            "p": payload_json,
+            "v": source_versions or {},
+            "i": image_hashes,
+        },
         sort_keys=True, default=str,
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
@@ -189,7 +202,7 @@ def run_ai_task(
         _record(db, out, project_id, None, False, 0, 0, None, actor, job_id, error=exc)
         return out
     image_hashes = [hashlib.sha256(b).hexdigest() for b, _ in images]
-    key = cache_key_for(module, task, payload_json, schema, source_versions, image_hashes)
+    key = cache_key_for(module, task, payload_json, schema, source_versions, image_hashes, instruction=instruction)
     if use_cache:
         hit = db.scalar(
             select(AiRequest)

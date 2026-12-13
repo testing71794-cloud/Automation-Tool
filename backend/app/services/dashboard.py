@@ -97,12 +97,13 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
     passed = int(counts.get("passed", 0))
     failed = int(counts.get("failed", 0))
     blocked = int(counts.get("blocked", 0))
-    skipped = int(counts.get("skipped", 0)) + int(counts.get("error", 0))
+    skipped = int(counts.get("skipped", 0)) + int(counts.get("not_executed", 0))
 
     executed = passed + failed + blocked + skipped
     # coverage_pct = script generation among eligible only (NOT verified automation).
     coverage_pct = _pct(scripts_generated, automation_eligible or total_cases)
-    pass_rate_pct = _pct(passed, executed)
+    product_valid = passed + failed
+    pass_rate_pct = _pct(passed, product_valid) if product_valid else 0.0
 
     last_exec = db.scalar(
         select(Execution)
@@ -169,6 +170,7 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
         "Blocked": 0,
         "Ready for Execution": 0,
         "Runtime Verified": 0,
+        "No Automated UI Coverage": 0,
     }
     for sr in script_rows:
         st_val = compute_script_readiness(db, sr).value

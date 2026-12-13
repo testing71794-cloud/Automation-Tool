@@ -116,7 +116,9 @@ def _finalize(
     warnings: list[str],
     extra_pseudo: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Normalize raw (source, target, label, dashed) edges into the stored extraction structure."""
+    """Normalize raw (source, target, label, dashed) edges into canonical stored extraction structure."""
+    from app.services.dfd_canonical import classify_edge_type, extract_screen_code, parse_canonical_action
+
     seen_nodes: list[str] = []
     for n in nodes + [e["source"] for e in raw_edges] + [e["target"] for e in raw_edges]:
         n = _clean_text(n)
@@ -135,11 +137,55 @@ def _finalize(
             warnings.append(f"Edge #{idx + 1} skipped: missing source or destination.")
             continue
         label = _clean_text(e.get("label"))
-        cls = classify_label(label, dashed=bool(e.get("dashed")), self_loop=src == dst)
-        for k in ("action", "direction", "edge_type", "outcome", "condition"):
-            if e.get(k):
-                cls[k] = e[k]
-        provenance = {k: e[k] for k in ("from_node_id", "to_node_id", "evidence_source") if e.get(k)}
+        dashed = bool(e.get("dashed"))
+        canon = parse_canonical_action(
+            label=label,
+            raw_action=e.get("action"),
+            raw_direction=e.get("direction"),
+            raw_condition=e.get("condition"),
+            raw_outcome=e.get("outcome"),
+            raw_platform=e.get("platform"),
+            dashed=dashed,
+            target_name=dst,
+            source_name=src,
+        )
+        dashed = bool(dashed or canon.get("dashed"))
+        cls = {
+            "action": e.get("action") or canon["action"],
+            "direction": e.get("direction") or canon["direction"],
+            "outcome": e.get("outcome") or canon["outcome"],
+            "condition": e.get("condition") if e.get("condition") is not None else canon["condition"],
+            "platform": e.get("platform") or canon["platform"],
+            "is_automatic": bool(e.get("is_automatic") or canon["is_automatic"]),
+            "dashed": dashed,
+            "documentation_status": e.get("documentation_status") or canon["documentation_status"],
+            "semantic_resolution_status": e.get("semantic_resolution_status") or canon["semantic_resolution_status"],
+            "direction_resolution": e.get("direction_resolution") or "unknown",
+        }
+        cls["edge_type"] = e.get("edge_type") or classify_edge_type(
+            dashed=dashed,
+            action=str(cls["action"] or "action"),
+            outcome=str(cls["outcome"] or "positive"),
+            condition=cls.get("condition"),
+            is_automatic=bool(cls.get("is_automatic")),
+        )
+        if cls["semantic_resolution_status"] == "unresolved_label" and src not in pseudo_set:
+            warnings.append(f"Connector from '{src}' to '{dst}' has no action label — failed closed (QA required).")
+        elif cls["semantic_resolution_status"] == "unresolved_direction":
+            warnings.append(f"Connector '{label or e.get('connector_node_id') or idx + 1}' has unresolved arrow direction — visual fallback / QA required.")
+
+        provenance_keys = (
+            "from_node_id",
+            "to_node_id",
+            "connector_node_id",
+            "source_code",
+            "target_code",
+            "evidence_source",
+            "evidence",
+        )
+        provenance = {k: e[k] for k in provenance_keys if e.get(k) is not None}
+        provenance.setdefault("source_code", extract_screen_code(src))
+        provenance.setdefault("target_code", extract_screen_code(dst))
         edges.append(
             {
                 "seq": len(edges) + 1,
@@ -212,19 +258,32 @@ def parse_json_dfd(obj: Any) -> dict[str, Any]:
             _node_hint(dst, item.get("to_node_id"))
             ev = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
             from_node, to_node = str(item.get("from_node_id") or "").strip(), str(item.get("to_node_id") or "").strip()
+            raw_lbl = item.get("label") if "label" in item else (item.get("action") if item.get("action") != "unresolved" else "")
+            if raw_lbl in (None, "") and item.get("trigger") and "label" not in item:
+                raw_lbl = item.get("trigger")
             raw.append(
                 {
                     "source": src,
                     "target": dst,
-                    "label": item.get("label") or item.get("action") or item.get("trigger"),
+                    "label": raw_lbl,
+                    "action": item.get("action"),
                     "dashed": bool(item.get("dashed") or item.get("alternative")),
                     "direction": (item.get("direction") or None),
+                    "platform": item.get("platform"),
                     "edge_type": item.get("type") if item.get("type") in ("navigation", "auto_transition", "conditional", "alternative", "error") else None,
                     "outcome": item.get("outcome") if item.get("outcome") in ("positive", "negative") else None,
                     "condition": item.get("condition"),
+                    "is_automatic": bool(item.get("is_automatic")),
+                    "documentation_status": item.get("documentation_status"),
+                    "direction_resolution": item.get("direction_resolution"),
+                    "semantic_resolution_status": item.get("semantic_resolution_status"),
+                    "connector_node_id": item.get("connector_node_id") or ev.get("connector_node_id"),
+                    "source_code": item.get("source_code"),
+                    "target_code": item.get("target_code"),
                     "from_node_id": from_node if _NODE_ID_RE.match(from_node) else None,
                     "to_node_id": to_node if _NODE_ID_RE.match(to_node) else None,
                     "evidence_source": _clean_text(ev.get("evidenceSource") or item.get("evidence_source")) or None,
+                    "evidence": ev or None,
                 }
             )
 
@@ -323,10 +382,20 @@ def parse_json_dfd(obj: Any) -> dict[str, Any]:
         result["figma_node_ids"] = node_ids
     if screen_aliases:
         result["screen_aliases"] = screen_aliases
+    # Merge canonical decision / external nodes emitted by visual Figma extraction as well
+    if isinstance(obj.get("decision_nodes"), dict):
+        for k, v in obj["decision_nodes"].items():
+            decision_nodes.setdefault(str(k), str(v.get("kind") if isinstance(v, dict) else v))
+    if isinstance(obj.get("external_nodes"), dict):
+        for k, v in obj["external_nodes"].items():
+            external_nodes.setdefault(str(k), str(v.get("kind") if isinstance(v, dict) else v))
     if decision_nodes:
         result["decision_nodes"] = decision_nodes
     if external_nodes:
         result["external_nodes"] = external_nodes
+    for passthrough_key in ("source_metadata", "diagnostics", "raw_evidence", "figma_url", "figma_file_key", "figma_node_id", "extraction_version"):
+        if obj.get(passthrough_key) is not None:
+            result[passthrough_key] = obj[passthrough_key]
     return result
 
 
@@ -717,6 +786,26 @@ def extract_version(db: Session, version: DfdVersion, *, actor: str | None = Non
     db.execute(delete(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id))
     db.execute(delete(DfdScreenMapping).where(DfdScreenMapping.version_id == version.id))
     for e in result["edges"]:
+        canon_detail = {
+            "canonical": {
+                k: e.get(k)
+                for k in (
+                    "platform",
+                    "connector_node_id",
+                    "source_code",
+                    "target_code",
+                    "from_node_id",
+                    "to_node_id",
+                    "documentation_status",
+                    "direction_resolution",
+                    "semantic_resolution_status",
+                    "is_automatic",
+                    "dashed",
+                    "evidence",
+                )
+                if e.get(k) is not None
+            }
+        }
         db.add(
             DfdNavigationEdge(
                 project_id=version.project_id,
@@ -732,6 +821,7 @@ def extract_version(db: Session, version: DfdVersion, *, actor: str | None = Non
                 condition=e.get("condition"),
                 is_start=bool(e.get("is_start")),
                 status="extracted",
+                comparison_json=json.dumps(canon_detail, ensure_ascii=False, default=str),
             )
         )
     tokens = result.get("ai_tokens") or {"in": 0, "out": 0}

@@ -130,7 +130,7 @@ export function AppShell() {
   const activeProjects = projects.filter((p) => !p.counts?.archived)
 
   return (
-    <div className="min-h-screen flex bg-[var(--color-bg)] overflow-x-hidden">
+    <div className="h-dvh w-full overflow-hidden flex bg-[var(--color-bg)]">
       {mobileNavOpen && (
         <div
           className="fixed inset-0 z-30 bg-black/50 md:hidden"
@@ -142,7 +142,7 @@ export function AppShell() {
         id="primary-sidebar"
         aria-label="Primary navigation"
         className={cn(
-          'fixed inset-y-0 left-0 md:sticky md:top-0 h-screen border-r border-white/10 bg-navy-950 text-slate-100 transition-all duration-200 flex flex-col shrink-0 z-40 md:z-20',
+          'fixed inset-y-0 left-0 md:relative md:inset-y-auto h-full border-r border-white/10 bg-navy-950 text-slate-100 transition-all duration-200 flex flex-col shrink-0 z-40 md:z-20',
           collapsed ? 'md:w-[72px]' : 'md:w-[264px]',
           mobileNavOpen ? 'translate-x-0 w-[264px]' : '-translate-x-full md:translate-x-0',
         )}
@@ -276,7 +276,7 @@ export function AppShell() {
         </div>
       </aside>
 
-      <main className="flex-1 min-w-0 flex flex-col">
+      <main className="flex-1 min-w-0 h-full overflow-y-auto flex flex-col">
         <header className="h-16 border-b border-border bg-surface/90 backdrop-blur sticky top-0 z-10 flex items-center justify-between gap-4 px-4 sm:px-6 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <Button

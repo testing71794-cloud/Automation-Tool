@@ -184,6 +184,26 @@ def reextract_dfd_version_from_storage(db: Session, version: DfdVersion) -> bool
         db.delete(oe)
     db.flush()
     for e in result["edges"]:
+        canon_detail = {
+            "canonical": {
+                k: e.get(k)
+                for k in (
+                    "platform",
+                    "connector_node_id",
+                    "source_code",
+                    "target_code",
+                    "from_node_id",
+                    "to_node_id",
+                    "documentation_status",
+                    "direction_resolution",
+                    "semantic_resolution_status",
+                    "is_automatic",
+                    "dashed",
+                    "evidence",
+                )
+                if e.get(k) is not None
+            }
+        }
         db.add(
             DfdNavigationEdge(
                 project_id=version.project_id,
@@ -199,6 +219,7 @@ def reextract_dfd_version_from_storage(db: Session, version: DfdVersion) -> bool
                 condition=e.get("condition"),
                 is_start=bool(e.get("is_start")),
                 status="extracted",
+                comparison_json=_dumps(canon_detail),
             )
         )
     # Remove obsolete non-QA-confirmed duplicate alias mapping rows (preserve qa_confirmed).
@@ -656,6 +677,51 @@ def _answered_screen(db: Session, q: QAClarification) -> int | None:
     return None
 
 
+def _semantic_mismatch_reason(e: DfdNavigationEdge, canon: dict[str, Any], fe: dict[str, Any]) -> str | None:
+    """Compare full transition semantics (action type, swipe direction, platform) beyond endpoints."""
+    trig = fe.get("trigger") if isinstance(fe.get("trigger"), dict) else {}
+    payload = fe.get("payload") if isinstance(fe.get("payload"), dict) else {}
+    ttype = str(trig.get("type") or "").upper()
+    fdir = str(payload.get("swipe_direction") or trig.get("direction") or "").strip().lower()
+    if not fdir and "SWIPE_" in ttype:
+        fdir = ttype.split("SWIPE_", 1)[-1].lower()
+    if fdir not in ("left", "right", "up", "down"):
+        fdir = ""
+
+    # 1. Opposite or conflicting physical swipe direction
+    edir = str(e.direction or "").strip().lower()
+    if e.action in ("swipe", "swipe_or_tap") and edir and fdir and edir != fdir:
+        return f"Swipe direction mismatch: DFD says 'swipe {edir}' vs Figma '{fdir}'"
+
+    # 2. Action mechanism mismatch (e.g. DFD swipe vs Figma tap/click without swipe, or auto vs tap)
+    is_figma_swipe = ttype in ("DRAG", "ON_DRAG", "SWIPE", "ON_SWIPE", "SWIPE_LEFT", "SWIPE_RIGHT", "SWIPE_UP", "SWIPE_DOWN") or bool(fdir)
+    if e.action == "swipe" and ttype == "AFTER_TIMEOUT":
+        return "Action mismatch: DFD specifies swipe gesture vs Figma AFTER_TIMEOUT"
+    if e.action == "auto" and is_figma_swipe:
+        return "Action mismatch: DFD specifies auto-advance vs Figma swipe gesture"
+
+    # 3. Platform branch mismatch
+    e_plat = str(canon.get("platform") or "").strip().lower()
+    f_plat = str(payload.get("platform") or "").strip().lower()
+    if e_plat in ("android", "ios") and f_plat in ("android", "ios") and e_plat != f_plat:
+        return f"Platform mismatch: DFD says '{e_plat}' vs Figma '{f_plat}'"
+
+    return None
+
+
+def _fe_matches_edge(e: DfdNavigationEdge, canon: dict[str, Any], fe: dict[str, Any]) -> bool:
+    """True if existing flow matches (src, dst) AND non-conflicting action semantics."""
+    if _semantic_mismatch_reason(e, canon, fe) is not None:
+        return False
+    trig = fe.get("trigger") if isinstance(fe.get("trigger"), dict) else {}
+    if e.label and (trig.get("label") or trig.get("name")):
+        return label_matches_trigger(e.label, trig) or (
+            str(canon.get("platform") or "") == str((fe.get("payload") or {}).get("platform") or "")
+            and not _semantic_mismatch_reason(e, canon, fe)
+        )
+    return True
+
+
 def compare_version(db: Session, version: DfdVersion, *, create_questions: bool = True) -> dict[str, Any]:
     project_id = version.project_id
     screens = _screens(db, project_id)
@@ -670,12 +736,20 @@ def compare_version(db: Session, version: DfdVersion, *, create_questions: bool 
     edges = list(db.scalars(select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id).order_by(DfdNavigationEdge.seq)).all())
     resolve = edge_endpoint_resolver(db, version)
     for e in edges:
+        prev_detail = _loads(e.comparison_json, {})
+        canon = prev_detail.get("canonical") if isinstance(prev_detail.get("canonical"), dict) else {}
         sm, tm = resolve(e)
-        detail: dict[str, Any] = {"source_mapping": sm.status if sm else None, "target_mapping": tm.status if tm else None,
-                                  **_endpoint_detail(sm, tm)}
+        detail: dict[str, Any] = {
+            "source_mapping": sm.status if sm else None,
+            "target_mapping": tm.status if tm else None,
+            **_endpoint_detail(sm, tm),
+        }
+        if canon:
+            detail["canonical"] = canon
         corrections = (resolve.provenance.get(int(e.seq)) or {}).get("node_id_corrections") if e.seq is not None else None
         if corrections:
             detail["node_id_corrections"] = corrections
+        sem_status = str(canon.get("semantic_resolution_status") or "resolved")
         if e.is_start:
             if tm is None or tm.status not in ("confirmed", "suggested"):
                 result = "unmapped"
@@ -685,21 +759,48 @@ def compare_version(db: Session, version: DfdVersion, *, create_questions: bool 
             else:
                 result = "match" if figma_start == tm.screen_id else "conflict"
                 detail["figma_start_screen_id"] = figma_start
+        elif sem_status in ("unresolved_direction", "unresolved_label"):
+            result = "unresolved_qa"
+            detail["unresolved_reason"] = sem_status
         elif not sm or not tm or sm.status not in ("confirmed", "suggested") or tm.status not in ("confirmed", "suggested"):
             result = "unmapped"
         else:
             src, dst = sm.screen_id, tm.screen_id
             dfd_pairs.add((src, dst))
             pair = pair_index.get((src, dst)) or []
-            own = [m for m in pair if m["evidence"] == "approved_dfd" and m["payload"].get("dfd_document_id") == version.document_id]
-            matches = [m for m in pair if m not in own]
-            if not matches and own:
+            own = [
+                m for m in pair
+                if m["evidence"] == "approved_dfd"
+                and m["payload"].get("dfd_document_id") == version.document_id
+                and (not e.label or (m["payload"].get("dfd_label") or "") == (e.label or ""))
+            ]
+            other = [m for m in pair if m["evidence"] != "approved_dfd"]
+            semantic_conflicts = []
+            semantic_matches = []
+            for m in other:
+                reason = _semantic_mismatch_reason(e, canon, m)
+                if reason:
+                    semantic_conflicts.append((m, reason))
+                elif _fe_matches_edge(e, canon, m):
+                    semantic_matches.append(m)
+            if semantic_conflicts and not semantic_matches:
+                fe, reason = semantic_conflicts[0]
+                result = "conflict"
+                detail["figma_flow_id"] = fe["id"]
+                detail["figma_destination_screen_id"] = fe["to"]
+                detail["semantic_conflict_reason"] = reason
+                conflicts.append({"edge": e, "figma": fe, "src": src, "dfd_dst": dst, "reason": reason})
+            elif not semantic_matches and own:
+                # Re-verify own flow against current canonical direction/action so fixed DFD edges flag/update stale own rows
+                own_reason = _semantic_mismatch_reason(e, canon, own[0])
+                if own_reason:
+                    detail["stale_own_flow_reason"] = own_reason
                 result = "dfd_only"
                 detail["applied_flow_id"] = own[0]["id"]
-            elif matches:
+            elif semantic_matches:
                 result = "match"
-                detail["figma_flow_ids"] = [m["id"] for m in matches]
-                detail["figma_evidence"] = sorted({str(m["evidence"]) for m in matches})
+                detail["figma_flow_ids"] = [m["id"] for m in semantic_matches]
+                detail["figma_evidence"] = sorted({str(m["evidence"]) for m in semantic_matches})
             elif src == dst and e.outcome == "negative":
                 result = "kb_rule_consistent"
                 detail["kb_rule"] = "NAV-ERROR-STAY-001"
@@ -1023,12 +1124,12 @@ def _ensure_dfd_questions(
 # ---------------------------------------------------------------------------
 
 
-def _edge_flow_key(doc_id: int, src: Screen, dst: Screen, label: str | None) -> str:
-    h = hashlib.sha1(f"{src.id}|{dst.id}|{label or ''}".encode("utf-8")).hexdigest()[:10]
+def _edge_flow_key(doc_id: int, src: Screen, dst: Screen, label: str | None, *, platform: str | None = None, action: str | None = None) -> str:
+    h = hashlib.sha1(f"{src.id}|{dst.id}|{label or ''}|{action or ''}|{platform or ''}".encode("utf-8")).hexdigest()[:10]
     return f"dfd.d{doc_id}.{src.screen_code}->{dst.screen_code}.{h}"[:240]
 
 
-def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp: datetime) -> tuple[dict[str, int], set[str]]:
+def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp: datetime) -> tuple[dict[str, int], set[str], set[tuple[int, int]]]:
     """Turn the version's mapped edges into nav flows (Figma match → confirm, DFD-only → approved_dfd edge)."""
     from app.services.nav_flows import _upsert_flow, clarify_nav_flow
 
@@ -1037,16 +1138,22 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
     doc = db.get(DfdDocument, version.document_id)
     summary = {"applied_new": 0, "filled_unresolved": 0, "confirmed_figma": 0, "same_screen_error": 0,
                "pending_mapping": 0, "conflicts_pending": 0, "start_edges": 0, "kept_figma": 0, "already_applied": 0,
-               "inferred_pending": 0}
+               "inferred_pending": 0, "unresolved_pending": 0}
     applied_keys: set[str] = set()
     applied_pairs: set[tuple[int, int]] = set()
     resolve = edge_endpoint_resolver(db, version)
     for e in db.scalars(select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id).order_by(DfdNavigationEdge.seq)).all():
         sm, tm = resolve(e)
         detail = _loads(e.comparison_json, {})
+        canon = detail.get("canonical") if isinstance(detail.get("canonical"), dict) else {}
         if e.is_start:
             e.status = "approved" if tm is not None and tm.status == "confirmed" else "pending_mapping"
             summary["start_edges" if e.status == "approved" else "pending_mapping"] += 1
+            continue
+        sem_status = str(canon.get("semantic_resolution_status") or "resolved")
+        if sem_status in ("unresolved_direction", "unresolved_label") or e.action == "unresolved":
+            e.status = "pending_qa"
+            summary["unresolved_pending"] += 1
             continue
         if not (sm and tm and sm.status == "confirmed" and tm.status == "confirmed"):
             e.status = "pending_mapping"
@@ -1058,8 +1165,20 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
             e.status = "pending_mapping"
             summary["pending_mapping"] += 1
             continue
-        dfd_meta = {"dfd_document_id": doc.id, "dfd_version_id": version.id, "dfd_edge_id": e.id, "dfd_label": e.label,
-                    "dfd_edge_type": e.edge_type, "dfd_outcome": e.outcome, "dfd_action": e.action, "dfd_condition": e.condition}
+        dfd_meta = {
+            "dfd_document_id": doc.id,
+            "dfd_version_id": version.id,
+            "dfd_edge_id": e.id,
+            "dfd_label": e.label,
+            "dfd_edge_type": e.edge_type,
+            "dfd_outcome": e.outcome,
+            "dfd_action": e.action,
+            "dfd_condition": e.condition,
+            "platform": canon.get("platform"),
+            "connector_node_id": canon.get("connector_node_id"),
+            "documentation_status": canon.get("documentation_status"),
+            "direction_resolution": canon.get("direction_resolution"),
+        }
         swipe = e.action in ("swipe", "swipe_or_tap") and e.direction
         expected_trigger: dict[str, Any] = {
             "type": "SWIPE" if swipe else ("AFTER_TIMEOUT" if e.action == "auto" else ("ON_CLICK" if e.action == "tap" else "DFD_ACTION")),
@@ -1068,7 +1187,13 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
         }
         if swipe:
             expected_trigger["direction"] = e.direction
-        if e.edge_type == "alternative" and e.comparison != "match":
+        fill_id = detail.get("fills_unresolved_flow_id")
+        if (
+            e.edge_type == "alternative"
+            and e.comparison != "match"
+            and not fill_id
+            and not (e.action == "input" and e.outcome == "positive")
+        ):
             e.status = "pending_qa"
             summary["inferred_pending"] += 1
             continue
@@ -1103,6 +1228,8 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
             ap.update(dfd_meta)
             if swipe:
                 ap["swipe_direction"] = e.direction
+            else:
+                ap["swipe_direction"] = None
             applied.steps_json = _dumps(ap)
             e.nav_flow_id = applied.id
             e.status = "approved"
@@ -1110,7 +1237,6 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
             applied_pairs.add((src.id, dst.id))
             summary["already_applied"] += 1
             continue
-        fill_id = detail.get("fills_unresolved_flow_id")
         if fill_id and e.comparison == "dfd_only":
             edge = clarify_nav_flow(
                 db, project_id, int(fill_id), to_screen_id=dst.id, from_screen_id=src.id,
@@ -1124,7 +1250,7 @@ def _apply_version_edges(db: Session, version: DfdVersion, *, actor: str, stamp:
             applied_pairs.add((src.id, dst.id))
             summary["filled_unresolved"] += 1
             continue
-        key = _edge_flow_key(doc.id, src, dst, e.label)
+        key = _edge_flow_key(doc.id, src, dst, e.label, platform=canon.get("platform"), action=e.action)
         payload = {
             "kind": "resolved_edge",
             "evidence": "approved_dfd",
@@ -1205,24 +1331,26 @@ def approve_version(db: Session, version: DfdVersion, *, actor: str, accept_sugg
     doc = db.get(DfdDocument, version.document_id)
     stamp = _utcnow()
     summary, applied_keys, applied_pairs = _apply_version_edges(db, version, actor=actor, stamp=stamp)
-    # Older approved versions of this document: supersede DFD-only edges only when replaced by an active edge for the same pair.
+    # Older versions of this document (approved OR previously superseded whose edges may remain):
+    # supersede ALL stale DFD-only edges no longer in applied_keys so reversed/bogus edges never linger.
     superseded = 0
     for old in db.scalars(
         select(DfdVersion).where(DfdVersion.document_id == doc.id, DfdVersion.id != version.id, DfdVersion.approval_status == "approved")
     ).all():
         old.approval_status = "superseded"
-        for f in _flow_rows(db, project_id):
-            p = _loads(f.steps_json, {})
-            if (
-                p.get("dfd_version_id") == old.id
-                and p.get("evidence") == "approved_dfd"
-                and f.flow_key not in applied_keys
-                and (f.from_screen_id, f.to_screen_id) in applied_pairs
-                and not p.get("superseded_by")
-            ):
-                p["superseded_by"] = f"dfd:v{version.version_no}"
-                f.steps_json = _dumps(p)
-                superseded += 1
+    for f in _flow_rows(db, project_id):
+        p = _loads(f.steps_json, {})
+        if (
+            p.get("evidence") == "approved_dfd"
+            and p.get("dfd_version_id") not in (None, version.id)
+            and f.flow_key not in applied_keys
+            and not p.get("superseded_by")
+        ):
+            p.pop("restored_from_superseded_by", None)
+            p.pop("restored_by_qa_id", None)
+            p["superseded_by"] = f"dfd:v{version.version_no}"
+            f.steps_json = _dumps(p)
+            superseded += 1
     version.approval_status = "approved"
     version.approved_by = actor
     version.approved_at = stamp
@@ -1258,15 +1386,162 @@ def approved_version(db: Session, project_id: int) -> DfdVersion | None:
 # ---------------------------------------------------------------------------
 
 
-def serialize_edge(e: DfdNavigationEdge, screens: dict[int, Screen]) -> dict[str, Any]:
+def _action_locator_index(db: Session, project_id: int) -> dict[int, list[dict[str, Any]]]:
+    """Load active Main-Flows Figma/developer locators grouped by owning screen_id (never DFD diagram IDs)."""
+    from app.models import Element, Locator
+
+    elem_names: dict[tuple[int, str], str] = {}
+    for sid, ekey, ename in db.execute(
+        select(Element.screen_id, Element.element_key, Element.name).where(Element.project_id == project_id)
+    ).all():
+        if sid is not None and ekey and ename:
+            elem_names[(int(sid), str(ekey))] = str(ename)
+
+    rows = db.execute(
+        select(
+            Locator.screen_id,
+            Locator.element_key,
+            Locator.figma_element_name,
+            Locator.platform,
+            Locator.strategy,
+            Locator.value,
+            Locator.provenance_status,
+            Locator.verification_status,
+            Locator.screen_removed,
+        ).where(Locator.project_id == project_id)
+    ).all()
+    by_screen: dict[int, list[dict[str, Any]]] = {}
+    for sid, ekey, fname, plat, strat, val, prov, vstatus, removed in rows:
+        if sid is None or not val or removed or str(vstatus or "").lower() in ("stale", "invalid", "replaced"):
+            continue
+        ename = fname or elem_names.get((int(sid), str(ekey or ""))) or str(ekey or "")
+        by_screen.setdefault(int(sid), []).append(
+            {
+                "element_name": ename,
+                "element_key": str(ekey or ""),
+                "platform": plat,
+                "strategy": strat,
+                "value": val,
+                "provenance_status": prov,
+                "tokens": _tokens(ename) | _tokens(ekey) | _tokens(val),
+            }
+        )
+    return by_screen
+
+
+_STATIC_KEY_SUFFIXES = (
+    "_screen",
+    "_page",
+    "_root",
+    "_container",
+    "_nav_bar",
+    "_title",
+    "_description",
+    "_message",
+    "_hint",
+    "_indicator",
+    "_progression",
+)
+
+
+def _match_action_locator(
+    e: DfdNavigationEdge,
+    canon: dict[str, Any],
+    loc_index: dict[int, list[dict[str, Any]]],
+) -> dict[str, Any] | None:
+    if not e.source_screen_id or e.action in ("auto", "unresolved", "conditional", "swipe"):
+        return None
+    cands = loc_index.get(int(e.source_screen_id)) or []
+    if not cands:
+        return None
+    lbl_low = re.sub(r"\s+", " ", str(e.label or "").strip()).lower()
+    if not lbl_low:
+        return None
+    edge_toks = _tokens(e.label)
+    if not edge_toks:
+        return None
+    e_plat = str(canon.get("platform") or "").lower()
+    best = None
+    best_score = 0
+    for loc in cands:
+        if e_plat in ("android", "ios") and loc["platform"] != e_plat:
+            continue
+        ek = loc["element_key"].lower()
+        if ek.endswith(_STATIC_KEY_SUFFIXES) or "_label_" in ek:
+            continue
+        if e.action == "input" and "_btn_" in ek:
+            continue
+        blob = f"{ek} {loc['value'].lower()} {loc['element_name'].lower()}"
+        score = len(edge_toks & loc["tokens"])
+        if "get started" in lbl_low and "get_started" in blob:
+            score = max(score, 4)
+        if ("already have an account" in lbl_low or ("account" in edge_toks and "login" in blob)) and ("link" in blob or "open_login" in blob):
+            score = max(score, 4)
+        if ("don't have an account" in lbl_low or "dont have an account" in lbl_low) and ("open_signup" in blob or "signup" in blob and "link" in blob):
+            score = max(score, 4)
+        if ("with email" in lbl_low or "open email" in lbl_low) and ("open_email_form" in blob or "continue_email" in blob):
+            score = max(score, 4)
+        if ("later" in edge_toks or "without logging" in lbl_low) and ("btn_skip" in blob or "continue_without" in blob):
+            score = max(score, 4)
+        if ("show" in edge_toks or "hide" in edge_toks or "toggle" in edge_toks) and "password" in edge_toks and "toggle_password" in blob:
+            score = max(score, 4)
+        if e.action == "back" and ("btn_back" in blob or "_back" in ek):
+            score = max(score, 4)
+        if "forgot" in edge_toks and "password" in edge_toks and "forgot_password" in blob:
+            score = max(score, 4)
+        if "recovery" in edge_toks and "send" in edge_toks and "btn_send_email" in blob:
+            score = max(score, 4)
+        if e.action == "input" and "_input_" in ek:
+            if "email" in edge_toks and "email" in ek:
+                score = max(score, 4)
+            elif "password" in edge_toks and "password" in ek:
+                score = max(score, 4)
+            elif "form" in edge_toks or "fields" in edge_toks:
+                score = max(score, 3)
+        if "succeeds" in edge_toks or "failure" in edge_toks or "retry" in edge_toks or "invalid" in edge_toks:
+            if "btn_submit" in blob and "failure" in edge_toks:
+                score = max(score, 3)
+            elif score < 2:
+                continue
+        if score >= 2 and score > best_score:
+            best_score = score
+            best = {
+                "platform": loc["platform"],
+                "strategy": loc["strategy"],
+                "value": loc["value"],
+                "element_name": loc["element_name"],
+                "provenance_status": loc["provenance_status"],
+            }
+    return best
+
+
+def serialize_edge(
+    e: DfdNavigationEdge,
+    screens: dict[int, Screen],
+    *,
+    loc_index: dict[int, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    comp_detail = _loads(e.comparison_json, {})
+    canon = comp_detail.get("canonical") if isinstance(comp_detail.get("canonical"), dict) else {}
+    act_loc = _match_action_locator(e, canon, loc_index) if loc_index is not None else None
     return {
         "id": e.id, "seq": e.seq, "source_name": e.source_name, "target_name": e.target_name,
         "source_screen_id": e.source_screen_id, "target_screen_id": e.target_screen_id,
         "source_screen": screens[e.source_screen_id].name if e.source_screen_id in screens else None,
         "target_screen": screens[e.target_screen_id].name if e.target_screen_id in screens else None,
+        "source_code": canon.get("source_code"),
+        "target_code": canon.get("target_code"),
         "action": e.action, "direction": e.direction, "label": e.label, "edge_type": e.edge_type,
         "outcome": e.outcome, "condition": e.condition, "is_start": e.is_start, "status": e.status,
-        "comparison": e.comparison, "comparison_detail": _loads(e.comparison_json, {}), "nav_flow_id": e.nav_flow_id,
+        "platform": canon.get("platform") or "unknown",
+        "connector_node_id": canon.get("connector_node_id"),
+        "documentation_status": canon.get("documentation_status") or ("inferred" if e.edge_type == "alternative" else "documented"),
+        "direction_resolution": canon.get("direction_resolution"),
+        "semantic_resolution_status": canon.get("semantic_resolution_status") or ("unresolved_label" if e.action == "unresolved" else "resolved"),
+        "is_automatic": bool(canon.get("is_automatic") or e.action == "auto"),
+        "evidence": canon.get("evidence"),
+        "action_locator": act_loc,
+        "comparison": e.comparison, "comparison_detail": comp_detail, "nav_flow_id": e.nav_flow_id,
     }
 
 
@@ -1284,6 +1559,7 @@ def version_detail(db: Session, version: DfdVersion, *, filters: dict[str, str |
     from app.services.dfd_storage import serialize_version
 
     screens = _screens(db, version.project_id)
+    loc_index = _action_locator_index(db, version.project_id)
     stmt = select(DfdNavigationEdge).where(DfdNavigationEdge.version_id == version.id)
     f = filters or {}
     if f.get("edge_type"):
@@ -1297,9 +1573,19 @@ def version_detail(db: Session, version: DfdVersion, *, filters: dict[str, str |
         needle = str(f["screen"]).lower()
         edges = [e for e in edges if needle in e.source_name.lower() or needle in e.target_name.lower()]
     maps = list(db.scalars(select(DfdScreenMapping).where(DfdScreenMapping.version_id == version.id).order_by(DfdScreenMapping.id)).all())
+    serialized_edges = [serialize_edge(e, screens, loc_index=loc_index) for e in edges]
+    unresolved_exec = [
+        e for e in serialized_edges
+        if not e["is_start"] and e.get("semantic_resolution_status") in ("unresolved_direction", "unresolved_label")
+    ]
+    extraction = _loads(version.extraction_json, {})
     return {
         "version": serialize_version(version, include_extraction=True),
-        "edges": [serialize_edge(e, screens) for e in edges],
+        "diagnostics": extraction.get("diagnostics") or {},
+        "source_metadata": extraction.get("source_metadata") or {},
+        "raw_evidence": extraction.get("raw_evidence") or {},
+        "unresolved_executable_count": len(unresolved_exec),
+        "edges": serialized_edges,
         "mappings": [serialize_mapping(m, screens) for m in maps],
         "figma_screens": [{"id": s.id, "name": s.name, "screen_code": s.screen_code, "figma_node_id": s.figma_node_id} for s in sorted(screens.values(), key=lambda s: s.id)],
     }

@@ -2245,9 +2245,32 @@ def generate_candidates(
     from app.services.generation_evidence import enforce_candidate_evidence
     for candidate in candidates:
         enforce_candidate_evidence(candidate)
+
+    # Drop candidates whose primary inventory anchor is already satisfied by an active case.
+    covered_inv = existing_categories
+    deduped: list[dict[str, Any]] = []
+    skipped_dup_inventory = 0
+    for cand in candidates:
+        primary = cand.get("inventory_item_id")
+        if primary and str(primary) in covered_inv:
+            skipped_dup_inventory += 1
+            proposed_ids.discard(str(cand.get("case_id") or ""))
+            continue
+        extra_ids = [str(x) for x in (cand.get("inventory_item_ids") or []) if x]
+        if extra_ids and all(x in covered_inv for x in extra_ids):
+            skipped_dup_inventory += 1
+            proposed_ids.discard(str(cand.get("case_id") or ""))
+            continue
+        deduped.append(cand)
+    candidates = deduped
+
     coverage_report = build_coverage_report(inventory, candidates, duplicate_titles=duplicate_titles)
+    active_existing = sum(
+        1 for r in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all() if is_active_case(r)
+    )
     return {
         "existing_case_count": existing_count,
+        "existing_active_case_count": active_existing,
         "candidates": candidates,
         "candidate_count": len(candidates),
         "skipped_existing_title": skipped_title,
@@ -2255,6 +2278,7 @@ def generate_candidates(
         "skipped_decorative_only": skipped_decorative,
         "skipped_no_elements": skipped_empty,
         "skipped_gaps_already_covered": skipped_gap,
+        "skipped_duplicate_inventory": skipped_dup_inventory,
         "coverage_inventory": inventory,
         "coverage_report": coverage_report,
         "message": (
@@ -2356,6 +2380,15 @@ def insert_candidates(
     nav_path_result: dict[str, Any] | None = None
     if inserted_ids:
         db.commit()
+        from app.services.test_case_incremental import (
+            compute_generation_source_fingerprint,
+            store_generation_source_fingerprint,
+        )
+
+        store_generation_source_fingerprint(
+            db, project_id, compute_generation_source_fingerprint(db, project_id)
+        )
+        db.commit()
         from app.services.navigation_completeness import apply_nav_path_rule
 
         nav_path_result = apply_nav_path_rule(
@@ -2438,16 +2471,25 @@ def generate_test_cases(
         result["message"] = str(built.get("message") or "Test case generation blocked: invalid screen inventory.")
         return result
 
+    from app.services.test_case_incremental import build_generation_preview
+
+    result["generation_preview"] = build_generation_preview(db, project_id, built)
+
     if dry_run:
+        prev = result["generation_preview"]
         result["message"] = (
-            f"Dry-run preview: {built['candidate_count']} candidate(s); "
-            f"existing cases unchanged ({built['existing_case_count']})"
+            f"Dry-run preview: {built['candidate_count']} new candidate(s); "
+            f"{prev.get('existing_active', built['existing_case_count'])} active / "
+            f"{prev.get('existing_total', built['existing_case_count'])} total existing; "
+            f"{prev.get('duplicate_candidates_excluded', 0)} duplicate(s) excluded"
             f"{skip_note}"
         )
         return result
 
     insert_info = insert_candidates(db, project_id, built["candidates"])
     result.update(insert_info)
+    built_after = {**built, "candidate_count": 0, "candidates": []}
+    result["generation_preview"] = build_generation_preview(db, project_id, built_after)
     # Re-count after insert for confirmation.
     result["existing_case_count"] = (
         db.scalar(select(func.count()).select_from(TestCase).where(TestCase.project_id == project_id))
@@ -2489,6 +2531,7 @@ def approve_test_cases(
     from app.services.navigation_completeness import (
         STATUS_BLOCKED,
         STATUS_INCOMPLETE,
+        STATUS_NOT_APPLICABLE,
         blocked_reasons,
         build_nav_path_context,
         ensure_gap_clarifications,
@@ -2638,6 +2681,8 @@ def approve_test_cases(
                 })
                 continue
             v = validate_case(nav_ctx, row)
+            if v["status"] == STATUS_NOT_APPLICABLE:
+                continue
             if v["status"] == STATUS_INCOMPLETE or (v["status"] == STATUS_BLOCKED and not admin_override_nav_path):
                 if v["status"] == STATUS_BLOCKED:
                     created_questions += len(ensure_gap_clarifications(db, nav_ctx, v, row))

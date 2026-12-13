@@ -166,10 +166,16 @@ def _run_ai_action(m: Any, action: str, payload: dict[str, Any], project: Projec
     try:
         if action == "review_test_cases":
             sid = payload.get("screen_id")
-            res = m.review_test_cases(db, project.id, screen_id=int(sid) if sid else None, actor=user.email)
+            raw_cids = payload.get("case_ids")
+            cids = [str(c) for c in raw_cids] if isinstance(raw_cids, list) and raw_cids else None
+            plat = str(payload.get("platform") or "android")
+            res = m.review_test_cases(db, project.id, screen_id=int(sid) if sid else None, case_ids=cids, platform=plat, actor=user.email)
         elif action == "improve_test_cases":
             sid = payload.get("screen_id")
-            res = m.improve_test_cases(db, project.id, screen_id=int(sid) if sid else None, actor=user.email)
+            raw_cids = payload.get("case_ids")
+            cids = [str(c) for c in raw_cids] if isinstance(raw_cids, list) and raw_cids else None
+            plat = str(payload.get("platform") or "android")
+            res = m.improve_test_cases(db, project.id, screen_id=int(sid) if sid else None, case_ids=cids, platform=plat, actor=user.email)
         elif action == "fix_coverage_gaps":
             sid = payload.get("screen_id")
             res = m.fix_coverage_gaps(

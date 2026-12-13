@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from app.models import (
     AiRequest,
     AiSuggestion,
+    DfdVersion,
     Element,
     Execution,
     ExecutionResult,
@@ -80,16 +81,27 @@ def figma_locator_values(db: Session, project_id: int) -> list[str]:
     return [v for v in db.scalars(select(Locator.value).where(Locator.project_id == project_id)).all() if v]
 
 
-def _store_suggestions(
+def _store_suggestions_with_history(
     db: Session, project_id: int, module: str, outcome: AiOutcome, items: list[dict[str, Any]], evidence: dict[str, Any]
-) -> list[AiSuggestion]:
+) -> tuple[list[AiSuggestion], list[AiSuggestion]]:
+    """Persist new suggestions and return (actionable_pending_rows, previously_decided_rows)."""
     rows: list[AiSuggestion] = []
-    existing = set(db.scalars(select(AiSuggestion.cache_key).where(AiSuggestion.project_id == project_id)).all())
+    decided: list[AiSuggestion] = []
+    existing_by_key = {
+        s.cache_key: s
+        for s in db.scalars(select(AiSuggestion).where(AiSuggestion.project_id == project_id)).all()
+        if s.cache_key
+    }
+    created_any = False
     for item in items:
         key = _hash({"module": module, "kind": item["kind"], "payload": item["payload"]})
-        if key in existing:
+        prior = existing_by_key.get(key)
+        if prior is not None:
+            if prior.status == "pending":
+                rows.append(prior)
+            else:
+                decided.append(prior)
             continue
-        existing.add(key)
         row = AiSuggestion(
             project_id=project_id, clarification_id=None, module=module, kind=item["kind"],
             target_type=item.get("target_type"), target_ref=(item.get("target_ref") or None),
@@ -99,8 +111,18 @@ def _store_suggestions(
             tokens_in=0, tokens_out=0, ai_request_id=outcome.request_id,
         )
         db.add(row)
+        existing_by_key[key] = row
         rows.append(row)
-    db.commit()
+        created_any = True
+    if created_any:
+        db.commit()
+    return rows, decided
+
+
+def _store_suggestions(
+    db: Session, project_id: int, module: str, outcome: AiOutcome, items: list[dict[str, Any]], evidence: dict[str, Any]
+) -> list[AiSuggestion]:
+    rows, _ = _store_suggestions_with_history(db, project_id, module, outcome, items, evidence)
     return rows
 
 
@@ -155,16 +177,116 @@ def case_kind(tc: TestCase) -> str:
     return "functional"
 
 
-def deterministic_case_review(db: Session, project_id: int, screen_id: int | None = None, *, platform: str = "android") -> dict[str, Any]:
+def _evidence_versions(
+    db: Session,
+    project_id: int,
+    cases: list[TestCase],
+    screens: dict[int, Screen],
+    platform: str,
+) -> dict[str, str]:
+    from app.services.ai.service import RULES_CACHE_VERSION
+
+    case_sig = _hash([
+        (
+            c.id,
+            c.case_id,
+            c.screen_id,
+            c.test_type,
+            c.approval_status,
+            c.automation_readiness,
+            c.updated_at.isoformat() if c.updated_at else "",
+            c.steps or "",
+            c.expected_result or "",
+        )
+        for c in cases
+    ])
+    screen_sig = _hash([(sid, s.name, s.figma_node_id, s.updated_at.isoformat() if s.updated_at else "") for sid, s in sorted(screens.items())])
+    loc_rows = db.execute(
+        select(
+            Locator.id,
+            Locator.screen_id,
+            Locator.element_key,
+            Locator.platform,
+            Locator.strategy,
+            Locator.value,
+            Locator.verification_status,
+            Locator.provenance_status,
+            Locator.source,
+        )
+        .where(Locator.project_id == project_id)
+        .order_by(Locator.id)
+    ).all()
+    excl_rows = db.execute(
+        select(Element.id, Element.screen_id, Element.excluded_from_ui)
+        .where(Element.project_id == project_id, Element.excluded_from_ui.is_(True))
+        .order_by(Element.id)
+    ).all()
+    dfd_rows = db.execute(
+        select(DfdVersion.id, DfdVersion.approval_status, DfdVersion.sha256)
+        .where(DfdVersion.project_id == project_id)
+        .order_by(DfdVersion.id)
+    ).all()
+    return {
+        "rules": RULES_CACHE_VERSION,
+        "platform": platform,
+        "cases": case_sig,
+        "screens": screen_sig,
+        "locators": _hash([tuple(r) for r in loc_rows]),
+        "exclusions": _hash([tuple(r) for r in excl_rows]),
+        "dfd": _hash([tuple(r) for r in dfd_rows]),
+    }
+
+
+def _sanitize_ai_finding(f: dict[str, Any]) -> dict[str, Any]:
+    """Enforce deterministic NAV-PATH-001 and UI-LOC-001 guards on AI finding/improvement suggestions."""
+    cleaned = dict(f or {})
+    steps = cleaned.get("improved_steps")
+    if isinstance(steps, list):
+        filtered_steps: list[str] = []
+        for s in steps:
+            txt = str(s or "").strip()
+            if not txt:
+                continue
+            if re.search(r"^\s*\d*\.?\s*wait for and verify\s+'[^']+'\s+is displayed", txt, re.IGNORECASE):
+                continue
+            if "[SoftAssert/Manual]" in txt or "locator missing in Figma" in txt:
+                continue
+            filtered_steps.append(txt)
+        cleaned["improved_steps"] = filtered_steps
+    exp = str(cleaned.get("improved_expected") or "")
+    if "Navigation path (NAV-PATH-001):" in exp and "\n\nTest results:\n" in exp:
+        cleaned["improved_expected"] = exp.split("\n\nTest results:\n", 1)[1].strip()
+    elif exp.startswith("Navigation path (NAV-PATH-001):"):
+        cleaned["improved_expected"] = ""
+    return cleaned
+
+
+def deterministic_case_review(
+    db: Session,
+    project_id: int,
+    screen_id: int | None = None,
+    *,
+    case_ids: list[str] | None = None,
+    platform: str = "android",
+) -> dict[str, Any]:
     from app.services.navigation_completeness import build_nav_path_context, validate_case
     from app.services.test_case_sequence import build_sequence_context, element_coverage_breakdown
 
-    screens = {s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()}
-    if screen_id and screen_id not in screens:
+    all_screens = {s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()}
+    if screen_id and screen_id not in all_screens:
         raise LookupError("Screen not found in this project")
+    screens = {
+        sid: s
+        for sid, s in all_screens.items()
+        if s.removed_at is None or (screen_id is not None and sid == screen_id)
+    }
     stmt = select(TestCase).where(TestCase.project_id == project_id)
     if screen_id:
         stmt = stmt.where(TestCase.screen_id == screen_id)
+    if case_ids:
+        clean_ids = [str(cid).strip() for cid in case_ids if str(cid).strip()]
+        if clean_ids:
+            stmt = stmt.where(TestCase.case_id.in_(clean_ids))
     cases = list(db.scalars(stmt.order_by(TestCase.id)).all())
     by_screen: dict[int | None, list[TestCase]] = defaultdict(list)
     for c in cases:
@@ -173,7 +295,13 @@ def deterministic_case_review(db: Session, project_id: int, screen_id: int | Non
     nav_ctx = build_nav_path_context(db, project_id, platform=platform)
     findings: list[dict[str, Any]] = []
     coverage: list[dict[str, Any]] = []
-    target_screens = [screen_id] if screen_id else list(screens)
+    if screen_id:
+        target_screens = [screen_id]
+    elif case_ids:
+        target_screens = [c.screen_id for c in cases if c.screen_id in screens]
+        target_screens = list(dict.fromkeys(target_screens))
+    else:
+        target_screens = list(screens)
     for sid in target_screens:
         rows = by_screen.get(sid, [])
         kinds = Counter(case_kind(c) for c in rows)
@@ -187,19 +315,19 @@ def deterministic_case_review(db: Session, project_id: int, screen_id: int | Non
             "eligible_ui_elements": eligible_cnt, "excluded_ui_elements": int(bd["excluded_count"]),
             **{k: kinds.get(k, 0) for k in ("positive", "negative", "boundary", "functional", "ui")},
         })
-        if kinds.get("ui", 0) == 0 and eligible_cnt > 0:
-            findings.append({"issue_type": "missing_ui", "screen": name, "description": f"Missing consolidated UI verification case for {name} ({eligible_cnt} locator-supported element(s))."})
+        if not case_ids and kinds.get("ui", 0) == 0 and eligible_cnt > 0:
+            findings.append({"issue_type": "missing_ui", "severity": "medium", "screen": name, "description": f"Missing consolidated UI verification case for {name} ({eligible_cnt} locator-supported element(s))."})
         elif kinds["ui"] > 1:
-            findings.append({"issue_type": "duplicate", "screen": name, "description": f"{kinds['ui']} UI cases for {name}; expected one comprehensive UI case per screen state."})
-        if rows and kinds.get("negative", 0) == 0:
+            findings.append({"issue_type": "duplicate", "severity": "medium", "screen": name, "description": f"{kinds['ui']} UI cases for {name}; expected one comprehensive UI case per screen state."})
+        if not case_ids and rows and kinds.get("negative", 0) == 0:
             has_inputs = any((el.type or "").lower() in {"input", "textfield", "text_field", "edittext"} for el in seq_ctx.get("elements_by_screen", {}).get(sid, []) if not getattr(el, "excluded_from_ui", False))
             if has_inputs:
-                findings.append({"issue_type": "missing_negative", "screen": name, "description": f"No negative validation case for interactive inputs on {name}."})
+                findings.append({"issue_type": "missing_negative", "severity": "medium", "screen": name, "description": f"No negative validation case for interactive inputs on {name}."})
         seen: dict[str, str] = {}
         for c in rows:
             norm = re.sub(r"\W+", " ", (c.title or "").lower()).strip()
             if norm and norm in seen:
-                findings.append({"issue_type": "duplicate", "case_id": c.case_id, "screen": name,
+                findings.append({"issue_type": "duplicate", "severity": "medium", "case_id": c.case_id, "screen": name,
                                  "description": f"{c.case_id} duplicates the title of {seen[norm]}."})
             elif norm:
                 seen[norm] = c.case_id
@@ -209,29 +337,38 @@ def deterministic_case_review(db: Session, project_id: int, screen_id: int | Non
             v = validate_case(nav_ctx, c)
             nav_status[v["status"]] += 1
             if v["status"] != "complete":
-                findings.append({"issue_type": "nav_path", "case_id": c.case_id,
+                findings.append({"issue_type": "nav_path", "severity": "high", "case_id": c.case_id,
                                  "description": f"NAV-PATH-001 {v['status']}: missing {v.get('missing') or v.get('blocking_gaps')}"[:500]})
             if re.search(r"wait for and verify\s+'[^']+'\s+is displayed", c.steps or "", re.IGNORECASE):
-                findings.append({"issue_type": "legacy_nav_assertion", "case_id": c.case_id,
+                findings.append({"issue_type": "legacy_nav_assertion", "severity": "medium", "case_id": c.case_id,
                                  "description": f"{c.case_id} contains legacy 'Wait for and verify' intermediate screen verification."})
             if "Navigation path (NAV-PATH-001):" in (c.expected_result or ""):
-                findings.append({"issue_type": "legacy_expected_nav", "case_id": c.case_id,
+                findings.append({"issue_type": "legacy_expected_nav", "severity": "medium", "case_id": c.case_id,
                                  "description": f"{c.case_id} includes prepended NAV-PATH-001 navigation expectations in Expected Result."})
-            if "[SoftAssert/Manual]" in (c.steps or "") or "locator missing in Figma" in (c.steps or ""):
-                findings.append({"issue_type": "legacy_missing_locator_step", "case_id": c.case_id,
+            exec_part = (c.steps or "").split("Execution:", 1)[1] if "Execution:" in (c.steps or "") else (c.steps or "")
+            if "[SoftAssert/Manual]" in exec_part or "locator missing in Figma" in exec_part:
+                findings.append({"issue_type": "legacy_missing_locator_step", "severity": "medium", "case_id": c.case_id,
                                  "description": f"{c.case_id} includes forbidden manual/unsupported UI step for elements without locators."})
     except Exception as exc:  # noqa: BLE001
         nav_status["unavailable"] = 1
-        findings.append({"issue_type": "other", "description": f"NAV-PATH-001 check unavailable: {type(exc).__name__}"})
+        findings.append({"issue_type": "other", "severity": "low", "description": f"NAV-PATH-001 check unavailable: {type(exc).__name__}"})
     return {"cases": len(cases), "screens": len(target_screens), "coverage": coverage, "findings": findings,
             "nav_path_status": dict(nav_status), "_cases": cases, "_screens": screens, "_seq_ctx": seq_ctx}
 
 
-def review_test_cases(db: Session, project_id: int, *, screen_id: int | None = None, actor: str | None = None,
-                      job_id: int | None = None) -> dict[str, Any]:
+def review_test_cases(
+    db: Session,
+    project_id: int,
+    *,
+    screen_id: int | None = None,
+    case_ids: list[str] | None = None,
+    platform: str = "android",
+    actor: str | None = None,
+    job_id: int | None = None,
+) -> dict[str, Any]:
     from app.services.test_case_sequence import element_coverage_breakdown
 
-    det = deterministic_case_review(db, project_id, screen_id)
+    det = deterministic_case_review(db, project_id, screen_id, case_ids=case_ids, platform=platform)
     cases: list[TestCase] = det.pop("_cases")
     screens: dict[int, Screen] = det.pop("_screens")
     seq_ctx: dict[str, Any] = det.pop("_seq_ctx")
@@ -239,21 +376,29 @@ def review_test_cases(db: Session, project_id: int, *, screen_id: int | None = N
     has_gaps = any(f["issue_type"] in gap_types for f in det["findings"])
 
     def deterministic_layer():
-        return det if not has_gaps and cases else None
+        return det if not has_gaps else None
 
     def ai_layer() -> AiOutcome:
-        sids = [screen_id] if screen_id else [s for s in screens][:12]
+        if screen_id:
+            sids = [screen_id]
+        elif case_ids:
+            sids = list(dict.fromkeys([c.screen_id for c in cases if c.screen_id in screens]))[:20]
+        else:
+            sids = [s for s in screens][:20]
         elements = {
             s: [m.get("figma_element_name") or m.get("element_key") for m in element_coverage_breakdown(seq_ctx, s)["eligible"][:25]]
             for s in sids
             if s in screens
         }
+        scoped_cases = [c for c in cases if not sids or c.screen_id in sids][:60]
         payload = {
             "standards": STANDARDS,
+            "platform": platform,
             "screens": [{"id": s, "name": screens[s].name, "eligible_locator_elements": elements.get(s, [])} for s in sids if s in screens],
             "cases": [{"case_id": c.case_id, "screen_id": c.screen_id, "title": c.title, "type": c.test_type,
-                       "approval": c.approval_status, "steps": (c.steps or "")[:600], "expected": (c.expected_result or "")[:300]}
-                      for c in cases if c.screen_id in sids][:60],
+                       "objective": c.scenario, "approval": c.approval_status,
+                       "steps": (c.steps or "")[:600], "expected": (c.expected_result or "")[:300]}
+                      for c in scoped_cases],
             "deterministic_findings": det["findings"][:50],
             "coverage": [r for r in det["coverage"] if r["screen_id"] in sids],
         }
@@ -261,30 +406,63 @@ def review_test_cases(db: Session, project_id: int, *, screen_id: int | None = N
             db, project_id=project_id, module="test_case_review", task="review_test_cases",
             instruction=("Review the manual test cases strictly against NAVIGATE -> ACT -> VERIFY and UI-LOC-001. "
                          "Do NOT report missing assertions for elements without locators, explicitly excluded elements, "
-                         "keyboard/status-bar controls, or intermediate navigation verification as defects. Report genuine "
-                         "defects (duplicates, leaked 'Wait for and verify' steps, expected outcomes containing navigation "
-                         "prerequisites, missing critical action locators/oracles) and propose genuine missing scenarios. "
-                         "Reference only supplied screens and eligible elements; never fabricate locators."),
+                         "keyboard/status-bar controls, consolidated UI assertions in functional cases, or intermediate "
+                         "navigation verification as defects. Report ONLY genuine defects (duplicates, leaked 'Wait for "
+                         "and verify' steps, expected outcomes containing navigation prerequisites, missing critical action "
+                         "locators/oracles) with case_id, severity, description, recommendation, and evidence, and propose "
+                         "genuine missing scenarios. If all supplied cases already comply, return empty findings/gap_cases "
+                         "with a clear summary stating compliance. Reference only supplied screens and eligible elements; never fabricate locators."),
             payload=payload, schema=TestCaseReviewOut,
-            source_versions={"cases": _hash(payload["cases"]), "screens": _hash(payload["screens"])},
+            source_versions=_evidence_versions(db, project_id, cases, screens, platform),
             allowed_locators=figma_locator_values(db, project_id), actor=actor, job_id=job_id,
         )
 
     prio = resolve_with_priority(deterministic=deterministic_layer, ai=ai_layer)
     stored: list[AiSuggestion] = []
+    decided_prior: list[AiSuggestion] = []
+    ai_summary: str | None = None
     if prio.ai and prio.ai.ok and prio.ai.data:
         data = prio.ai.data
-        items = [{"kind": "finding", "target_type": "test_case", "target_ref": f.get("case_id"), "payload": f,
-                  "summary": f.get("description"), "reasoning": f.get("recommendation")} for f in data.get("findings") or []]
-        items += [{"kind": "gap_case", "target_type": "screen", "target_ref": g.get("screen"), "payload": g,
-                   "summary": g.get("title"), "reasoning": g.get("evidence")} for g in data.get("gap_cases") or []]
-        stored = _store_suggestions(db, project_id, "test_case_review", prio.ai, items,
-                                    {"deterministic_findings": det["findings"][:20], "ai_summary": data.get("summary")})
-    return _envelope("test_case_review", "review_test_cases", db, det, prio, stored)
+        ai_summary = str(data.get("summary") or "").strip() or None
+        items = [
+            {"kind": "finding", "target_type": "test_case", "target_ref": f.get("case_id"), "payload": _sanitize_ai_finding(f),
+             "summary": f.get("description"), "reasoning": f.get("recommendation") or f.get("evidence")}
+            for f in data.get("findings") or []
+        ]
+        items += [
+            {"kind": "gap_case", "target_type": "screen", "target_ref": g.get("screen"), "payload": g,
+             "summary": g.get("title"), "reasoning": g.get("evidence")}
+            for g in data.get("gap_cases") or []
+        ]
+        stored, decided_prior = _store_suggestions_with_history(
+            db, project_id, "test_case_review", prio.ai, items,
+            {"deterministic_findings": det["findings"][:20], "ai_summary": ai_summary},
+        )
+    no_issues_msg = None
+    if not det["findings"] and not stored and not decided_prior:
+        no_issues_msg = "No issues found. The selected test cases comply with the current portal rules."
+    return _envelope(
+        "test_case_review", "review_test_cases", db, det, prio, stored,
+        extra={
+            "operation": "Review Test Cases",
+            "cases_analyzed": len(cases),
+            "ai_summary": ai_summary,
+            "previously_decided_suggestions": [serialize_module_suggestion(s) for s in decided_prior],
+            "no_issues_message": no_issues_msg,
+        },
+    )
 
 
-def improve_test_cases(db: Session, project_id: int, *, screen_id: int | None = None, platform: str = "android",
-                       actor: str | None = None, job_id: int | None = None) -> dict[str, Any]:
+def improve_test_cases(
+    db: Session,
+    project_id: int,
+    *,
+    screen_id: int | None = None,
+    case_ids: list[str] | None = None,
+    platform: str = "android",
+    actor: str | None = None,
+    job_id: int | None = None,
+) -> dict[str, Any]:
     """Objective-preserving normalization + optional AI clarity improvements (never reintroduces legacy UI/NAV bloat)."""
     from app.services.dashboard_cache import invalidate_dashboard_cache
     from app.services.test_case_sequence import build_sequence_context, element_coverage_breakdown
@@ -294,6 +472,10 @@ def improve_test_cases(db: Session, project_id: int, *, screen_id: int | None = 
     stmt = select(TestCase).where(TestCase.project_id == project_id)
     if screen_id:
         stmt = stmt.where(TestCase.screen_id == screen_id)
+    if case_ids:
+        clean_ids = [str(cid).strip() for cid in case_ids if str(cid).strip()]
+        if clean_ids:
+            stmt = stmt.where(TestCase.case_id.in_(clean_ids))
     cases = list(db.scalars(stmt.order_by(TestCase.id)).all())
     normalized_ids: list[str] = []
     for tc in cases:
@@ -303,7 +485,7 @@ def improve_test_cases(db: Session, project_id: int, *, screen_id: int | None = 
     if normalized_ids:
         db.commit()
         invalidate_dashboard_cache(project_id)
-    det = deterministic_case_review(db, project_id, screen_id, platform=platform)
+    det = deterministic_case_review(db, project_id, screen_id, case_ids=case_ids, platform=platform)
     det_clean = {k: v for k, v in det.items() if not k.startswith("_")}
     det_clean["normalized_case_ids"] = normalized_ids
     det_clean["normalized_count"] = len(normalized_ids)
@@ -313,40 +495,85 @@ def improve_test_cases(db: Session, project_id: int, *, screen_id: int | None = 
         return det_clean if not det["findings"] else None
 
     def ai_layer() -> AiOutcome:
-        sids = [screen_id] if screen_id else [s for s in screens][:12]
+        if screen_id:
+            sids = [screen_id]
+        elif case_ids:
+            sids = list(dict.fromkeys([c.screen_id for c in cases if c.screen_id in screens]))[:20]
+        else:
+            sids = [s for s in screens][:20]
         elements = {
             s: [m.get("figma_element_name") or m.get("element_key") for m in element_coverage_breakdown(seq_ctx, s)["eligible"][:25]]
             for s in sids
             if s in screens
         }
+        scoped_cases = [c for c in cases if not sids or c.screen_id in sids][:60]
         payload = {
             "standards": STANDARDS,
+            "platform": platform,
             "screens": [{"id": s, "name": screens[s].name, "eligible_locator_elements": elements.get(s, [])} for s in sids if s in screens],
             "cases": [{"case_id": c.case_id, "screen_id": c.screen_id, "title": c.title, "type": c.test_type,
-                       "objective": c.scenario, "approval": c.approval_status,
+                       "objective": c.scenario or c.title, "approval": c.approval_status,
                        "steps": (c.steps or "")[:600], "expected": (c.expected_result or "")[:300]}
-                      for c in cases if c.screen_id in sids][:60],
+                      for c in scoped_cases],
             "deterministic_findings": det["findings"][:50],
         }
         return run_ai_task(
             db, project_id=project_id, module="test_case_review", task="improve_test_cases",
-            instruction=("Suggest objective-preserving improvements only where genuine defects or unclear assertions exist. "
-                         "Preserve each test case's original objective. NEVER add intermediate screen verification, "
+            instruction=("Suggest objective-preserving improvements ONLY where genuine defects or unclear assertions exist. "
+                         "Preserve each test case's original_objective. For each proposed improvement return finding fields: "
+                         "case_id, issue_type='improvement', severity, original_objective, original_steps (list), improved_steps (list), "
+                         "original_expected, improved_expected, description (reason for improvement), recommendation, evidence, and "
+                         "approval_impact ('none' or 're_approval_required'). NEVER add intermediate screen verification, "
                          "unrelated UI element checks, missing-locator elements, manual checks, or navigation expectations."),
             payload=payload, schema=TestCaseReviewOut,
-            source_versions={"cases": _hash(payload["cases"]), "screens": _hash(payload["screens"])},
+            source_versions=_evidence_versions(db, project_id, cases, screens, platform),
             allowed_locators=figma_locator_values(db, project_id), actor=actor, job_id=job_id,
         )
 
     prio = resolve_with_priority(deterministic=deterministic_layer, ai=ai_layer)
     stored: list[AiSuggestion] = []
+    decided_prior: list[AiSuggestion] = []
+    ai_summary: str | None = None
     if prio.ai and prio.ai.ok and prio.ai.data:
         data = prio.ai.data
-        items = [{"kind": "finding", "target_type": "test_case", "target_ref": f.get("case_id"), "payload": f,
-                  "summary": f.get("description"), "reasoning": f.get("recommendation")} for f in data.get("findings") or []]
-        stored = _store_suggestions(db, project_id, "test_case_review", prio.ai, items,
-                                    {"normalized_count": len(normalized_ids), "ai_summary": data.get("summary")})
-    return _envelope("test_case_review", "improve_test_cases", db, det_clean, prio, stored)
+        ai_summary = str(data.get("summary") or "").strip() or None
+        cases_by_id = {c.case_id: c for c in cases}
+        items: list[dict[str, Any]] = []
+        for f in data.get("findings") or []:
+            sanitized = _sanitize_ai_finding(f)
+            tc_ref = cases_by_id.get(str(sanitized.get("case_id") or ""))
+            if tc_ref is not None:
+                if not sanitized.get("original_objective"):
+                    sanitized["original_objective"] = tc_ref.scenario or tc_ref.title or ""
+                if not sanitized.get("original_steps"):
+                    sanitized["original_steps"] = [ln.strip() for ln in (tc_ref.steps or "").splitlines() if ln.strip()]
+                if not sanitized.get("original_expected"):
+                    sanitized["original_expected"] = tc_ref.expected_result or ""
+            items.append({
+                "kind": "finding",
+                "target_type": "test_case",
+                "target_ref": sanitized.get("case_id"),
+                "payload": sanitized,
+                "summary": sanitized.get("description"),
+                "reasoning": sanitized.get("recommendation") or sanitized.get("evidence"),
+            })
+        stored, decided_prior = _store_suggestions_with_history(
+            db, project_id, "test_case_review", prio.ai, items,
+            {"normalized_count": len(normalized_ids), "ai_summary": ai_summary},
+        )
+    no_issues_msg = None
+    if not det["findings"] and not stored and not decided_prior:
+        no_issues_msg = "No issues found. The selected test cases comply with the current portal rules."
+    return _envelope(
+        "test_case_review", "improve_test_cases", db, det_clean, prio, stored,
+        extra={
+            "operation": "Improve Test Cases",
+            "cases_analyzed": len(cases),
+            "ai_summary": ai_summary,
+            "previously_decided_suggestions": [serialize_module_suggestion(s) for s in decided_prior],
+            "no_issues_message": no_issues_msg,
+        },
+    )
 
 
 def fix_coverage_gaps(
@@ -392,9 +619,13 @@ def fix_coverage_gaps(
     det_after.pop("_seq_ctx")
     genuine_gap_types = {"missing_ui", "missing_negative"}
     remaining_gaps = [f for f in det_after["findings"] if f.get("issue_type") in genuine_gap_types]
+    has_unverified_scope = any(
+        r["cases"] > 0 and r["negative"] == 0 and r["ui"] == 0
+        for r in det_after["coverage"]
+    )
 
     def deterministic_layer():
-        return det_after if (not use_ai or not remaining_gaps) else None
+        return det_after if (not use_ai or (not remaining_gaps and not has_unverified_scope)) else None
 
     def ai_layer() -> AiOutcome:
         sids = [screen_id] if screen_id else [s for s in det_before_screens][:12]
@@ -417,21 +648,24 @@ def fix_coverage_gaps(
                          "Never create duplicate cases, UI checks for missing-locator/excluded elements, or intermediate "
                          "screen verification assertions. Reference only supplied screens and eligible elements."),
             payload=payload, schema=TestCaseReviewOut,
-            source_versions={"cases": _hash(payload["cases"]), "gaps": _hash(remaining_gaps)},
+            source_versions={**_evidence_versions(db, project_id, cases_after, det_before_screens, platform), "gaps": _hash(remaining_gaps)},
             allowed_locators=figma_locator_values(db, project_id), actor=actor, job_id=job_id,
         )
 
     prio = resolve_with_priority(deterministic=deterministic_layer, ai=ai_layer)
     stored: list[AiSuggestion] = []
+    decided_prior: list[AiSuggestion] = []
+    ai_summary: str | None = None
     if prio.ai and prio.ai.ok and prio.ai.data:
         data = prio.ai.data
+        ai_summary = str(data.get("summary") or "").strip() or None
         items = [
             {"kind": "gap_case", "target_type": "screen", "target_ref": g.get("screen"), "payload": g,
              "summary": g.get("title"), "reasoning": g.get("evidence")}
             for g in (data.get("gap_cases") or [])
         ]
         if items:
-            stored = _store_suggestions(
+            stored, decided_prior = _store_suggestions_with_history(
                 db, project_id, "test_case_review", prio.ai, items,
                 {"deterministic_inserted": inserted_count, "remaining_gaps": remaining_gaps[:20]},
             )
@@ -452,6 +686,11 @@ def fix_coverage_gaps(
         prio,
         stored,
         extra={
+            "operation": "Fix Coverage Gaps",
+            "cases_analyzed": len(cases_after),
+            "ai_summary": ai_summary,
+            "previously_decided_suggestions": [serialize_module_suggestion(s) for s in decided_prior],
+            "no_issues_message": summary_msg if (inserted_count == 0 and updated_count == 0 and not stored) else None,
             "message": summary_msg,
             "inserted_count": inserted_count,
             "updated_count": updated_count,
@@ -516,6 +755,29 @@ def decide_module_suggestion(db: Session, project_id: int, suggestion_id: int, *
         reconcile_case_ui_rules(tc, ctx=seq_ctx)
         affected.append({"type": "test_case", "case_id": case_id, "change": "created_draft"})
         s.target_ref = case_id
+    elif s.kind == "finding" and s.target_ref:
+        improved_steps = body.get("improved_steps")
+        improved_expected = body.get("improved_expected")
+        if (isinstance(improved_steps, list) and improved_steps) or (isinstance(improved_expected, str) and improved_expected.strip()):
+            tc = db.scalar(select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == str(s.target_ref)))
+            if tc is not None:
+                from app.services.dashboard_cache import invalidate_dashboard_cache
+                from app.services.test_case_sequence import build_sequence_context
+                from app.services.ui_verification_rules import reconcile_case_ui_rules
+
+                if isinstance(improved_steps, list) and improved_steps:
+                    clean_steps = [str(x).strip() for x in improved_steps if str(x).strip()]
+                    if clean_steps:
+                        numbered = "\n".join(f"{i}. {ln}" for i, ln in enumerate(clean_steps, 1))
+                        tc.steps = numbered if "Navigation:" in numbered or "Execution:" in numbered else f"Execution:\n{numbered}"
+                if isinstance(improved_expected, str) and improved_expected.strip():
+                    tc.expected_result = improved_expected.strip()
+                if str(body.get("approval_impact") or "").strip().lower() == "re_approval_required" and tc.approval_status == "approved":
+                    tc.approval_status = "draft"
+                seq_ctx = build_sequence_context(db, project_id)
+                reconcile_case_ui_rules(tc, ctx=seq_ctx)
+                invalidate_dashboard_cache(project_id)
+                affected.append({"type": "test_case", "case_id": tc.case_id, "change": "improved_case"})
     s.status = "accepted" if action == "accept" else "edited"
     s.final_answer = _dumps(body)[:8000]
     s.decided_by, s.decided_at = actor, _utcnow()

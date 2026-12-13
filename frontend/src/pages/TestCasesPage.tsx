@@ -127,6 +127,11 @@ export function TestCasesPage() {
 
   useEffect(() => {
     if (!project?.id) return
+    refreshProjects().catch(() => undefined)
+  }, [project?.id, refreshProjects])
+
+  useEffect(() => {
+    if (!project?.id) return
     load().catch((e) => setError(String(e.message || e)))
   }, [
     project?.id,
@@ -316,13 +321,25 @@ export function TestCasesPage() {
     try {
       const preview = await api.generateTestCases({ dry_run: true })
       const count = preview.candidate_count
+      const gp = preview.generation_preview || {}
       if (count === 0) {
-        setMessage(preview.message || 'No new draft candidates to insert.')
+        setMessage(
+          preview.message ||
+            `No new drafts — ${gp.existing_active ?? preview.existing_active_case_count ?? 0} active case(s) unchanged; ${gp.duplicate_candidates_excluded ?? 0} duplicate(s) excluded.`,
+        )
         return
       }
       const capNote = count >= 500 ? ' (capped at 500 per run when limit omitted)' : ''
+      const previewLines = [
+        `New cases to generate: ${count}`,
+        `Active existing (unchanged): ${gp.unchanged_active_cases ?? gp.existing_active ?? '—'}`,
+        `Historical (audit only): ${gp.existing_historical ?? 0}`,
+        `Duplicates excluded: ${gp.duplicate_candidates_excluded ?? 0}`,
+        `Obsolete / removed-screen review: ${gp.obsolete_for_review ?? gp.existing_cases_requiring_review ?? 0}`,
+        `Blocked by QA/requirements: ${gp.blocked_by_requirements_or_qa ?? 0}`,
+      ].join('\n')
       const ok = window.confirm(
-        `Insert ${count} additive draft test case(s) from Figma screens/elements/nav flows?${capNote} Existing cases, IDs, and approvals are never overwritten.`,
+        `Incremental generation preview:\n${previewLines}\n\nInsert ${count} additive draft test case(s)?${capNote} Existing approvals are never overwritten.`,
       )
       if (!ok) {
         setMessage(`Cancelled — preview had ${count} candidate(s).`)
@@ -346,7 +363,31 @@ export function TestCasesPage() {
   }
 
   const contextScreenIds = loadWorkflowContext(project?.id).screenIds
-  const aiScope = contextScreenIds.length === 1 ? { screen_id: contextScreenIds[0] } : {}
+  const aiScope = {
+    ...(contextScreenIds.length === 1 ? { screen_id: contextScreenIds[0] } : {}),
+    ...(selected.size > 0 ? { case_ids: [...selected] } : {}),
+    platform: execPlatform,
+  }
+
+  const formatReadinessLabel = (raw?: string | null, hasScript?: boolean): string => {
+    const map: Record<string, string> = {
+      'draft|locators_available': 'Locators Ready',
+      'draft|manual_missing_locators': 'Manual Only (No UI Locators)',
+      design_ready: 'Design Ready',
+      blocked_missing_locator: 'Blocked (Missing Locator)',
+      blocked: 'Blocked',
+      pending_review: 'Pending Review',
+      no_automated_ui_coverage: 'No Automated UI Coverage',
+    }
+    if (raw && map[raw]) return map[raw]
+    if (raw) {
+      return raw
+        .split('|')
+        .map((part) => part.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()))
+        .join(' · ')
+    }
+    return hasScript ? 'Scripted' : 'Pending Review'
+  }
 
   const onGenerateSelected = async () => {
     const saved = loadWorkflowContext(project?.id)
@@ -392,7 +433,7 @@ export function TestCasesPage() {
         platform: execPlatform,
       })
       setMessage(result.message)
-      if (result.suggestions?.length) {
+      if (result.suggestions?.length || (useAi && result.ai)) {
         setGapAiResult(result)
       }
       await load()
@@ -461,6 +502,19 @@ export function TestCasesPage() {
         for (const id of res.deleted_case_ids) next.delete(id)
         return next
       })
+      if (project?.id && res.deleted_case_ids.length) {
+        try {
+          localStorage.removeItem(selectedCasesKey(project.id))
+          localStorage.removeItem(selectedCasesKey(undefined))
+        } catch {
+          /* ignore storage error */
+        }
+        const curCtx = loadWorkflowContext(project.id)
+        if (curCtx.caseIds.length) {
+          const delSet = new Set(res.deleted_case_ids)
+          saveWorkflowContext(project.id, { caseIds: curCtx.caseIds.filter((id) => !delSet.has(id)) })
+        }
+      }
       if (detail && res.deleted_case_ids.includes(detail.case_id)) setDetail(null)
       if (res.blocked_case_ids.length && !res.deleted_case_ids.length) {
         setError(res.message)
@@ -615,7 +669,6 @@ export function TestCasesPage() {
       }
 
       if (convertedIds.length) {
-        localStorage.setItem(selectedCasesKey(project.id), JSON.stringify(convertedIds))
         saveWorkflowContext(project.id, { caseIds: convertedIds })
       }
       await Promise.all([load(), refreshProjects()])
@@ -638,7 +691,6 @@ export function TestCasesPage() {
 
   const transferToScripts = () => {
     const ids = [...selected]
-    localStorage.setItem(selectedCasesKey(project?.id), JSON.stringify(ids))
     saveWorkflowContext(project?.id, { caseIds: ids })
     navigate('/scripts')
   }
@@ -703,6 +755,7 @@ export function TestCasesPage() {
   }
 
   const totalProjectCases = projectSummary?.total ?? project?.counts?.test_cases ?? total
+  const historicalProjectCases = projectSummary?.historical_total ?? 0
   const totalProjectApproved = projectSummary?.approved ?? project?.counts?.approved_cases ?? 0
   const totalProjectDraft = projectSummary?.draft ?? Math.max(0, totalProjectCases - totalProjectApproved)
   const totalProjectWithScripts =
@@ -959,6 +1012,10 @@ export function TestCasesPage() {
           result={gapAiResult}
           onClose={() => setGapAiResult(null)}
           onChanged={() => load()}
+          onRetry={() => {
+            setGapAiResult(null)
+            void onFixGaps(true)
+          }}
         />
       )}
 
@@ -1003,7 +1060,11 @@ export function TestCasesPage() {
         <KpiCard
           label="Total Cases"
           value={totalProjectCases}
-          hint={`${total} matching current filter`}
+          hint={
+            historicalProjectCases > 0
+              ? `${total} matching filter · ${historicalProjectCases} historical (audit)`
+              : `${total} matching current filter`
+          }
           icon={<ListChecks className="h-4 w-4" />}
           onClick={clearAllFilters}
           active={!hasActiveFilters}
@@ -1044,7 +1105,7 @@ export function TestCasesPage() {
 
       {/* Filters & Bulk Action Bar */}
       <SectionCard bodyClassName="p-4 space-y-3">
-        <div className="grid sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-8 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           <div className="relative sm:col-span-2">
             <Search className="h-4 w-4 text-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
@@ -1060,7 +1121,7 @@ export function TestCasesPage() {
             onChange={(e) => updateParam('approval_status', e.target.value)}
             aria-label="Filter by approval status"
           >
-            <option value="">All approvals</option>
+            <option value="">All approval statuses</option>
             <option value="approved">Approved ({totalProjectApproved})</option>
             <option value="draft">Draft ({totalProjectDraft})</option>
             <option value="rejected">Rejected ({projectSummary?.rejected ?? 0})</option>
@@ -1365,16 +1426,18 @@ export function TestCasesPage() {
                       </Badge>
                     </td>
                     <td className="py-3 pr-3 text-xs text-muted whitespace-nowrap">
-                      <div>{row.automation_readiness || (row.has_script ? 'Scripted' : 'Pending')}</div>
+                      <Badge className={statusBadge(row.automation_readiness?.includes('blocked') ? 'blocked' : row.has_script ? 'passed' : 'pending')}>
+                        {formatReadinessLabel(row.automation_readiness, row.has_script)}
+                      </Badge>
                       {row.automation_tag && (
-                        <span
+                        <div
                           className={cn(
-                            'text-[10px] font-medium',
+                            'mt-0.5 text-[10px] font-medium',
                             row.is_manual_only ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300',
                           )}
                         >
                           {row.is_manual_only ? 'Manual only' : row.automation_tag}
-                        </span>
+                        </div>
                       )}
                     </td>
                     <td className="py-3 pr-3 whitespace-nowrap">
@@ -1574,7 +1637,7 @@ export function TestCasesPage() {
                     </div>
                     <div className="rounded-lg border border-border p-3">
                       <div className="text-muted">Readiness</div>
-                      <div className="font-semibold mt-0.5">{detail.automation_readiness || 'Standard'}</div>
+                      <div className="font-semibold mt-0.5">{formatReadinessLabel(detail.automation_readiness, detail.has_script)}</div>
                     </div>
                   </div>
 

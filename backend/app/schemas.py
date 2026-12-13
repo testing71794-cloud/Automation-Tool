@@ -197,10 +197,27 @@ class TestCaseGenerateCandidate(BaseModel):
     decorative_skipped: int | None = None
 
 
+class TestCaseGenerationPreview(BaseModel):
+    existing_total: int = 0
+    existing_active: int = 0
+    existing_historical: int = 0
+    unchanged_active_cases: int = 0
+    new_cases_to_generate: int = 0
+    existing_cases_requiring_review: int = 0
+    duplicate_candidates_excluded: int = 0
+    blocked_by_requirements_or_qa: int = 0
+    obsolete_for_review: int = 0
+    source_fingerprint_current: str = ""
+    source_fingerprint_stored: str | None = None
+    source_unchanged_since_last_insert: bool = False
+
+
 class TestCaseGenerateResult(BaseModel):
     dry_run: bool
     project_id: int
     existing_case_count: int
+    existing_active_case_count: int = 0
+    generation_preview: TestCaseGenerationPreview | dict[str, Any] = Field(default_factory=dict)
     candidates: list[TestCaseGenerateCandidate] = Field(default_factory=list)
     candidate_count: int = 0
     inserted: int = 0
@@ -211,6 +228,7 @@ class TestCaseGenerateResult(BaseModel):
     skipped_decorative_only: int = 0
     skipped_no_elements: int = 0
     skipped_gaps_already_covered: int = 0
+    skipped_duplicate_inventory: int = 0
     coverage_inventory: dict[str, Any] = Field(default_factory=dict)
     coverage_report: TestCaseCoverageReport | dict[str, Any] = Field(default_factory=dict)
     nav_path: dict[str, Any] | None = None

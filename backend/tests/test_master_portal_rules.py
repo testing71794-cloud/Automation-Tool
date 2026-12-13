@@ -194,3 +194,177 @@ def test_unified_fix_coverage_gaps_and_review_improve_isolation() -> None:
         sem_ios = json.loads(sc_ios.semantic_json)
         assert sem_ios["blocked"] is True
         assert compute_script_readiness(db, sc_ios) == ScriptReadinessStatus.BLOCKED
+
+
+def test_fix_coverage_gaps_http_endpoint_not_405_and_idempotent() -> None:
+    with SessionLocal() as db:
+        p, _, _, _, _ = _seed_project_with_screens(db, "FixGapsHttpProj")
+        pid = p.id
+    client = TestClient(create_app())
+    login_test_client(client)
+    r1 = client.post(f"/api/test-cases/fix-coverage-gaps?project_id={pid}", json={"use_ai": False, "platform": "android"})
+    assert r1.status_code == 200, f"Expected 200, got {r1.status_code}: {r1.text}"
+    d1 = r1.json()
+    assert d1["inserted_count"] >= 1
+    r2 = client.post(f"/api/test-cases/fix-coverage-gaps?project_id={pid}", json={})
+    assert r2.status_code == 200
+    d2 = r2.json()
+    assert d2["inserted_count"] == 0 and d2["updated_count"] == 0
+    assert d2["message"] == "No coverage gaps found. Existing test coverage is up to date."
+
+
+def test_review_improve_structured_payload_cache_invalidation_and_apply(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from app.models import AiSetting
+    from app.services.ai import config_store, service as ai_service
+    from app.services.ai.modules import decide_module_suggestion
+    from app.services.ai.providers import ProviderResult
+
+    cursor_key = "crsr_" + "f1e2d3c4b5a697887766554433221100"
+    calls: list[str] = []
+    responses: list[Any] = []
+
+    class _FakeProvider:
+        name = "cursor"
+
+        def configured(self) -> bool:
+            return True
+
+        def list_models(self):
+            return [{"id": "composer-2.5"}]
+
+        def generate(self, prompt, *, model=None, images=None):
+            calls.append(prompt)
+            r = responses.pop(0) if responses else "{}"
+            return ProviderResult("cursor", model or "composer-2.5", text=r, tokens_in=20, tokens_out=15, tokens_total=35, usage_reported=True)
+
+    monkeypatch.setattr(ai_service, "provider_factory", lambda db: (_FakeProvider(), None, [cursor_key]))
+    monkeypatch.setattr(ai_service, "_sleep", lambda s: None)
+    try:
+        with SessionLocal() as db:
+            config_store.save_provider_key(db, "cursor", cursor_key, "test")
+            config_store.update_config(
+                db,
+                {"ai_enabled": True, "cursor_model": "composer-2.5", "modules": {k: True for k in config_store.AI_MODULES}},
+                "test",
+            )
+            p, _, s2, _, _ = _seed_project_with_screens(db, "AiReviewImproveProj")
+            pid = p.id
+            tc = TestCase(
+                project_id=pid, screen_id=s2.id, case_id="REV-IMP-01", module=s2.name,
+                title="Verify step 1 title", test_type="UI", approval_status="approved",
+                steps="Navigation:\n1. Launch\n\nExecution:\n1. Check screen title.",
+                expected_result="Navigation path (NAV-PATH-001):\nOld bloat\n\nTest results:\nTitle matches.",
+                test_data=json.dumps({"category": "ui", "assertions": [{"element_id": 1, "automation_id": "step_title", "locator_key": "step_title", "method": "verify_exact_text", "expected_copy": "Welcome!"}]}),
+            )
+            db.add(tc)
+            db.commit()
+
+            # 1) Invalid AI JSON surfaces explicit non-ok status and never an empty clean message
+            responses.append("NOT VALID JSON")
+            responses.append("STILL INVALID")
+            bad = review_test_cases(db, pid)
+            assert bad["ai"] is not None and bad["ai"]["status"] == "invalid_output"
+            assert bad["no_issues_message"] is None
+
+            # 2) Valid AI improvement payload returns full diff & persists when accepted
+            imp_payload = {
+                "summary": "Clarified step assertion for step_title",
+                "findings": [
+                    {
+                        "case_id": "REV-IMP-01",
+                        "issue_type": "improvement",
+                        "severity": "medium",
+                        "description": "Use explicit exact-text check against approved Figma copy.",
+                        "recommendation": "Assert step_title equals 'Welcome!'.",
+                        "original_objective": "Verify step 1 title",
+                        "original_steps": ["Check screen title."],
+                        "improved_steps": ["Assert step_title text equals 'Welcome!'."],
+                        "original_expected": "Title matches.",
+                        "improved_expected": "step_title displays exact text 'Welcome!'.",
+                        "evidence": "Figma element step_title",
+                        "approval_impact": "none",
+                    }
+                ],
+                "gap_cases": [],
+            }
+            responses.append(json.dumps(imp_payload))
+            imp1 = improve_test_cases(db, pid)
+            assert imp1["cases_analyzed"] == 1
+            assert len(imp1["suggestions"]) == 1
+            sug = imp1["suggestions"][0]
+            assert sug["payload"]["improved_expected"] == "step_title displays exact text 'Welcome!'."
+            assert len(calls) == 3  # 2 retries for bad JSON + 1 call for imp1
+
+            # 3) Repeat call still shows pending suggestion without making another AI call
+            imp2 = improve_test_cases(db, pid)
+            assert len(imp2["suggestions"]) == 1 and imp2["suggestions"][0]["id"] == sug["id"]
+            assert len(calls) == 3
+
+            # 4) Rejecting another suggestion leaves case unchanged; accepting imp1 updates case cleanly
+            decided = decide_module_suggestion(db, pid, sug["id"], action="accept", actor="qa")
+            assert decided["affected_records"][0]["change"] == "improved_case"
+            updated_tc = db.query(TestCase).filter_by(project_id=pid, case_id="REV-IMP-01").one()
+            assert "step_title displays exact text 'Welcome!'." in (updated_tc.expected_result or "")
+            assert "Navigation path (NAV-PATH-001):" not in (updated_tc.expected_result or "")
+
+            # 5) Test case update invalidates cache key for next review; clean project returns explicit no_issues_message
+            responses.append(json.dumps({"summary": "All compliant.", "findings": [], "gap_cases": []}))
+            rev_after = review_test_cases(db, pid)
+            assert len(calls) == 4
+            assert rev_after["ai_summary"] == "All compliant."
+            assert rev_after["deterministic"]["findings"]  # surfaced when deterministic findings exist
+
+            p_clean, _, cs2, _, _ = _seed_project_with_screens(db, "CleanReviewProj")
+            fix_coverage_gaps(db, p_clean.id, use_ai=False, platform="android")
+            rev_clean = review_test_cases(db, p_clean.id, screen_id=cs2.id)
+            assert rev_clean["no_issues_message"] == "No issues found. The selected test cases comply with the current portal rules."
+    finally:
+        with SessionLocal() as db:
+            for row in db.query(AiSetting).all():
+                db.delete(row)
+            db.commit()
+
+
+def test_generated_script_imports_os_and_preserves_transient_transition_assert() -> None:
+    with SessionLocal() as db:
+        p, s1, _, _, _ = _seed_project_with_screens(db, "ScriptGenGuardsProj")
+        db.add(Locator(project_id=p.id, screen_id=s1.id, element_key="inp_pwd", platform="android", strategy="ID", value="inp_pwd", verification_status="figma_extracted", source="figma"))
+        db.add(Locator(project_id=p.id, screen_id=s1.id, element_key="btn_go", platform="android", strategy="ID", value="btn_go", verification_status="figma_extracted", source="figma"))
+        db.add(Locator(project_id=p.id, screen_id=s1.id, element_key="err_msg", platform="android", strategy="ID", value="err_msg", verification_status="figma_extracted", source="figma"))
+        tc_fix = TestCase(
+            project_id=p.id, screen_id=s1.id, case_id="FIX-OS-1", module=s1.name,
+            title="Invalid password error", test_type="Field Validation", approval_status="approved",
+            steps="Navigation:\n1. Initialize clean app state\n2. Launch\n\nExecution:\n1. Enter invalid password.\n2. Tap Go.",
+            expected_result="Validation error displayed.",
+            test_data=json.dumps({
+                "category": "validation",
+                "navigation_path": [{"kind": "clean_state_init"}, {"kind": "launch"}, {"kind": "sync_target", "screen_id": s1.id, "anchors": [["ID", "splash_logo", "splash_logo"]], "is_transient": False}],
+                "actions": [
+                    {"kind": "input", "locator_key": "inp_pwd", "data": {"fixture_ref": "FIXTURE_INVALID_PASSWORD"}},
+                    {"kind": "tap", "locator_key": "btn_go"},
+                ],
+                "assertions": [{"kind": "validation_error_displayed", "locator_key": "err_msg", "expected_copy": "Invalid password"}],
+            }),
+        )
+        tc_tr = TestCase(
+            project_id=p.id, screen_id=s1.id, case_id="TR-SPLASH-1", module=s1.name,
+            title="Navigate to Splash", test_type="Transition", approval_status="approved",
+            steps="Navigation:\n1. Initialize clean app state\n2. Launch\n\nExecution:\n1. Reach Splash.",
+            expected_result="Splash screen visible.",
+            test_data=json.dumps({
+                "category": "navigation",
+                "navigation_path": [{"kind": "clean_state_init"}, {"kind": "launch"}, {"kind": "sync_target", "screen_id": s1.id, "anchors": [["ID", "splash_logo", "splash_logo"]], "is_transient": True}],
+                "actions": [{"kind": "navigate", "target_screen_id": s1.id, "steps": [{"kind": "nav", "text": "Entry"}]}],
+                "assertions": [{"kind": "screen_visible", "screen_code": "S01"}],
+            }),
+        )
+        db.add_all([tc_fix, tc_tr])
+        db.commit()
+        sc_fix = generate_script_for_case(db, tc_fix, platform="android")
+        sc_tr = generate_script_for_case(db, tc_tr, platform="android")
+        code_fix = read_script_content(sc_fix)
+        code_tr = read_script_content(sc_tr)
+        assert "import os\n" in code_fix and "os.getenv('FIXTURE_INVALID_PASSWORD')" in code_fix
+        assert "assert_screen_loaded(" in code_tr

@@ -62,6 +62,7 @@ def _blocked_reason(result: ExecutionResult) -> str:
 
 
 def write_junit(execution: Execution, results: list[ExecutionResult]) -> str:
+    not_executed = sum(1 for r in results if r.status == "not_executed")
     suite = ET.Element(
         "testsuite",
         {
@@ -69,7 +70,7 @@ def write_junit(execution: Execution, results: list[ExecutionResult]) -> str:
             "tests": str(execution.total),
             "failures": str(execution.failed),
             "errors": str(execution.error_infra),
-            "skipped": str(execution.skipped + execution.blocked),
+            "skipped": str((execution.skipped or 0) + (execution.blocked or 0) + not_executed),
             "time": str(execution.duration_s or 0),
         },
     )
@@ -86,14 +87,14 @@ def write_junit(execution: Execution, results: list[ExecutionResult]) -> str:
         if result.status == "failed":
             failure = ET.SubElement(case, "failure", {"message": result.failure_kind or "failed"})
             failure.text = result.message or ""
-        elif result.status == "error":
+        elif result.status in {"error", "error_infra"}:
             error = ET.SubElement(case, "error", {"message": result.failure_kind or "infra"})
             error.text = result.message or ""
-        elif result.status in {"skipped", "blocked"}:
+        elif result.status in {"skipped", "blocked", "not_executed", "cancelled"}:
             skipped = ET.SubElement(
                 case,
                 "skipped",
-                {"message": _blocked_reason(result) or result.status},
+                {"message": _blocked_reason(result) or result.message or result.status},
             )
             skipped.text = result.message or result.failure_kind or ""
     out = _run_dir(execution) / "junit.xml"
@@ -144,6 +145,13 @@ def write_html(
             f"<td>{r.duration_s or 0:.2f}s</td>"
             "</tr>"
         )
+    not_executed = sum(1 for r in ordered if r.status == "not_executed")
+    valid_product_total = (execution.passed or 0) + (execution.failed or 0)
+    product_pass_rate = (
+        round((execution.passed / valid_product_total) * 100, 2)
+        if valid_product_total and execution.passed is not None
+        else None
+    )
     executed = (
         (execution.passed or 0)
         + (execution.failed or 0)
@@ -151,14 +159,19 @@ def write_html(
         + (execution.skipped or 0)
         + (execution.error_infra or 0)
     )
-    pass_rate = (
+    overall_rate = (
         round((execution.passed / executed) * 100, 2) if executed and execution.passed is not None else None
     )
     pass_rate_html = (
-        f"<div>Pass rate (this run): {pass_rate}% "
-        f"(passed ÷ passed+failed+blocked+skipped+infra = {execution.passed}/{executed})</div>"
-        if pass_rate is not None
-        else "<div>Pass rate (this run): n/a — no executed cases</div>"
+        f"<div>Product pass rate (completed valid assertions): {product_pass_rate}% "
+        f"(passed / (passed + test failed) = {execution.passed}/{valid_product_total})</div>"
+        if product_pass_rate is not None
+        else "<div>Product pass rate: Not Available — 0 valid product assertion checks completed</div>"
+    )
+    overall_rate_html = (
+        f"<div>Overall run pass rate (incl. blocked/skipped/infra): {overall_rate}% ({execution.passed}/{executed})</div>"
+        if overall_rate is not None
+        else "<div>Overall run pass rate: n/a</div>"
     )
     title = execution_report_title(execution.project.name if execution.project else None)
     body = f"""<!DOCTYPE html>
@@ -175,6 +188,7 @@ th{{background:#0b1f3a;color:#fff}}
 .failed{{color:#b42318;font-weight:600}}
 .blocked{{color:#b54708;font-weight:600}}
 .skipped{{color:#475467;font-weight:600}}
+.not_executed{{color:#64748b;font-weight:600}}
 .error{{color:#7a271a;font-weight:600}}
 </style></head><body>
 <h1>{html.escape(title)}</h1>
@@ -187,8 +201,9 @@ th{{background:#0b1f3a;color:#fff}}
 <div>Execution Mode: {html.escape(getattr(execution, 'execution_mode', None) or 'protected_engine')}{f" · Retry of {html.escape(execution.retry_of_run_id)}" if getattr(execution, 'retry_of_run_id', None) else ''}</div>
 <div>Log File: {html.escape(execution.log_path or 'n/a')}</div>
 <div>Status: {html.escape(execution.status)}</div>
-<div>Passed/Failed/Blocked/Skipped/Infra: {execution.passed}/{execution.failed}/{execution.blocked}/{execution.skipped}/{execution.error_infra}</div>
+<div>Passed/Test Failed/Blocked/Skipped/Infra Error/Not Executed: {execution.passed}/{execution.failed}/{execution.blocked}/{execution.skipped}/{execution.error_infra}/{not_executed}</div>
 {pass_rate_html}
+{overall_rate_html}
 <div>Generated: {datetime.now(timezone.utc).isoformat()}</div>
 </div>
 <div class='note'>Cases ordered by DFD/module order when available. Blocked reasons come from failure_kind + message. No invented suite coverage %.</div>
@@ -214,6 +229,13 @@ def write_excel(
     ordered = _ordered_results(results, meta)
     wb = Workbook()
 
+    not_executed_xl = sum(1 for r in ordered if r.status == "not_executed")
+    valid_product_total = (execution.passed or 0) + (execution.failed or 0)
+    product_pass_rate = (
+        round((execution.passed or 0) / valid_product_total * 100, 2)
+        if valid_product_total
+        else "Not Available"
+    )
     executed = (
         (execution.passed or 0)
         + (execution.failed or 0)
@@ -241,12 +263,14 @@ def write_excel(
     summary.append(["Retry Of Run ID", getattr(execution, "retry_of_run_id", None)])
     summary.append(["Log Path", execution.log_path])
     summary.append(["Passed", execution.passed])
-    summary.append(["Failed", execution.failed])
+    summary.append(["Test Failed", execution.failed])
     summary.append(["Blocked", execution.blocked])
     summary.append(["Skipped", execution.skipped])
-    summary.append(["Infra Errors", execution.error_infra])
+    summary.append(["Infrastructure Errors", execution.error_infra])
+    summary.append(["Not Executed", not_executed_xl])
     summary.append(["Duration (s)", execution.duration_s])
-    summary.append(["Pass rate % (this run)", pass_rate])
+    summary.append(["Product Pass Rate % (completed valid checks)", product_pass_rate])
+    summary.append(["Overall Run Rate % (this run)", pass_rate])
     summary.append(["Note", "Actual run evidence only; never implies physical execution from static validation."])
 
     # 2. Manual Test Case Results (consolidated sheet for direct manual-sheet comparison)
@@ -355,11 +379,11 @@ def write_excel(
 
     # 6. Blocked-Skipped Cases
     ws_block = wb.create_sheet("Blocked-Skipped Cases")
-    ws_block.append(["Case ID", "Module", "Status", "Kind", "Blocked / Skipped Reason"])
+    ws_block.append(["Case ID", "Module", "Status", "Kind", "Blocked / Skipped / Not Executed Reason"])
     for r in ordered:
-        if r.status in {"blocked", "skipped"}:
+        if r.status in {"blocked", "skipped", "not_executed", "cancelled"}:
             tc = meta.get(r.case_id)
-            ws_block.append([r.case_id, tc.module if tc else "", r.status, r.failure_kind, _blocked_reason(r)])
+            ws_block.append([r.case_id, tc.module if tc else "", r.status, r.failure_kind, _blocked_reason(r) or r.message or r.status])
 
     # 7. Device Information
     ws_dev = wb.create_sheet("Device Information")

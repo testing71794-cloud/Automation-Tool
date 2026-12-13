@@ -87,19 +87,148 @@ export function AiActionButton({
           {cancelling ? 'Cancelling…' : 'Cancel'}
         </Button>
       )}
-      {error && <span className="text-xs text-fail">{error}</span>}
-      {result && <AiResultDialog result={result} onClose={() => setResult(null)} onChanged={onChanged} />}
+      {error && (
+        <span className="inline-flex items-center gap-1.5 text-xs text-fail">
+          <span>{error}</span>
+          <Button size="sm" variant="ghost" onClick={run}>
+            Retry
+          </Button>
+        </span>
+      )}
+      {result && (
+        <AiResultDialog
+          result={result}
+          onClose={() => setResult(null)}
+          onChanged={onChanged}
+          onRetry={() => {
+            setResult(null)
+            void run()
+          }}
+        />
+      )}
     </>
   )
 }
 
-export function AiResultDialog({ result, onClose, onChanged }: { result: AiActionResult; onClose: () => void; onChanged?: () => void }) {
+function SuggestionStructuredBody({ s }: { s: AiModuleSuggestion }) {
+  const p = s.payload || {}
+  const origSteps: string[] = Array.isArray(p.original_steps) ? p.original_steps : []
+  const impSteps: string[] = Array.isArray(p.improved_steps) ? p.improved_steps : Array.isArray(p.steps) ? p.steps : []
+  const origExp = typeof p.original_expected === 'string' ? p.original_expected : ''
+  const impExp = typeof p.improved_expected === 'string' ? p.improved_expected : typeof p.expected === 'string' ? p.expected : ''
+  const origObj = typeof p.original_objective === 'string' ? p.original_objective : ''
+  const ev = typeof p.evidence === 'string' ? p.evidence : ''
+  const impact = typeof p.approval_impact === 'string' && p.approval_impact && p.approval_impact !== 'none' ? p.approval_impact : ''
+
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge className="text-[10px]">{s.kind}</Badge>
+        {p.severity && (
+          <Badge className="text-[10px] uppercase">
+            {String(p.severity)}
+          </Badge>
+        )}
+        {(p.case_id || s.target_ref) && (
+          <span className="font-mono font-semibold text-navy-950 dark:text-white">
+            {p.case_id || `${s.target_type}: ${s.target_ref}`}
+          </span>
+        )}
+        {impact && (
+          <Badge className="text-[10px] bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
+            Approval impact: {impact.replace(/_/g, ' ')}
+          </Badge>
+        )}
+        <Badge className="text-[10px] ml-auto">{s.status}</Badge>
+      </div>
+      {origObj && (
+        <div className="text-[11px] text-muted">
+          <span className="font-semibold">Objective:</span> {origObj}
+        </div>
+      )}
+      {s.summary && <div className="text-navy-950 dark:text-slate-100">{s.summary}</div>}
+      {(origSteps.length > 0 || impSteps.length > 0) && (
+        <div className="grid sm:grid-cols-2 gap-2 pt-1">
+          {origSteps.length > 0 && (
+            <div className="rounded border border-border bg-slate-50/70 dark:bg-slate-900/50 p-2">
+              <div className="font-semibold text-[11px] text-muted mb-1">Original Steps</div>
+              <ul className="space-y-0.5 text-[11px] list-disc pl-4">
+                {origSteps.slice(0, 12).map((st, idx) => (
+                  <li key={idx}>{st}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {impSteps.length > 0 && (
+            <div className="rounded border border-emerald-300/60 dark:border-emerald-800/60 bg-emerald-50/40 dark:bg-emerald-950/20 p-2">
+              <div className="font-semibold text-[11px] text-emerald-800 dark:text-emerald-200 mb-1">
+                {s.kind === 'gap_case' ? 'Proposed Steps' : 'Improved Steps'}
+              </div>
+              <ul className="space-y-0.5 text-[11px] list-disc pl-4">
+                {impSteps.slice(0, 12).map((st, idx) => (
+                  <li key={idx}>{st}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+      {(origExp || impExp) && (
+        <div className="grid sm:grid-cols-2 gap-2">
+          {origExp && (
+            <div className="rounded border border-border bg-slate-50/70 dark:bg-slate-900/50 p-2">
+              <div className="font-semibold text-[11px] text-muted mb-0.5">Original Expected</div>
+              <div className="text-[11px]">{origExp}</div>
+            </div>
+          )}
+          {impExp && (
+            <div className="rounded border border-emerald-300/60 dark:border-emerald-800/60 bg-emerald-50/40 dark:bg-emerald-950/20 p-2">
+              <div className="font-semibold text-[11px] text-emerald-800 dark:text-emerald-200 mb-0.5">
+                {s.kind === 'gap_case' ? 'Proposed Expected Result' : 'Improved Expected Result'}
+              </div>
+              <div className="text-[11px]">{impExp}</div>
+            </div>
+          )}
+        </div>
+      )}
+      {s.reasoning && <div className="text-muted">Recommendation: {s.reasoning}</div>}
+      {ev && <div className="text-[11px] text-muted">Supporting evidence: {ev}</div>}
+    </div>
+  )
+}
+
+export function AiResultDialog({
+  result,
+  onClose,
+  onChanged,
+  onRetry,
+}: {
+  result: AiActionResult
+  onClose: () => void
+  onChanged?: () => void
+  onRetry?: () => void
+}) {
   const [items, setItems] = useState<AiModuleSuggestion[]>(result.suggestions)
   const [editing, setEditing] = useState<number | null>(null)
   const [draft, setDraft] = useState('')
   const [msg, setMsg] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
   const ai = result.ai
   const det = result.deterministic || {}
+  const detFindings: Record<string, any>[] = Array.isArray(det.findings) ? det.findings : []
+  const priorDecided = result.previously_decided_suggestions || []
+  const casesAnalyzed = result.cases_analyzed ?? (typeof det.cases === 'number' ? det.cases : null)
+  const isAiFailure = Boolean(ai && !['ok', 'cached'].includes(ai.status))
+  const noIssues =
+    result.no_issues_message ||
+    (!isAiFailure &&
+    detFindings.length === 0 &&
+    items.length === 0 &&
+    priorDecided.length === 0 &&
+    !result.explanation &&
+    !result.diff
+      ? 'No issues found. The selected test cases comply with the current portal rules.'
+      : null)
+
   const decide = async (s: AiModuleSuggestion, act: 'accept' | 'edit' | 'reject') => {
     try {
       let payload: Record<string, unknown> | undefined
@@ -119,7 +248,12 @@ export function AiResultDialog({ result, onClose, onChanged }: { result: AiActio
       <div className="w-full max-w-3xl rounded-xl bg-surface border border-border shadow-xl">
         <div className="flex items-center justify-between border-b border-border px-5 py-3">
           <div className="space-y-0.5">
-            <div className="font-semibold text-sm">{result.label}</div>
+            <div className="font-semibold text-sm flex items-center gap-2">
+              <span>{result.operation || result.label}</span>
+              {casesAnalyzed != null && (
+                <Badge className="text-[10px]">{casesAnalyzed} case(s) analyzed</Badge>
+              )}
+            </div>
             <div className="text-xs text-muted">
               Resolved by <strong>{result.resolved_by}</strong>
               {result.provider && (
@@ -144,10 +278,43 @@ export function AiResultDialog({ result, onClose, onChanged }: { result: AiActio
         <div className="p-5 space-y-3 text-xs">
           {msg && <AlertBanner tone={msg.tone} message={msg.text} />}
           {!result.availability.available && <AlertBanner tone="warning" message={result.availability.reason || 'AI unavailable'} />}
-          {ai && ai.status !== 'ok' && ai.status !== 'cached' && (
-            <AlertBanner tone="warning" title={`AI ${ai.status}`} message={ai.message || 'No AI output — manual QA required.'} />
+          {isAiFailure && ai && (
+            <AlertBanner
+              tone="warning"
+              title={`AI ${ai.status}`}
+              message={ai.message || 'No AI output — manual QA required.'}
+              action={
+                onRetry ? (
+                  <Button size="sm" variant="secondary" onClick={onRetry}>
+                    Retry
+                  </Button>
+                ) : undefined
+              }
+            />
           )}
-          <details open={!ai || !['ok', 'cached'].includes(ai.status)}>
+          {noIssues && <AlertBanner tone="success" message={noIssues} />}
+          {result.ai_summary && (
+            <div className="rounded-lg border border-border bg-slate-50/60 dark:bg-slate-900/50 p-3 space-y-1">
+              <div className="font-semibold">Summary</div>
+              <p>{result.ai_summary}</p>
+            </div>
+          )}
+          {detFindings.length > 0 && (
+            <div className="rounded-lg border border-border p-3 space-y-1.5">
+              <div className="font-semibold">Deterministic findings ({detFindings.length})</div>
+              <ul className="space-y-1 max-h-48 overflow-y-auto">
+                {detFindings.slice(0, 30).map((f, idx) => (
+                  <li key={idx} className="flex flex-wrap items-start gap-1.5">
+                    <Badge className="text-[10px]">{f.issue_type || 'finding'}</Badge>
+                    {f.case_id && <span className="font-mono font-semibold">{f.case_id}</span>}
+                    {f.screen && <span className="text-muted">[{f.screen}]</span>}
+                    <span>{f.description}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <details>
             <summary className="cursor-pointer font-semibold">Deterministic evidence (priority 1–4)</summary>
             <pre className="mt-2 max-h-56 overflow-auto rounded bg-slate-50 dark:bg-slate-900 p-2 whitespace-pre-wrap">
               {JSON.stringify(det, null, 2)}
@@ -171,16 +338,10 @@ export function AiResultDialog({ result, onClose, onChanged }: { result: AiActio
               ))}
             </div>
           )}
-          {items.length > 0 && <div className="font-semibold">Suggestions & affected records ({items.length})</div>}
+          {items.length > 0 && <div className="font-semibold">Actionable suggestions ({items.length})</div>}
           {items.map((s) => (
-            <div key={s.id} className="rounded-lg border border-border p-3 space-y-1.5">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge className="text-[10px]">{s.kind}</Badge>
-                {s.target_ref && <span className="font-mono">{s.target_type}: {s.target_ref}</span>}
-                <Badge className="text-[10px] ml-auto">{s.status}</Badge>
-              </div>
-              <div>{s.summary}</div>
-              {s.reasoning && <div className="text-muted">Evidence / recommendation: {s.reasoning}</div>}
+            <div key={s.id} className="rounded-lg border border-border p-3 space-y-2">
+              <SuggestionStructuredBody s={s} />
               {editing === s.id ? (
                 <div className="space-y-1.5">
                   <textarea
@@ -222,9 +383,23 @@ export function AiResultDialog({ result, onClose, onChanged }: { result: AiActio
               )}
             </div>
           ))}
+          {priorDecided.length > 0 && (
+            <details open={items.length === 0}>
+              <summary className="cursor-pointer font-semibold text-muted">
+                Previously reviewed suggestions ({priorDecided.length})
+              </summary>
+              <div className="mt-2 space-y-2 max-h-56 overflow-y-auto">
+                {priorDecided.slice(0, 20).map((s) => (
+                  <div key={s.id} className="rounded-lg border border-border p-2.5">
+                    <SuggestionStructuredBody s={s} />
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
           <p className="text-[11px] text-muted">
             AI suggestions are not approved requirements. Accepting a missing test case creates a new draft (new ID) that still
-            passes NAV-PATH-001 and approval gates; other acceptances are recorded only. Locators are never changed by AI.
+            passes NAV-PATH-001 and approval gates; accepted test improvements normalize via UI-LOC-001/NAV-PATH-001 before saving. Locators are never changed by AI.
           </p>
         </div>
       </div>

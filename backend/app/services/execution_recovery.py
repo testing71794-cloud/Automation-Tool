@@ -64,19 +64,71 @@ def classify_execution_failure(error_text: str | None, exit_code: int | None = N
     txt = (error_text or "").lower()
     if (
         "instrumentation process is not running" in txt
+        or "instrumentation process cannot be initialized" in txt
         or "cannot be proxied to uiautomator2 server" in txt
-        or "uiautomator2" in txt and ("crashed" in txt or "not running" in txt)
+        or "uiautomation not connected" in txt
+        or "uiautomationservice" in txt
+        or ("already registered" in txt and "uiautomation" in txt)
+        or ("uiautomator2" in txt and any(tok in txt for tok in ("crashed", "not running", "terminated", "exited")))
     ):
         cat = CAT_INSTRUMENTATION_CRASH
-    elif any(tok in txt for tok in ("device offline", "device not found", "adb error", "device unauthorized", "no devices/emulators")):
+    elif (
+        any(
+            tok in txt
+            for tok in (
+                "device offline",
+                "device not found",
+                "adb error",
+                "adb.exe: error",
+                "device unauthorized",
+                "no devices/emulators",
+                "adb returned non-zero",
+                "error: closed",
+                "error: device",
+            )
+        )
+        or bool(re.search(r"device\s+['\"]?[^'\"\s]+['\"]?\s+not found", txt))
+    ):
         cat = CAT_DEVICE_DISCONNECT
-    elif any(tok in txt for tok in ("invalid session id", "session not created", "socket hang up", "econnreset", "connection refused", "proxy")):
+    elif any(
+        tok in txt
+        for tok in (
+            "invalid session id",
+            "session not created",
+            "sessionnotcreatedexception",
+            "socket hang up",
+            "econnreset",
+            "connection refused",
+            "could not proxy command to the remote server",
+            "cannot proxy",
+        )
+    ):
         cat = CAT_APPIUM_SESSION
-    elif any(tok in txt for tok in ("readtimeouterror", "infrastructure timeout", "command timed out", "adbexectimeout")):
+    elif any(
+        tok in txt
+        for tok in (
+            "readtimeouterror",
+            "infrastructure timeout",
+            "command timed out",
+            "adbexectimeout",
+            "uiautomator2serverlaunchtimeout",
+            "uiautomator2serverinstalltimeout",
+            "uiautomator2serverreadtimeout",
+            "pytest timed out after",
+        )
+    ):
         cat = CAT_INFRA_TIMEOUT
-    elif "nav-path-001" in txt or "did not load" in txt or "navigation" in txt and "failed" in txt:
+    elif "nav-path-001" in txt or "did not load" in txt or ("navigation" in txt and "failed" in txt):
         cat = CAT_NAVIGATION_FAILURE
-    elif any(tok in txt for tok in ("nosuchelementexception", "locator not found", "unable to locate element")):
+    elif any(
+        tok in txt
+        for tok in (
+            "nosuchelementexception",
+            "locator not found",
+            "unable to locate element",
+            "runtime locator validation failed",
+        )
+    ):
         cat = CAT_LOCATOR_NOT_FOUND
     else:
         cat = CAT_APP_ASSERTION
@@ -84,6 +136,13 @@ def classify_execution_failure(error_text: str | None, exit_code: int | None = N
     is_infra = cat in RECOVERABLE_INFRA_CATEGORIES
     return {
         "category": cat,
+        "failure_kind": "infra"
+        if is_infra
+        else (
+            "locator"
+            if cat == CAT_LOCATOR_NOT_FOUND
+            else ("navigation" if cat == CAT_NAVIGATION_FAILURE else "assertion")
+        ),
         "is_infrastructure_failure": is_infra,
         "recoverable": is_infra,
         "invalidate_figma_locators": False,  # NEVER invalidate Figma IDs due to runtime/infra failures
@@ -158,10 +217,12 @@ def collect_independent_adb_artifacts(
     capabilities: dict[str, Any] | None = None,
     adb_path: str | None = None,
     runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    allow_uiautomator_dump: bool = False,
 ) -> dict[str, Any]:
     """Capture screenshot, logcat, instrumentation status, and redacted metadata directly via ADB.
 
-    Works even when UiAutomator2 / Appium session has completely crashed.
+    By default skips `adb shell uiautomator dump` so diagnostic capture cannot contend with or
+    kill an active UiAutomator2 UiAutomation binder on Android 15/16.
     """
     artifact_dir.mkdir(parents=True, exist_ok=True)
     adb = adb_path or resolve_adb_binary().get("adb_path") or "adb"
@@ -191,16 +252,17 @@ def collect_independent_adb_artifacts(
     except Exception as exc:
         artifacts["errors"].append(f"screencap error: {exc}")
 
-    # 1b. UI XML hierarchy dump (independent of Appium)
-    xml_file = artifact_dir / f"{prefix}_page_source.xml"
-    try:
-        runner([adb, "-s", udid, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"], capture_output=True, text=True, timeout=10)
-        res = runner([adb, "-s", udid, "exec-out", "cat", "/sdcard/window_dump.xml"], capture_output=True, text=True, timeout=10)
-        if res.returncode == 0 and (res.stdout or "").strip():
-            xml_file.write_text(res.stdout, encoding="utf-8", errors="replace")
-            artifacts["xml_path"] = str(xml_file)
-    except Exception as exc:
-        artifacts["errors"].append(f"xml dump error: {exc}")
+    # 1b. Optional UI XML hierarchy dump (disabled by default to avoid UiAutomation binder collision)
+    if allow_uiautomator_dump:
+        xml_file = artifact_dir / f"{prefix}_page_source.xml"
+        try:
+            runner([adb, "-s", udid, "shell", "uiautomator", "dump", "/sdcard/window_dump.xml"], capture_output=True, text=True, timeout=10)
+            res = runner([adb, "-s", udid, "exec-out", "cat", "/sdcard/window_dump.xml"], capture_output=True, text=True, timeout=10)
+            if res.returncode == 0 and (res.stdout or "").strip():
+                xml_file.write_text(res.stdout, encoding="utf-8", errors="replace")
+                artifacts["xml_path"] = str(xml_file)
+        except Exception as exc:
+            artifacts["errors"].append(f"xml dump error: {exc}")
 
     # 2. Android logcat (recent 400 lines including crash buffer)
     logcat_file = artifact_dir / f"{prefix}_logcat.txt"
@@ -262,19 +324,20 @@ def run_with_automatic_recovery(
     while True:
         res = execute_fn(attempt)
         status = (res.get("status") or "").lower()
-        if status == "passed":
+        if status in {"passed", "skipped", "blocked"}:
             return {
-                "final_result": "passed",
-                "original_result": attempts_log[0]["status"] if attempts_log else "passed",
-                "failure_category": None,
+                "final_result": status,
+                "original_result": attempts_log[0]["status"] if attempts_log else status,
+                "failure_category": res.get("failure_kind") if status != "passed" else None,
                 "recovery_attempts": attempt,
                 "attempts": attempts_log + [res],
                 "artifacts": [a.get("artifacts") for a in attempts_log if a.get("artifacts")],
             }
 
         classification = classify_execution_failure(res.get("error"), res.get("exit_code"))
-        artifacts = capture_artifacts_fn(attempt, res)
-        entry = {**res, "classification": classification, "artifacts": artifacts, "attempt": attempt}
+        res_with_kind = {**res, "failure_kind": classification["failure_kind"]}
+        artifacts = capture_artifacts_fn(attempt, res_with_kind)
+        entry = {**res_with_kind, "classification": classification, "artifacts": artifacts, "attempt": attempt}
         attempts_log.append(entry)
 
         if not classification["recoverable"]:

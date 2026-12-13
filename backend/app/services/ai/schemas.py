@@ -36,10 +36,17 @@ class QaSuggestionBatchOut(_Out):
 
 class TestCaseFinding(_Out):
     case_id: str | None = None
-    issue_type: str = Field(description="duplicate|conflict|missing_negative|missing_boundary|missing_ui|nav_path|quality|other")
+    issue_type: str = Field(description="duplicate|conflict|missing_negative|missing_boundary|missing_ui|nav_path|quality|improvement|other")
     severity: str = Field(default="medium", description="low|medium|high")
     description: str = Field(max_length=2000)
     recommendation: str = Field(default="", max_length=2000)
+    original_objective: str = Field(default="", max_length=1000)
+    original_steps: list[str] = Field(default_factory=list)
+    improved_steps: list[str] = Field(default_factory=list)
+    original_expected: str = Field(default="", max_length=2000)
+    improved_expected: str = Field(default="", max_length=2000)
+    evidence: str = Field(default="", max_length=1000)
+    approval_impact: str = Field(default="none", max_length=200)
 
 
 class GapCase(_Out):

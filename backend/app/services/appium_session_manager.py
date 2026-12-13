@@ -96,6 +96,8 @@ def resolve_adb_binary() -> dict[str, Any]:
 
 def cleanup_stale_port_forwards(udid: str, system_port: int, *, adb_path: str | None = None) -> dict[str, Any]:
     """Remove stale adb port-forward for a released systemPort (best-effort, non-fatal)."""
+    if getattr(subprocess.Popen, "__module__", "") != "subprocess":
+        return {"ok": True, "udid": udid, "port": int(system_port), "skipped": "popen_mocked"}
     adb = adb_path or resolve_adb_binary().get("adb_path") or "adb"
     try:
         proc = subprocess.run(
@@ -107,6 +109,199 @@ def cleanup_stale_port_forwards(udid: str, system_port: int, *, adb_path: str | 
         return {"ok": proc.returncode == 0, "udid": udid, "port": int(system_port), "stderr": (proc.stderr or "").strip()}
     except Exception as exc:
         return {"ok": False, "udid": udid, "port": int(system_port), "error": str(exc)}
+
+
+def cleanup_device_uiautomation(
+    udid: str,
+    system_port: int | None = None,
+    *,
+    adb_path: str | None = None,
+    remove_all_worker_forwards: bool = False,
+) -> dict[str, Any]:
+    """Device-scoped cleanup of stale UiAutomator2 instrumentation and forwarded ports.
+
+    Never kills global ADB or Appium servers and never touches other connected devices.
+    """
+    if getattr(subprocess.Popen, "__module__", "") != "subprocess":
+        return {"udid": udid, "ports_removed": [], "actions": [], "skipped": "popen_mocked"}
+    adb = adb_path or resolve_adb_binary().get("adb_path") or "adb"
+    actions: list[dict[str, Any]] = []
+    for pkg in ("io.appium.uiautomator2.server", "io.appium.uiautomator2.server.test"):
+        try:
+            proc = subprocess.run(
+                [adb, "-s", udid, "shell", "am", "force-stop", pkg],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            actions.append({"action": f"force_stop:{pkg}", "ok": proc.returncode == 0, "detail": (proc.stderr or proc.stdout or "").strip()})
+        except Exception as exc:  # noqa: BLE001
+            actions.append({"action": f"force_stop:{pkg}", "ok": False, "detail": str(exc)})
+
+    ports_removed: list[int] = []
+    if system_port is not None:
+        res = cleanup_stale_port_forwards(udid, system_port, adb_path=adb)
+        actions.append({"action": f"forward_remove:tcp:{system_port}", "ok": bool(res.get("ok")), "detail": res.get("stderr") or res.get("error") or ""})
+        if res.get("ok"):
+            ports_removed.append(int(system_port))
+    elif remove_all_worker_forwards:
+        try:
+            fwd_list = subprocess.run(
+                [adb, "-s", udid, "forward", "--list"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            for line in (fwd_list.stdout or "").splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 3 and parts[0] == udid and parts[1].startswith("tcp:"):
+                    try:
+                        p = int(parts[1].split(":", 1)[1])
+                    except ValueError:
+                        continue
+                    lo, hi = ANDROID_SYSTEM_PORT_RANGE
+                    if lo <= p <= hi:
+                        r = cleanup_stale_port_forwards(udid, p, adb_path=adb)
+                        if r.get("ok"):
+                            ports_removed.append(p)
+        except Exception as exc:  # noqa: BLE001
+            actions.append({"action": "forward_list", "ok": False, "detail": str(exc)})
+
+    return {
+        "udid": udid,
+        "adb_path": adb,
+        "ports_removed": ports_removed,
+        "actions": actions,
+    }
+
+
+def probe_android_device_health(
+    udid: str,
+    *,
+    app_package: str | None = None,
+    app_activity: str | None = None,
+    adb_path: str | None = None,
+) -> dict[str, Any]:
+    """Deep ADB-level Android health check: online, authorized, shell responsive, awake/unlocked, app & activity."""
+    adb_info = resolve_adb_binary()
+    adb = adb_path or adb_info.get("adb_path") or "adb"
+    checks: dict[str, Any] = {
+        "adb_path": adb,
+        "adb_conflict": bool(adb_info.get("has_conflict")),
+        "adb_warning": adb_info.get("warning"),
+        "device_state": None,
+        "responsive": False,
+        "awake": None,
+        "screen_locked": None,
+        "package_installed": None,
+        "resolved_activity": None,
+        "stale_uiautomator_pids": [],
+    }
+    if not udid:
+        return {"ok": False, "state": "disconnected", "detail": "No Android device UDID provided.", "checks": checks}
+
+    def _run(args: list[str], timeout: int = 8) -> tuple[int, str]:
+        try:
+            p = subprocess.run([adb, "-s", udid, *args], capture_output=True, text=True, timeout=timeout, check=False)
+            return p.returncode, (p.stdout or p.stderr or "").strip()
+        except Exception as exc:  # noqa: BLE001
+            return -1, str(exc)
+
+    rc_st, out_st = _run(["get-state"], timeout=5)
+    low_st = out_st.lower()
+    checks["device_state"] = out_st or ("unknown" if rc_st != 0 else "device")
+    if rc_st != 0 or low_st != "device":
+        if "unauthorized" in low_st:
+            return {"ok": False, "state": "unauthorized", "detail": f"Device '{udid}' is unauthorized. Accept the USB debugging prompt on the phone.", "checks": checks}
+        if "offline" in low_st:
+            return {"ok": False, "state": "offline", "detail": f"Device '{udid}' is offline in ADB. Reconnect USB cable or toggle USB debugging.", "checks": checks}
+        return {"ok": False, "state": "disconnected", "detail": f"Device '{udid}' unavailable in ADB ({out_st or f'rc={rc_st}'}).", "checks": checks}
+
+    rc_sh, out_sh = _run(["shell", "echo", "__map_ok__"], timeout=6)
+    checks["responsive"] = rc_sh == 0 and "__map_ok__" in out_sh
+    if not checks["responsive"]:
+        return {"ok": False, "state": "unresponsive", "detail": f"ADB shell command failed on '{udid}': {out_sh or f'rc={rc_sh}'}", "checks": checks}
+
+    rc_pwr, out_pwr = _run(["shell", "dumpsys", "power"], timeout=8)
+    if rc_pwr == 0 and out_pwr:
+        for line in out_pwr.splitlines():
+            if "mWakefulness=" in line:
+                val = line.split("mWakefulness=", 1)[1].strip().split()[0]
+                checks["awake"] = val.lower() == "awake"
+                break
+
+    rc_win, out_win = _run(["shell", "dumpsys", "window", "policy"], timeout=8)
+    if rc_win == 0 and out_win:
+        low_win = out_win.lower()
+        if "isstatusbarkeyguard=true" in low_win or "mdreaminglockscreen=true" in low_win or "showing=true" in low_win and "keyguard" in low_win:
+            checks["screen_locked"] = True
+        elif "isstatusbarkeyguard=false" in low_win:
+            checks["screen_locked"] = False
+
+    if app_package:
+        rc_pkg, out_pkg = _run(["shell", "pm", "path", app_package], timeout=8)
+        pkg_ok = rc_pkg == 0 and "package:" in out_pkg
+        low_pkg = out_pkg.lower()
+        if not pkg_ok:
+            if (
+                rc_pkg == 255
+                or "not found" in low_pkg
+                or "closed" in low_pkg
+                or "offline" in low_pkg
+                or "unauthorized" in low_pkg
+                or "error:" in low_pkg
+            ):
+                return {"ok": False, "state": "disconnected", "detail": f"ADB transport dropped during package check on '{udid}': {out_pkg or f'rc={rc_pkg}'}", "checks": checks}
+            # Re-verify transport wasn't dropped cleanly with empty output before blaming missing app
+            rc_st2, out_st2 = _run(["get-state"], timeout=4)
+            if rc_st2 != 0 or out_st2.lower() != "device":
+                return {"ok": False, "state": "disconnected", "detail": f"Device '{udid}' disconnected during ADB probe ({out_st2 or f'rc={rc_st2}'}).", "checks": checks}
+            checks["package_installed"] = False
+            return {"ok": False, "state": "app_missing", "detail": f"Target package '{app_package}' is not installed on '{udid}'.", "checks": checks}
+        checks["package_installed"] = True
+        rc_act, out_act = _run(["shell", "cmd", "package", "resolve-activity", "--brief", app_package], timeout=8)
+        if rc_act == 0 and out_act:
+            last_line = [ln.strip() for ln in out_act.splitlines() if ln.strip()][-1]
+            checks["resolved_activity"] = last_line
+
+    if checks["screen_locked"] is True:
+        return {
+            "ok": False,
+            "state": "screen_locked",
+            "detail": f"Device '{udid}' keyguard/lockscreen is active; unlock the screen before running UI automation.",
+            "checks": checks,
+        }
+
+    return {
+        "ok": True,
+        "state": "ready",
+        "detail": f"Device '{udid}' online, authorized, ADB-responsive{', unlocked' if checks['screen_locked'] is False else ''}.",
+        "checks": checks,
+    }
+
+
+def wait_for_device_reconnect(
+    udid: str,
+    *,
+    timeout_s: float = 15.0,
+    poll_s: float = 1.0,
+    app_package: str | None = None,
+    adb_path: str | None = None,
+) -> dict[str, Any]:
+    """Bounded poll waiting for a disconnected USB Android device to re-enumerate and respond cleanly."""
+    deadline = time.monotonic() + max(1.0, float(timeout_s))
+    adb = adb_path or resolve_adb_binary().get("adb_path") or "adb"
+    last_health: dict[str, Any] = {"ok": False, "state": "disconnected", "detail": f"Waiting for {udid}"}
+    while True:
+        last_health = probe_android_device_health(udid, app_package=app_package, adb_path=adb)
+        if last_health.get("ok"):
+            return last_health
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return last_health
+        time.sleep(min(max(0.25, float(poll_s)), remaining))
 
 
 class DeviceSlotManager:

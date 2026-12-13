@@ -147,10 +147,18 @@ def prepare_clean_app_state(
         base["detail"] = "Device UDID is required to execute clean-state reset."
         return base
 
+    adb_bin = "adb"
+    try:
+        from app.services.appium_session_manager import cleanup_device_uiautomation, resolve_adb_binary
+        adb_bin = resolve_adb_binary().get("adb_path") or "adb"
+        cleanup_device_uiautomation(device_udid, adb_path=adb_bin, remove_all_worker_forwards=True)
+    except Exception:
+        pass
+
     def _adb(args: list[str]) -> tuple[bool, str]:
         try:
             proc = subprocess.run(
-                ["adb", "-s", device_udid, *args],
+                [adb_bin, "-s", device_udid, *args],
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -160,6 +168,14 @@ def prepare_clean_app_state(
             return proc.returncode == 0, out
         except Exception as exc:  # noqa: BLE001
             return False, str(exc)
+
+    # Non-destructive wake if screen fell asleep before Appium session init
+    try:
+        ok_pwr, out_pwr = _adb(["shell", "dumpsys", "power"])
+        if ok_pwr and "mWakefulness=Asleep" in out_pwr:
+            _adb(["shell", "input", "keyevent", "224"])
+    except Exception:
+        pass
 
     # 1. Verify package installed
     ok_pkg, out_pkg = _adb(["shell", "pm", "path", pkg])

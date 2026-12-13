@@ -377,6 +377,31 @@ Deterministic implementation (zero AI tokens): `backend/app/services/navigation_
 
 Launch screen resolution (updated by TC-SEQ-001): Figma `flowStartingPoints`/`prototypeStartNodeID` → unique approved-DFD start edge (`is_start`, mapped) → QA-approved `nav-path:launch-screen` → otherwise blocked.
 
+**PLAT-APPLIC-001 — platform applicability before navigation (Approved Knowledge Base Rule, all projects; KB key `kb:permanent-rule:platform-applicability-before-nav`):**
+
+1. Platform scope is derived from authoritative Figma screen metadata and DFD canonical platform tags (`dfd_canonical.extract_platform_tag`, `universal_tc_rules.detect_screen_platform`) — never from hardcoded project or screen IDs.
+2. Navigation validation, QA clarification generation, approval gates, coverage denominators and script eligibility evaluate applicability **before** treating a case as incomplete or `blocked_by_qa`.
+3. Confirmed non-applicable combinations (e.g. iOS-only screen on Android) return `not_applicable`, set `android_status` / `ios_status` accordingly, and are excluded from platform-specific blockers and script generation — not escalated to QA.
+4. Genuine platform ambiguity (conflicting metadata) may remain `blocked_by_qa`; confirmed non-applicability is never presented as a product question.
+
+Deterministic implementation: `backend/app/services/portal_platform.py`; integrated in `navigation_completeness.validate_case`, `qa_clarification_eligibility.py`, `script_generator.py` (navigation gate), and `test_generator.approve_test_cases`.
+
+**CANON-SCREEN-001 — canonical screen mapping for all test cases (Approved Knowledge Base Rule, all projects; KB key `kb:permanent-rule:canonical-screen-mapping`):**
+
+1. Every test case maintains a persisted `test_data.metadata.canonical_mapping` with target / verification screen IDs, Figma file + node references, platform, navigation path evidence and resolver provenance when uniquely resolvable from approved portal data.
+2. Resolution order: existing `screen_id` → canonical metadata → `figma_reference` node or screen code → unambiguous title/scenario match against project screens — never silent semantic guess when multiple candidates exist.
+3. All generation, import, repair, AI review/improve, sequence apply, NAV-PATH apply and script readiness paths call the same `test_case_canonical` reconciler; internal mapping loss must not create QA questions.
+
+Deterministic implementation: `backend/app/services/test_case_canonical.py` (`resolve_screen_id_for_case`, `reconcile_case_canonical_mapping`, `reconcile_project_canonical_mappings`).
+
+**QA-ELIG-001 — QA clarifies product requirements, not portal defects (Approved Knowledge Base Rule, all projects; KB key `kb:permanent-rule:qa-clarification-eligibility`):**
+
+1. Before creating any navigation or sequence QA question, `clarification_eligible_for_gap` inspects approved Figma data, canonical screen resolution, platform applicability, and existing answers.
+2. Gaps caused by resolvable canonical mapping, platform non-applicability or stale internal state are suppressed; open `nav-path:target-screen:*` rows are auto-reconciled to `dismissed` when mapping resolves (`reconcile_internal_mapping_clarifications`).
+3. Genuine unresolved navigation, behavior, swipe direction, or missing critical locator/oracle gaps remain eligible.
+
+Deterministic implementation: `backend/app/services/qa_clarification_eligibility.py`; wired from `navigation_completeness.ensure_gap_clarifications` and NAV-PATH apply.
+
 <a id="tc-seq-001"></a>**TC-SEQ-001 — test cases in app navigation sequence with full target-screen element verification (Approved Knowledge Base Rule, all projects; KB key `kb:permanent-rule:test-case-sequence-figma-dfd-qa`; depends on NAV-PATH-001, NAV-ERROR-STAY-001 and the navigation resolution priority):**
 
 1. Test cases are created and ordered in the application's navigation sequence.

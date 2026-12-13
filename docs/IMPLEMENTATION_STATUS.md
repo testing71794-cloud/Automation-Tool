@@ -4,6 +4,37 @@
 
 [Project 7 Android developer handoff](PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md) records the three proposed locator mappings and includes a ready-to-send developer note. The eight affected cases remain blocked pending developer confirmation.
 
+## Global Platform Applicability, Canonical Mapping & QA Eligibility — 2026-12-13 (Cursor)
+
+- `portal_platform.py`, `test_case_canonical.py`, `qa_clarification_eligibility.py`; NAV-PATH `not_applicable`; wired through `navigation_completeness.py`, `test_generator.approve_test_cases`, `script_generator.py`, `importer.py`, `test_case_repair.py`.
+- Verified: `test_portal_canonical_global.py` **4/4** (+ related portal rules / incremental **12/12**); protected engine **0 diff**. Live Project 7 QA blocker reconciliation pending non-empty `portal.db`.
+
+## Incremental Test Case Generation & Sync — 2026-12-13 (Cursor)
+
+- `test_case_incremental.py` + `generation_preview` on generate dry-run; active-case inventory dedupe; duplicate `inventory_item_id` filter; fingerprint invalidation on clear-module; Test Cases UI preview confirm + project count refresh.
+- Verified: `test_incremental_generation.py` **2/2**; `tsc --noEmit`.
+
+## Scripts Page KPI Dashboard & Selection — 2026-12-13 (Cursor)
+
+- Platform readiness totals on `GET /api/scripts/summary?platform=` (`get_script_readiness_platform_summary`); `ScriptsPage.tsx` guarded project-scoped load, API-driven KPI strip, no default case-ID preselection, eligible-only **Generate Selected**; optional **Runtime Verified** / **No UI Coverage** cards hidden only at verified zero.
+- Verified: `test_execution_handoff_integration.py` **4/4**; `tsc --noEmit`. Local `portal.db` at session time had `0` `generated_scripts` rows — KPI parity in UI depends on DB script records (on-disk `.py` files alone are not counted).
+
+## P0 Figma DFD URL Ingestion & Canonical Navigation Interpretation — 2026-12-13 (Antigravity)
+
+- Implemented canonical vector/chevron DFD extraction (`dfd_canonical.py`, `dfd_figma_fetch.py`, `dfd_extraction.py`), semantic diffing + stale-edge superseding + Main Flows interactive `action_locator` indexing (`dfd_navigation.py`, `dfd_routes.py`), platform-isolated `NAV-PATH-001` & superseded-DFD guard (`navigation_completeness.py`), `script_helpers_v2.py` missing-locator assertion clarity, and portal DFD Diagnostics / inline Evidence UI (`DfdNavigationSection.tsx`, `FigmaFlowPage.tsx`).
+- Verified live Project 7 `28328:57` (`v47`: `66` connectors, `0` unresolved dir/lbl, `162/162` Android nav-paths complete, `165` scripts with `161` Design Ready & `4` iOS-only Blocked, Excel `data/exports/project_7_test_cases_dfd_v3.xlsx`), live UI (`final_step_89.png`), real-device `ZA222RFQ75` (`run-cafcbb01cbb2`, `run-0898962a7cb9` `4/10` passed, `0` infra errors), `57/57` pytest (9 unfiltered modules), `tsc --noEmit` + `vite build`, and protected engine `0 diff`.
+
+## P0 Runtime Infrastructure, ADB Stability, Preflight, Recovery & Classification — 2026-12-13 (Antigravity)
+
+- Hardened Appium/ADB lifecycle (`appium_session_manager.py`, `clean_state_lifecycle.py`, `execution_recovery.py`, `script_generator.py`, `script_helpers_v2.py`), deep preflight + real-device smoke check (`preflight_reconcile.py`, `unified_connectivity.py`, `script_execution_adapter.py`, `routes.py`), honest `Infra Error` / `Not Executed` / `Product Pass Rate` reporting (`reports.py`, `dashboard.py`), and `Runtime Infrastructure Health` UI (`ExecutionPage.tsx`, `ReportsPage.tsx`, `utils.ts`, `api.ts`).
+- Reconciled `run-5231fa10219f` to `0/0/0/1/3` (`Product Pass Rate: Not Available`); ran 3 consecutive real-device smoke tests (`3/3` passed), original 4 cases (`run-0d6ad6c8da2e`, `0` infra errors), and `10` random cases (`seed=20261213`, `run-d050f95b8e3f`, `0` infra errors) on `ZA222RFQ75`. Protected execution engine: `0 diff`.
+
+## Follow-Up Verification: Routes, AI Cache/Diffs, Layout & Random Script Audits — 2026-12-13 (Antigravity)
+
+- Live backend/frontend restarted on `.venv` (`:8000` `/openapi.json` `200`, `/api/test-cases/fix-coverage-gaps` active, `:5173` Vite); `AppShell.tsx` full-height sidebar scroll, `TestCasesPage.tsx` filters/readiness labels, and `AiActionButton.tsx` structured diffs/retry verified in browser (`BROWSER_HOST_FACTS` `final_step_54.png`).
+- `script_generator.py` fixed `import os` emission (`FIXTURE_*` tests), duplicate assertions, dedicated transition assertions on transient targets (`AUTO-UI-0082`), and batch navigation/sequence caching; `ai/modules.py` + `ai/service.py` fixed stale AI cache keys, active-screen filtering, and structured diff persistence.
+- Project 7: `166` cases (`166` approved, `1` manual-only `AUTO-UI-0027`), `165` Android scripts (`165` Design Ready, `0` Blocked, `0` Validation Failed), audited via random seeds `20261213` & `20261214` (`10` scripts each + supplementary checks); protected engine `0 diff`. Physical device execution `Not Executed` (unauthorized).
+
 ## Core Logic Alignment (`UI-LOC-001` / `NAV-PATH-001` / `TC-SEQ-001`), Zero-Coverage Readiness & UI/UX Upgrade — 2026-12-13 (Antigravity)
 
 - Schema v16 adds `Element.excluded_from_ui` and `Element.exclusion_reason` (`POST /api/elements/{id}/exclusion`), preserved across Figma sync/refresh and enforced in `element_coverage_breakdown()` / `classify_ui_element()`.

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, type FigmaFetchProgress } from '@/lib/api'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
@@ -27,7 +27,16 @@ type DfdVersion = {
   approved_by: string | null
   uploaded_by: string | null
   created_at: string | null
-  extraction?: { starting_point?: string | null; warnings?: string[]; counts_by_type?: Record<string, number> } | null
+  extraction?: {
+    starting_point?: string | null
+    warnings?: string[]
+    counts_by_type?: Record<string, number>
+    figma_url?: string | null
+    figma_file_key?: string | null
+    figma_node_id?: string | null
+    source_metadata?: Record<string, any>
+    diagnostics?: Record<string, any>
+  } | null
 }
 
 type DfdEdge = {
@@ -37,14 +46,26 @@ type DfdEdge = {
   target_name: string
   source_screen: string | null
   target_screen: string | null
+  source_code?: string | null
+  target_code?: string | null
   action: string | null
   direction: string | null
   label: string | null
   edge_type: string
   outcome: string
+  condition?: string | null
   is_start: boolean
   status: string
+  platform?: string
+  connector_node_id?: string | null
+  documentation_status?: string
+  direction_resolution?: string | null
+  semantic_resolution_status?: string
+  is_automatic?: boolean
+  evidence?: Record<string, any> | null
+  action_locator?: { platform?: string; strategy?: string; value?: string; element_name?: string; provenance_status?: string } | null
   comparison: string | null
+  comparison_detail?: Record<string, any>
   nav_flow_id: number | null
 }
 
@@ -61,6 +82,10 @@ type DfdMapping = {
 
 type VersionDetail = {
   version: DfdVersion
+  diagnostics?: Record<string, any>
+  source_metadata?: Record<string, any>
+  raw_evidence?: Record<string, any>
+  unresolved_executable_count?: number
   edges: DfdEdge[]
   mappings: DfdMapping[]
   figma_screens: { id: number; name: string; screen_code: string }[]
@@ -81,6 +106,10 @@ const STATUS_TONE: Record<string, string> = {
   pending_mapping: 'bg-amber-50 text-amber-800 border-amber-200',
   unmapped: 'bg-amber-50 text-amber-800 border-amber-200',
   conflict: 'bg-red-50 text-red-700 border-red-200',
+  unresolved_qa: 'bg-red-50 text-red-700 border-red-200',
+  pending_qa: 'bg-amber-50 text-amber-800 border-amber-200',
+  unresolved_direction: 'bg-red-50 text-red-700 border-red-200',
+  unresolved_label: 'bg-red-50 text-red-700 border-red-200',
   ai_unavailable: 'bg-red-50 text-red-700 border-red-200',
   failed: 'bg-red-50 text-red-700 border-red-200',
 }
@@ -450,6 +479,7 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
   const [requestAi, setRequestAi] = useState(true)
   const [job, setJob] = useState<any | null>(null)
   const [dfdFigmaUrl, setDfdFigmaUrl] = useState('')
+  const [expandedEdgeId, setExpandedEdgeId] = useState<number | null>(null)
   const [dfdProgress, setDfdProgress] = useState<(FigmaFetchProgress & { eta_seconds?: number | null }) | null>(null)
   const dfdPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
@@ -472,6 +502,8 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
     try {
       const s = await api.dfdState()
       setState(s)
+      const savedUrl = s?.dfd_source?.figma_url
+      if (savedUrl) setDfdFigmaUrl((cur) => cur || String(savedUrl))
       const all: DfdVersion[] = (s.documents || []).flatMap((d: any) => d.versions)
       setSelectedId((cur) => (cur && all.some((v) => v.id === cur) ? cur : all[0]?.id ?? null))
     } catch (e) {
@@ -640,18 +672,23 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
   const v = selected
   const pendingMappings = (detail?.mappings || []).filter((m) => ['ambiguous', 'unmapped'].includes(m.status)).length
   const suggestedMappings = (detail?.mappings || []).filter((m) => m.status === 'suggested').length
+  const unresolvedExecCount = detail?.unresolved_executable_count ?? 0
+  const diag = detail?.diagnostics || detail?.version?.extraction?.diagnostics || state?.dfd_source?.diagnostics || null
+  const srcMeta = detail?.source_metadata || detail?.version?.extraction?.source_metadata || state?.dfd_source || null
+  const mappedAppCount = (detail?.mappings || []).filter((m) => !m.is_pseudo && ['confirmed', 'suggested'].includes(m.status)).length
+  const conflictCount = (detail?.edges || []).filter((e) => e.comparison === 'conflict').length
   const limits = state?.limits
 
   return (
     <div ref={sectionRef} id="dfd-navigation">
       <SectionCard
         className={cn(highlight && 'ring-2 ring-accent/40')}
-        title="DFD & Navigation"
+        title="DFD & Navigation — Flow Diagrams"
         subtitle={
           <>
-            Upload the navigation DFD or fetch from a Figma URL; deterministic extraction for JSON / draw.io / SVG, Cursor AI vision only for PNG/JPG.
+            Independent Figma DFD URL input (Flow Diagrams node) or file upload (SVG/draw.io/JSON/PNG/JPG).
+            Fetches vector path geometry and extracts directed transitions, platform branches, solid/dashed status &amp; Gaps &amp; Questions.
             Resolution priority: Figma → approved DFD → requirements → QA answers → KB rules → AI suggestions (QA approval).
-            Figma remains the only locator source.
           </>
         }
         actions={
@@ -674,23 +711,37 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
         <div className="space-y-4">
           {error && <AlertBanner tone="error" message={error} />}
           {message && <AlertBanner tone="success" message={message} />}
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-slate-50/70 px-3 py-2.5 dark:bg-slate-900/30">
-            <Input
-              aria-label="DFD Figma URL"
-              value={dfdFigmaUrl}
-              onChange={(e) => setDfdFigmaUrl(e.target.value)}
-              placeholder="Paste Figma DFD file or node URL (uses universal Figma token)…"
-              className="h-8 min-w-[260px] flex-1 text-xs font-mono"
-              disabled={!!busy}
-            />
-            <Button
-              size="sm"
-              variant="accent"
-              disabled={!!busy || dfdProgress?.status === 'running' || !dfdFigmaUrl.trim()}
-              onClick={fetchDfdFromUrl}
-            >
-              {busy === 'fetch-url' ? 'Fetching DFD…' : 'Fetch DFD'}
-            </Button>
+          <div className="space-y-2 rounded-lg border border-border bg-slate-50/70 px-3 py-2.5 dark:bg-slate-900/30">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted">
+              <span className="font-medium text-navy-900 dark:text-slate-200">Figma DFD URL — Flow Diagrams</span>
+              {srcMeta?.figma_file_key ? (
+                <span className="font-mono">
+                  file {srcMeta.figma_file_key}
+                  {srcMeta.page_name ? ` · page "${srcMeta.page_name}"` : ''}
+                  {srcMeta.figma_node_id ? ` · node ${srcMeta.figma_node_id}` : ''}
+                  {srcMeta.node_name ? ` (${srcMeta.node_name})` : ''}
+                  {srcMeta.figma_version ? ` · rev ${String(srcMeta.figma_version).slice(0, 12)}` : ''}
+                </span>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                aria-label="DFD Figma URL"
+                value={dfdFigmaUrl}
+                onChange={(e) => setDfdFigmaUrl(e.target.value)}
+                placeholder="Paste Figma DFD URL (e.g. Flow Diagrams node-id=28328-57)…"
+                className="h-8 min-w-[260px] flex-1 text-xs font-mono"
+                disabled={!!busy}
+              />
+              <Button
+                size="sm"
+                variant="accent"
+                disabled={!!busy || dfdProgress?.status === 'running' || !dfdFigmaUrl.trim()}
+                onClick={fetchDfdFromUrl}
+              >
+                {busy === 'fetch-url' ? 'Fetching DFD…' : 'Fetch DFD'}
+              </Button>
+            </div>
           </div>
           {dfdProgress && dfdProgress.status !== 'idle' && (
             <div
@@ -871,7 +922,9 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
                 <input type="checkbox" checked={acceptSuggested} onChange={(e) => setAcceptSuggested(e.target.checked)} />
                 accept {suggestedMappings} suggested mapping(s)
               </label>
-              <Button size="sm" variant="accent" disabled={!!busy || v.extraction_status !== 'extracted' || v.approval_status === 'approved'}
+              <Button size="sm" variant="accent"
+                disabled={!!busy || v.extraction_status !== 'extracted' || v.approval_status === 'approved' || unresolvedExecCount > 0}
+                title={unresolvedExecCount > 0 ? 'Resolve unresolved arrow directions or action labels via QA before approving' : undefined}
                 onClick={() => run('approve', () => api.dfdApprove(v.id, acceptSuggested), (r) => r.message)}>
                 {busy === 'approve' ? 'Approving…' : 'Approve Navigation'}
               </Button>
@@ -879,6 +932,28 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
                 href={api.dfdExportUrl(v.id, 'csv')}>Download Navigation Mapping (CSV)</a>
               <a className={cn('text-xs text-accent underline', v.extraction_status !== 'extracted' && 'pointer-events-none opacity-50')}
                 href={api.dfdExportUrl(v.id, 'json')}>JSON</a>
+            </div>
+          )}
+
+          {unresolvedExecCount > 0 && (
+            <AlertBanner
+              tone="warning"
+              title="Validation required before approval"
+              message={`${unresolvedExecCount} extracted transition(s) still have unresolved direction or missing action labels. Fetching completed, but navigation cannot be approved until resolved via QA.`}
+              action={<Button size="sm" variant="secondary" onClick={() => navigate('/clarifications?status=open')}>Open QA Clarifications</Button>}
+            />
+          )}
+
+          {diag && (diag.connectors_found > 0 || diag.screen_boxes_found > 0) && (
+            <div className="grid grid-cols-2 gap-2 rounded-lg border border-border bg-slate-50/60 p-3 text-xs sm:grid-cols-4 lg:grid-cols-6 dark:bg-slate-900/30" data-testid="dfd-diagnostics-panel">
+              <div><div className="text-[11px] text-muted">Screen boxes</div><div className="font-semibold">{diag.screen_boxes_found ?? 0}</div></div>
+              <div><div className="text-[11px] text-muted">Mapped app screens</div><div className="font-semibold">{mappedAppCount}</div></div>
+              <div><div className="text-[11px] text-muted">Connectors found</div><div className="font-semibold">{diag.connectors_found ?? 0}</div></div>
+              <div><div className="text-[11px] text-muted">Resolved directed</div><div className="font-semibold text-pass">{diag.resolved_transitions ?? 0}</div></div>
+              <div><div className="text-[11px] text-muted">Unresolved dir / lbl</div><div className="font-semibold">{(diag.unresolved_directions ?? 0)} / {(diag.unresolved_labels ?? 0)}</div></div>
+              <div><div className="text-[11px] text-muted">Platform / Cond.</div><div className="font-semibold">{diag.platform_branches ?? 0} / {diag.conditional_branches ?? 0}</div></div>
+              <div><div className="text-[11px] text-muted">Solid / Dashed</div><div className="font-semibold">{diag.documented_transitions ?? 0} / {diag.inferred_transitions ?? 0}</div></div>
+              <div><div className="text-[11px] text-muted">QA / Conflicts</div><div className="font-semibold">{state?.dfd_source?.qa_summary?.extracted ?? 0} / {conflictCount}</div></div>
             </div>
           )}
 
@@ -975,26 +1050,61 @@ export function DfdNavigationSection({ highlight = false }: { highlight?: boolea
               {view === 'graph' ? (
                 <NavigationGraph edges={detail.edges} startName={detail.version.extraction?.starting_point} />
               ) : (
-                <div className="overflow-x-auto rounded-lg border border-border max-h-[420px]">
+                <div className="overflow-x-auto rounded-lg border border-border max-h-[460px]">
                   <table className="w-full text-xs">
                     <thead className="bg-slate-50 dark:bg-slate-900/40 text-left sticky top-0">
-                      <tr>{['#', 'Source', 'Destination', 'Action', 'Label', 'Type', 'Outcome', 'Status', 'Figma comparison', 'Nav flow'].map((h) => <th key={h} className="px-3 py-2">{h}</th>)}</tr>
+                      <tr>{['#', 'Source (DFD → App)', 'Action / Gesture', 'Destination (DFD → App)', 'Platform', 'Doc', 'Resolution', 'Figma cmp', 'Evidence'].map((h) => <th key={h} className="px-3 py-2">{h}</th>)}</tr>
                     </thead>
                     <tbody>
-                      {detail.edges.map((e) => (
-                        <tr key={e.id} className="border-t border-border">
-                          <td className="px-3 py-1.5 tabular-nums">{e.seq}{e.is_start && ' ★'}</td>
-                          <td className="px-3 py-1.5">{e.source_name}{e.source_screen && <div className="text-muted">{e.source_screen}</div>}</td>
-                          <td className="px-3 py-1.5">{e.target_name}{e.target_screen && <div className="text-muted">{e.target_screen}</div>}</td>
-                          <td className="px-3 py-1.5">{[e.action, e.direction].filter(Boolean).join(' ') || '—'}</td>
-                          <td className="px-3 py-1.5">{e.label}</td>
-                          <td className="px-3 py-1.5">{e.edge_type}</td>
-                          <td className="px-3 py-1.5">{e.outcome}</td>
-                          <td className="px-3 py-1.5"><StatusBadge value={e.status} /></td>
-                          <td className="px-3 py-1.5"><StatusBadge value={e.comparison} /></td>
-                          <td className="px-3 py-1.5 tabular-nums">{e.nav_flow_id ?? '—'}</td>
-                        </tr>
-                      ))}
+                      {detail.edges.map((e) => {
+                        const isOpen = expandedEdgeId === e.id
+                        return (
+                          <Fragment key={e.id}>
+                            <tr className="border-t border-border hover:bg-slate-50/60 dark:hover:bg-slate-900/20">
+                              <td className="px-3 py-1.5 tabular-nums">{e.seq}{e.is_start && ' ★'}</td>
+                              <td className="px-3 py-1.5">
+                                <div>{e.source_name}</div>
+                                {e.source_screen && <div className="text-[11px] text-muted">→ {e.source_screen}</div>}
+                              </td>
+                              <td className="px-3 py-1.5">
+                                <div className="font-medium">{e.label || <span className="text-fail italic">missing label</span>}</div>
+                                <div className="text-[11px] text-muted">{[e.action, e.direction, e.condition].filter(Boolean).join(' · ') || '—'}</div>
+                              </td>
+                              <td className="px-3 py-1.5">
+                                <div>{e.target_name}</div>
+                                {e.target_screen && <div className="text-[11px] text-muted">→ {e.target_screen}</div>}
+                              </td>
+                              <td className="px-3 py-1.5 uppercase text-[11px]">{e.platform || 'unknown'}</td>
+                              <td className="px-3 py-1.5"><Badge className={e.documentation_status === 'inferred' ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-slate-100 text-slate-700 border-slate-200'}>{e.documentation_status || 'documented'}</Badge></td>
+                              <td className="px-3 py-1.5"><StatusBadge value={e.semantic_resolution_status || e.status} /></td>
+                              <td className="px-3 py-1.5"><StatusBadge value={e.comparison} /></td>
+                              <td className="px-3 py-1.5">
+                                <Button size="sm" variant="ghost" onClick={() => setExpandedEdgeId(isOpen ? null : e.id)}>
+                                  {isOpen ? 'Hide' : 'Inspect'}
+                                </Button>
+                              </td>
+                            </tr>
+                            {isOpen && (
+                              <tr className="bg-slate-50/80 dark:bg-slate-900/50 border-t border-border">
+                                <td colSpan={9} className="px-4 py-2.5 text-[11px] space-y-1 font-mono">
+                                  <div>
+                                    connector: {e.connector_node_id || '—'} ({e.evidence?.connector_name || '—'}) · dir_mode: {e.direction_resolution || '—'} · label_src: {e.evidence?.label_source || '—'} (node {e.evidence?.label_node_id || '—'})
+                                  </div>
+                                  <div>
+                                    endpoints: tail {e.evidence?.tail_point ? `(${e.evidence.tail_point.map((v: number) => v.toFixed(1)).join(', ')})` : '—'} [d={e.evidence?.tail_dist_px ?? '—'}px] → tip {e.evidence?.tip_point ? `(${e.evidence.tip_point.map((v: number) => v.toFixed(1)).join(', ')})` : '—'} [d={e.evidence?.tip_dist_px ?? '—'}px]
+                                  </div>
+                                  <div>
+                                    action locator (Main Flows): {e.action_locator ? `${e.action_locator.platform} ${e.action_locator.strategy}=${e.action_locator.value} (${e.action_locator.element_name})` : 'no matched Figma/dev action locator yet'} · nav_flow_id: {e.nav_flow_id ?? '—'}
+                                  </div>
+                                  {e.comparison_detail?.semantic_conflict_reason && (
+                                    <div className="text-fail font-sans font-medium">Conflict: {e.comparison_detail.semantic_conflict_reason}</div>
+                                  )}
+                                </td>
+                              </tr>
+                            )}
+                          </Fragment>
+                        )
+                      })}
                     </tbody>
                   </table>
                 </div>

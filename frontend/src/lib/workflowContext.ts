@@ -69,10 +69,8 @@ export function saveWorkflowContext(
   const next: WorkflowStageContext = { ...current, ...patch }
   try {
     localStorage.setItem(keyFor(projectId), JSON.stringify(next))
-    if (patch.caseIds) {
-      const legacyKey = projectId == null ? 'map-selected-cases' : `map-selected-cases:${projectId}`
-      localStorage.setItem(legacyKey, JSON.stringify(patch.caseIds))
-    }
+    const legacyKey = projectId == null ? 'map-selected-cases' : `map-selected-cases:${projectId}`
+    localStorage.removeItem(legacyKey)
   } catch {
     /* ignore storage quota */
   }

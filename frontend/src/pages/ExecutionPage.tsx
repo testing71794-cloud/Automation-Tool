@@ -114,6 +114,8 @@ export function ExecutionPage() {
   const [connectivityState, setConnectivityState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [connectivityError, setConnectivityError] = useState<string | null>(null)
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null)
+  const [smokeBusy, setSmokeBusy] = useState(false)
+  const [smokeResult, setSmokeResult] = useState<any | null>(null)
 
   const pendingHandoffRef = useRef<ExecutionHandoffState | null>(null)
   const lastConsumedNonceRef = useRef<number>(0)
@@ -352,6 +354,33 @@ export function ExecutionPage() {
   const refreshDevices = async (plat = platform, pkgOverride?: string) => {
     setError(null)
     await refreshConnectivity(plat, pkgOverride)
+  }
+
+  const runRuntimeSmokeCheck = async () => {
+    if (smokeBusy || isRunActive) return
+    setSmokeBusy(true)
+    setError(null)
+    try {
+      const res = await api.executionSmokeTest(
+        {
+          platform,
+          device_udid: selectedDeviceUdids[0] || undefined,
+          appium_url: appiumUrl || undefined,
+          app_package: platform === 'android' ? appPackage || undefined : undefined,
+          app_activity: platform === 'android' ? appActivity || undefined : undefined,
+          bundle_id: platform === 'ios' ? bundleId || undefined : undefined,
+          app_path: appPath || undefined,
+        },
+        1,
+      )
+      setSmokeResult(res)
+      if (!res.ok) setError(res.detail || 'Real-device smoke session probe failed.')
+      else setMessage(res.detail || 'Real-device session smoke check passed.')
+    } catch (e: unknown) {
+      setError(String((e as Error)?.message || e))
+    } finally {
+      setSmokeBusy(false)
+    }
   }
 
   const hydrateActiveRun = async () => {
@@ -802,6 +831,29 @@ export function ExecutionPage() {
     (connectivity as any)?.execution_mode?.summary || 'Local USB & multi-device execution supported',
   )
 
+  const selectedPrimaryDevice = useMemo(
+    () => devices.find((d) => selectedDeviceUdids.includes(d.udid)) || devices.find((d) => d.status === 'connected') || devices[0] || null,
+    [devices, selectedDeviceUdids],
+  )
+  const selectedDevHealth = (selectedPrimaryDevice as any)?.health || null
+  const runtimeHealthState = String(
+    isRunActive
+      ? (logs.some((l) => l.includes('[RECOVERY]')) ? 'Recovering' : 'Executing')
+      : detail?.execution?.error_infra > 0 && detail?.execution?.passed === 0 && detail?.execution?.failed === 0
+        ? 'Recovery Failed'
+        : connectivityState === 'loading'
+          ? 'Checking'
+          : connectivityState === 'error'
+            ? 'Appium Unavailable'
+            : smokeResult && smokeResult.ok === false
+              ? 'Session Initialization Failed'
+              : (connectivity as any)?.runtime_health_state || (connectedCount > 0 && appiumOk ? 'Ready' : 'Device Disconnected'),
+  )
+  const mandatoryPreflightBlocked =
+    connectivityState === 'ready' &&
+    Boolean(connectivity) &&
+    ((connectivity as any)?.preflight_ready === false || (selectedDevHealth && selectedDevHealth.ok === false))
+
   const startDisabledReason = isRunActive
     ? 'An execution run is currently active.'
     : starting
@@ -814,9 +866,11 @@ export function ExecutionPage() {
             ? `Appium server is offline at ${appiumUrl}. Start Appium first.`
             : connectivityState === 'ready' && connectedCount === 0
               ? 'No connected devices detected. Connect a USB device with USB debugging enabled.'
-              : eligibleCount === 0
-                ? '0 execution-eligible cases. Resolve blocked scripts or generate missing scripts first.'
-                : null
+              : mandatoryPreflightBlocked
+                ? String(selectedDevHealth?.detail || connectivityDiagnostics[0] || 'Mandatory runtime health check failed.')
+                : eligibleCount === 0
+                  ? '0 execution-eligible cases. Resolve blocked scripts or generate missing scripts first.'
+                  : null
 
   const progressCurrent = detail?.progress?.completed ?? detail?.progress?.current ?? 0
   const progressTotal = detail?.execution?.total || 0
@@ -948,6 +1002,82 @@ export function ExecutionPage() {
           icon={<Cpu className="h-4 w-4" />}
         />
       </div>
+
+      {/* Production Runtime Health & Preflight Status Gate (Task 11) */}
+      <SectionCard
+        title="Runtime Infrastructure Health"
+        subtitle={`Live Appium, driver, ADB & device readiness · Last checked ${lastCheckedAt ? new Date(lastCheckedAt).toLocaleTimeString() : 'checking…'}`}
+        actions={
+          <div className="flex items-center gap-2">
+            <Badge className={statusBadge(runtimeHealthState)}>{runtimeHealthState}</Badge>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={isRunActive || smokeBusy || !appiumOk || connectedCount === 0}
+              onClick={runRuntimeSmokeCheck}
+              title="Run a non-destructive real Appium session smoke probe on the selected device"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              {smokeBusy ? 'Probing Session…' : 'Verify Appium Session'}
+            </Button>
+          </div>
+        }
+      >
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
+          <div className="rounded-lg border border-border bg-surface p-2.5 space-y-0.5">
+            <div className="text-[11px] text-muted">Appium Server</div>
+            <div className="font-semibold">{appiumOk ? 'Reachable' : 'Offline'}</div>
+            <div className="text-[11px] text-muted truncate" title={driverSummary}>{driverSummary}</div>
+          </div>
+          <div className="rounded-lg border border-border bg-surface p-2.5 space-y-0.5">
+            <div className="text-[11px] text-muted">Platform Driver</div>
+            <div className="font-semibold">{String((connectivity as any)?.driver_info?.driver || (platform === 'android' ? 'UiAutomator2' : 'XCUITest'))}</div>
+            <div className="text-[11px] text-muted truncate">{(connectivity as any)?.driver_info?.version ? `Server v${(connectivity as any).driver_info.version}` : 'Auto-discovered'}</div>
+          </div>
+          <div className="rounded-lg border border-border bg-surface p-2.5 space-y-0.5">
+            <div className="text-[11px] text-muted">Device & USB Auth</div>
+            <div className="font-semibold">{selectedPrimaryDevice ? (selectedPrimaryDevice.status === 'connected' ? 'Online & Authorized' : selectedPrimaryDevice.status) : 'None'}</div>
+            <div className="text-[11px] text-muted font-mono truncate">{selectedPrimaryDevice?.udid || '—'}</div>
+          </div>
+          <div className="rounded-lg border border-border bg-surface p-2.5 space-y-0.5">
+            <div className="text-[11px] text-muted">Screen & ADB Shell</div>
+            <div className="font-semibold">
+              {selectedDevHealth?.checks?.responsive === false
+                ? 'Unresponsive'
+                : selectedDevHealth?.checks?.screen_locked === true
+                  ? 'Locked'
+                  : selectedDevHealth?.ok
+                    ? 'Responsive & Unlocked'
+                    : selectedDevHealth?.state || (connectedCount > 0 ? 'Checking' : '—')}
+            </div>
+            <div className="text-[11px] text-muted truncate" title={selectedDevHealth?.detail || ''}>
+              {selectedDevHealth?.checks?.adb_conflict ? 'Dual ADB pinned' : (selectedDevHealth?.checks?.awake === false ? 'Asleep' : 'ADB transport OK')}
+            </div>
+          </div>
+          <div className="rounded-lg border border-border bg-surface p-2.5 space-y-0.5">
+            <div className="text-[11px] text-muted">Application Availability</div>
+            <div className="font-semibold">
+              {selectedPrimaryDevice?.app_installed === true ? 'Installed' : selectedPrimaryDevice?.app_installed === false ? 'Missing' : 'Unchecked'}
+            </div>
+            <div className="text-[11px] text-muted font-mono truncate" title={appPackage || bundleId || ''}>
+              {appPackage || bundleId || 'Configure package'}
+            </div>
+          </div>
+          <div className="rounded-lg border border-border bg-surface p-2.5 space-y-0.5">
+            <div className="text-[11px] text-muted">Session Preflight</div>
+            <div className="font-semibold">
+              {smokeResult
+                ? (smokeResult.ok ? `Verified (${smokeResult.runs?.[0]?.duration_s ?? 0}s)` : 'Failed')
+                : detail?.execution?.error_infra > 0
+                  ? `${detail.execution.error_infra} Infra Error(s)`
+                  : (mandatoryPreflightBlocked ? 'Blocked' : 'Ready to Verify')}
+            </div>
+            <div className="text-[11px] text-muted truncate" title={smokeResult?.detail || selectedDevHealth?.detail || ''}>
+              {smokeResult?.detail || (selectedDevHealth?.ok === false ? selectedDevHealth.detail : 'Click Verify Appium Session')}
+            </div>
+          </div>
+        </div>
+      </SectionCard>
 
       {/* Synchronized Automation Readiness Counts */}
       <div className="grid grid-cols-3 md:grid-cols-6 gap-2.5 text-xs">
@@ -1571,22 +1701,30 @@ export function ExecutionPage() {
                   const errored = res.length
                     ? res.filter((r) => r.status === 'error' || r.status === 'error_infra').length
                     : (detail.execution.error_infra ?? 0)
+                  const notExecuted = res.length
+                    ? res.filter((r) => r.status === 'not_executed').length
+                    : 0
                   const aborted = res.length
                     ? res.filter((r) => r.status === 'aborted' || r.status === 'cancelled').length
                     : 0
                   const pending = res.length
                     ? res.filter((r) => r.status === 'pending' || r.status === 'queued' || r.status === 'running').length
-                    : Math.max(0, (detail.execution.total ?? 0) - passed - failed - skipped - blocked - errored)
+                    : Math.max(0, (detail.execution.total ?? 0) - passed - failed - skipped - blocked - errored - notExecuted)
+                  const validProductTotal = passed + failed
+                  const productRateText =
+                    validProductTotal > 0 ? `Product Pass Rate ${Math.round((passed / validProductTotal) * 100)}%` : 'Product Pass Rate n/a'
                   const parts = [
                     `Run ${detail.execution.run_id}`,
                     `Passed ${passed}`,
-                    `Failed ${failed}`,
-                    `Skipped ${skipped}`,
+                    `Test Failed ${failed}`,
+                    `Infra Error ${errored}`,
                     `Blocked ${blocked}`,
+                    `Skipped ${skipped}`,
                   ]
-                  if (errored) parts.push(`Error ${errored}`)
+                  if (notExecuted) parts.push(`Not Executed ${notExecuted}`)
                   if (aborted) parts.push(`Aborted ${aborted}`)
                   if (pending) parts.push(`Pending ${pending}`)
+                  parts.push(productRateText)
                   return parts.join(' · ')
                 })()
               : 'Logs stream in real time once execution starts'
@@ -1626,7 +1764,13 @@ export function ExecutionPage() {
                   <tr key={r.id}>
                     <td className="py-2.5 px-4 font-mono text-xs font-semibold">{r.case_id}</td>
                     <td className="py-2.5 px-3">
-                      <Badge className={statusBadge(r.status)}>{r.status}</Badge>
+                      <Badge className={statusBadge(r.status)}>
+                        {r.status === 'error' || r.status === 'error_infra'
+                          ? 'infra error'
+                          : r.status === 'not_executed'
+                            ? 'not executed'
+                            : r.status}
+                      </Badge>
                     </td>
                     <td className="py-2.5 px-3 text-xs text-muted max-w-xs truncate">{r.message || '—'}</td>
                     <td className="py-2.5 px-4 text-right">

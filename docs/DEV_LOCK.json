@@ -2,11 +2,11 @@
   "locked": false,
   "holder_ide": null,
   "holder_agent": null,
-  "branch": "main",
+  "branch": "feature/figma-flow-pipeline",
   "scope": null,
   "acquired_at": null,
   "heartbeat_at": null,
-  "released_at": "2026-12-13T13:34:00+05:30",
-  "last_holder_ide": "antigravity",
-  "last_checkpoint": "docs/CHECKPOINT.md"
+  "released_at": "2026-12-13T21:05:00+05:30",
+  "last_holder_ide": "cursor",
+  "last_checkpoint": "docs/CHECKPOINT.md — Global Platform Applicability, Canonical Screen Mapping & QA Eligibility"
 }

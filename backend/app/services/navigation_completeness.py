@@ -31,6 +31,7 @@ from app.services.knowledge import (
 STATUS_COMPLETE = "complete"
 STATUS_INCOMPLETE = "incomplete"
 STATUS_BLOCKED = "blocked_by_qa"
+STATUS_NOT_APPLICABLE = "not_applicable"
 
 LAUNCH_SCREEN_QUESTION_KEY = "nav-path:launch-screen"
 UNREACHABLE_QUESTION_PREFIX = "nav-path:unreachable:"
@@ -116,6 +117,14 @@ def _sync_approved_qa_nav_edges(
         if not _loads(f.steps_json, {}).get("superseded_by"):
             active_pairs.add((f.from_screen_id, f.to_screen_id))
 
+    superseded_dfd_version_ids = set(
+        db.scalars(
+            select(DfdVersion.id).where(
+                DfdVersion.project_id == project_id,
+                DfdVersion.approval_status == "superseded",
+            )
+        ).all()
+    )
     dirty = False
     for q in clarifs:
         if q.status != "approved" or q.category != "navigation":
@@ -131,7 +140,11 @@ def _sync_approved_qa_nav_edges(
             if f is None:
                 continue
             p = _loads(f.steps_json, {})
-            if p.get("superseded_by") and (f.from_screen_id, f.to_screen_id) not in active_pairs:
+            is_stale_dfd_edge = (
+                p.get("evidence") == "approved_dfd"
+                and p.get("dfd_version_id") in superseded_dfd_version_ids
+            )
+            if p.get("superseded_by") and not is_stale_dfd_edge and (f.from_screen_id, f.to_screen_id) not in active_pairs:
                 p["restored_from_superseded_by"] = p.pop("superseded_by")
                 p["restored_by_qa_id"] = q.id
                 f.steps_json = _dumps(p)
@@ -193,14 +206,20 @@ def _sync_approved_qa_nav_edges(
         if de.nav_flow_id and de.nav_flow_id in flow_rows:
             f = flow_rows[de.nav_flow_id]
             p = _loads(f.steps_json, {})
-            if p.get("superseded_by") and (f.from_screen_id, f.to_screen_id) not in active_pairs:
+            if p.get("superseded_by") and not str(p.get("superseded_by") or "").startswith("dfd:v") and (f.from_screen_id, f.to_screen_id) not in active_pairs:
                 p["restored_from_superseded_by"] = p.pop("superseded_by")
                 p["restored_by_dfd_edge_id"] = de.id
                 f.steps_json = _dumps(p)
                 active_pairs.add((f.from_screen_id, f.to_screen_id))
                 dirty = True
-        elif (de.source_screen_id, de.target_screen_id) not in active_pairs:
+        else:
+            comp = _loads(de.comparison_json, {})
+            canon = comp.get("canonical") if isinstance(comp.get("canonical"), dict) else {}
+            if str(canon.get("semantic_resolution_status") or "") in ("unresolved_direction", "unresolved_label") or de.action == "unresolved":
+                continue
             fkey = f"dfd.edge.{de.id}.{de.source_screen_id}->{de.target_screen_id}"[:240]
+            if any(f.flow_key == fkey for f in flow_rows.values()):
+                continue
             payload = {
                 "kind": "resolved_edge",
                 "evidence": "approved_dfd",
@@ -211,6 +230,9 @@ def _sync_approved_qa_nav_edges(
                 "dfd_edge_type": de.edge_type,
                 "dfd_action": de.action,
                 "dfd_condition": de.condition,
+                "platform": canon.get("platform"),
+                "connector_node_id": canon.get("connector_node_id"),
+                **({"swipe_direction": de.direction} if de.direction else {}),
                 "trigger": {
                     "type": "SWIPE" if de.action in ("swipe", "swipe_or_tap") and de.direction else ("AFTER_TIMEOUT" if de.action == "auto" else "ON_CLICK"),
                     "label": de.label,
@@ -249,6 +271,9 @@ def build_nav_path_context(db: Session, project_id: int, *, platform: str = "and
     adj: dict[int, list[dict[str, Any]]] = {}
     in_deg: dict[int, int] = {sid: 0 for sid in screens}
     self_edges: dict[int, list[dict[str, Any]]] = {}
+    from app.services.dfd_canonical import extract_platform_tag
+
+    target_plat = (platform or "").strip().lower()
     for f in sorted(flow_rows.values(), key=lambda r: r.id):
         # Same confirmed-edge semantics as nav_flows.build_nav_flow_graph (tolerant of legacy DFD payloads).
         payload = _loads(f.steps_json, {})
@@ -257,11 +282,20 @@ def build_nav_path_context(db: Session, project_id: int, *, platform: str = "and
         if payload.get("kind") == "unresolved" and payload.get("resolution") == "clarified":
             continue
         edge_plat = str(payload.get("platform") or "").strip().lower()
-        if edge_plat and edge_plat != "both" and edge_plat != (platform or "").lower():
+        if edge_plat == "conflict":
+            continue
+        if edge_plat in ("android", "ios") and target_plat in ("android", "ios") and edge_plat != target_plat:
             continue
         src, dst = f.from_screen_id, f.to_screen_id
         if src not in screens or dst not in screens:
             continue
+        if target_plat in ("android", "ios") and edge_plat not in ("shared", "both"):
+            sp = extract_platform_tag(screens[src].name)
+            dp = extract_platform_tag(screens[dst].name)
+            if sp in ("android", "ios") and sp != target_plat:
+                continue
+            if dp in ("android", "ios") and dp != target_plat:
+                continue
         trigger = payload.get("trigger") if isinstance(payload.get("trigger"), dict) else {}
         edge = {
             "id": f.id,
@@ -752,7 +786,7 @@ def _developer_tap_for_trigger_name(
             score = max(score, 3)
         if "signup" in tokens and "failure" in tokens and "signup_btn_submit" in blob:
             score = max(score, 3)
-        if "later" in tokens and ("continue_without_login" in blob or "skip" in blob or "later" in blob):
+        if ("later" in tokens or ("without" in tokens and "logging" in tokens)) and ("continue_without_login" in blob or "skip" in blob or "later" in blob):
             score = max(score, 3)
         if ("log" in norm_clean.split() and "in" in norm_clean.split() or "login" in tokens) and "login_btn_submit" in blob:
             score = max(score, 3)
@@ -1029,6 +1063,7 @@ def _blocking_refs_for_gap(
 def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
     """Return complete / incomplete (missing items) / blocked_by_qa (clarification refs)."""
     screens = ctx["screens"]
+    platform = str(ctx.get("platform") or "android")
     result: dict[str, Any] = {
         "case_id": case.case_id,
         "project_id": case.project_id,
@@ -1046,8 +1081,26 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
         "path_screen_ids": [],
         "expected_path_steps": [],
         "correctable": False,
+        "platform_applicability": None,
     }
+    from app.services.portal_platform import evaluate_case_platform_applicability
+    from app.services.test_case_canonical import resolve_screen_id_for_case
+
+    from sqlalchemy.orm import object_session
+
     target = case.screen_id
+    if target is None or target not in screens:
+        db = object_session(case)
+        if db is not None:
+            resolved = resolve_screen_id_for_case(db, ctx["project_id"], case)
+            if resolved is not None and resolved in screens:
+                target = resolved
+    screen_row = screens.get(target) if target in screens else None
+    plat_eval = evaluate_case_platform_applicability(case, screen_row, platform=platform)
+    result["platform_applicability"] = plat_eval
+    if plat_eval["status"] == "not_applicable":
+        result["status"] = STATUS_NOT_APPLICABLE
+        return result
     if target is None or target not in screens:
         result["status"] = STATUS_BLOCKED
         result["blocking_gaps"].append({"gap": "target_screen", "key": f"nav-path:target-screen:{case.case_id}"})
@@ -1362,9 +1415,15 @@ def action_options(ctx: dict[str, Any], source_screen_ids: list[int], limit: int
 
 def ensure_gap_clarifications(db: Session, ctx: dict[str, Any], v: dict[str, Any], case: TestCase) -> list[int]:
     """Give every blocking gap of a blocked case a dedicated QA question (flushes; caller commits)."""
+    from app.services.qa_clarification_eligibility import clarification_eligible_for_gap
+
     created: list[int] = []
+    plat = str(ctx.get("platform") or "android")
     for gap in v["blocking_gaps"]:
         if gap.get("has_existing_clarification"):
+            continue
+        eligible, _reason = clarification_eligible_for_gap(db, ctx, gap, case, platform=plat)
+        if not eligible:
             continue
         if gap["gap"] in ("launch_screen", "target_screen", "unreachable_target") or not v["blocking_clarification_ids"]:
             existed = gap["key"] in ctx["clarifs_by_key"]
@@ -1490,17 +1549,31 @@ def apply_nav_path_rule(
         stmt = stmt.where(TestCase.case_id.in_(case_ids))
     cases = list(db.scalars(stmt.order_by(TestCase.id)).all())
 
-    counts = {STATUS_COMPLETE: 0, STATUS_INCOMPLETE: 0, STATUS_BLOCKED: 0}
-    before = {STATUS_COMPLETE: 0, STATUS_INCOMPLETE: 0, STATUS_BLOCKED: 0}
+    counts = {STATUS_COMPLETE: 0, STATUS_INCOMPLETE: 0, STATUS_BLOCKED: 0, STATUS_NOT_APPLICABLE: 0}
+    before = {STATUS_COMPLETE: 0, STATUS_INCOMPLETE: 0, STATUS_BLOCKED: 0, STATUS_NOT_APPLICABLE: 0}
     corrected: list[str] = []
     reapproval: list[str] = []
     blocked_items: list[dict[str, Any]] = []
     still_incomplete: list[dict[str, Any]] = []
     created_clarifications: list[int] = []
 
+    from app.services.portal_platform import apply_platform_status_columns
+    from app.services.qa_clarification_eligibility import reconcile_internal_mapping_clarifications
+    from app.services.test_case_canonical import reconcile_case_canonical_mapping
+
+    reconcile_internal_mapping_clarifications(db, project_id)
+
     for tc in cases:
+        if correct:
+            reconcile_case_canonical_mapping(db, project_id, tc, platform=platform, persist=True)
         v = validate_case(ctx, tc)
-        before[v["status"]] += 1
+        before[v["status"]] = before.get(v["status"], 0) + 1
+        if v["status"] == STATUS_NOT_APPLICABLE:
+            counts[STATUS_NOT_APPLICABLE] += 1
+            if correct:
+                _record_status(tc, v)
+                apply_platform_status_columns(tc, platform, v.get("platform_applicability") or {})
+            continue
         if v["status"] == STATUS_INCOMPLETE and correct and v["correctable"]:
             info = correct_case(ctx, tc, v, actor=actor)
             if info["changed_fields"]:
@@ -1512,7 +1585,7 @@ def apply_nav_path_rule(
             created_clarifications.extend(ensure_gap_clarifications(db, ctx, v, tc))
         if correct:
             _record_status(tc, v)
-        counts[v["status"]] += 1
+        counts[v["status"]] = counts.get(v["status"], 0) + 1
         if v["status"] == STATUS_BLOCKED:
             blocked_items.append(
                 {
@@ -1691,19 +1764,38 @@ def blocked_reasons(ctx: dict[str, Any], v: dict[str, Any]) -> list[str]:
     return out
 
 
-def validate_case_by_id(db: Session, project_id: int, case_id: str, *, platform: str = "android") -> dict[str, Any] | None:
-    tc = db.scalar(select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id))
+def validate_case_by_id(
+    db: Session,
+    project_id: int,
+    case_id: str,
+    *,
+    platform: str = "android",
+    ctx: dict[str, Any] | None = None,
+    case: TestCase | None = None,
+) -> dict[str, Any] | None:
+    tc = case or db.scalar(select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id))
     if tc is None:
         return None
-    return validate_case(build_nav_path_context(db, project_id, platform=platform), tc)
+    resolved_ctx = ctx if ctx is not None else build_nav_path_context(db, project_id, platform=platform)
+    return validate_case(resolved_ctx, tc)
 
 
-def nav_path_status_for_case(db: Session, project_id: int, case_id: str, *, platform: str = "android") -> dict[str, Any]:
+def nav_path_status_for_case(
+    db: Session,
+    project_id: int,
+    case_id: str,
+    *,
+    platform: str = "android",
+    ctx: dict[str, Any] | None = None,
+    case: TestCase | None = None,
+) -> dict[str, Any]:
     """Gate helper: status + human-readable reasons (used by script generation/readiness/execution)."""
-    v = validate_case_by_id(db, project_id, case_id, platform=platform)
+    v = validate_case_by_id(db, project_id, case_id, platform=platform, ctx=ctx, case=case)
     if v is None:
         return {"status": STATUS_BLOCKED, "reasons": [f"Test case {case_id} not found"], "validation": None}
     reasons = list(v["missing"])
+    if v["status"] == STATUS_NOT_APPLICABLE:
+        return {"status": STATUS_NOT_APPLICABLE, "reasons": [], "validation": v}
     if v["status"] == STATUS_BLOCKED:
         refs = ", ".join(_qa_ref(c) for c in v["blocking_clarification_ids"]) or "QA clarification required"
         gaps = ", ".join(g["gap"] for g in v["blocking_gaps"])
