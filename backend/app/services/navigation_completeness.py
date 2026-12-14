@@ -19,7 +19,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import GeneratedScript, Locator, NavFlow, QAClarification, Screen, TestCase
+from app.models import Element, GeneratedScript, Locator, NavFlow, QAClarification, Screen, TestCase
 from app.services.developer_locators import SOURCE as DEVELOPER_SOURCE, is_usable_developer_locator
 from app.services.figma_locator_sync import FIGMA_PROVENANCE_SOURCES
 from app.services.knowledge import (
@@ -345,6 +345,17 @@ def build_nav_path_context(db: Session, project_id: int, *, platform: str = "and
         if q.status in {"open", "answered"} and q.category == "navigation" and q.screen_id is not None:
             open_nav_by_screen.setdefault(q.screen_id, []).append(q)
 
+    excluded_keys_by_screen: dict[int, set[str]] = {}
+    for sid_ex, ekey_ex in db.execute(
+        select(Element.screen_id, Element.element_key).where(
+            Element.project_id == project_id,
+            Element.screen_id.is_not(None),
+            Element.excluded_from_ui.is_(True),
+        )
+    ).all():
+        if sid_ex is not None and ekey_ex:
+            excluded_keys_by_screen.setdefault(int(sid_ex), set()).add(str(ekey_ex))
+
     ctx: dict[str, Any] = {
         "project_id": project_id,
         "platform": platform,
@@ -353,6 +364,7 @@ def build_nav_path_context(db: Session, project_id: int, *, platform: str = "and
         "in_deg": in_deg,
         "self_edges": self_edges,
         "locators_by_screen": locators_by_screen,
+        "excluded_keys_by_screen": excluded_keys_by_screen,
         "open_nav_by_screen": open_nav_by_screen,
         "clarifs_by_key": by_key,
         "dfd_start_screen_id": _approved_dfd_start_screen(db, project_id, screens),
@@ -478,15 +490,22 @@ def _screen_anchors(ctx: dict[str, Any], sid: int) -> list[list[str]]:
     locs = ctx["locators_by_screen"].get(sid, {})
     if not locs:
         return []
-    keys = sorted(locs)
-    ordered = (
-        [k for k in keys if k.endswith("_root")]
-        + [k for k in keys if k.endswith(("_screen", "_page")) and not k.endswith("_root")]
-        + [k for k in keys if "title" in k and not k.endswith(("_root", "_screen", "_page"))]
-    )
-    if not ordered:
-        ordered = keys[:1]
-    return [[locs[k].strategy, locs[k].value, k] for k in ordered[:2]]
+    excl = (ctx.get("excluded_keys_by_screen") or {}).get(sid) or set()
+    keys = [k for k in sorted(locs) if k not in excl] or sorted(locs)
+    titles = [k for k in keys if "title" in k and not k.endswith(("_root", "_screen", "_page"))]
+    tabs_btns = [
+        k for k in keys
+        if k not in titles
+        and not k.endswith(("_root", "_screen", "_page"))
+        and any(tok in k for tok in ("_tab_", "_btn_", "_heading", "_label"))
+    ]
+    roots = [k for k in keys if k.endswith("_root")]
+    containers = [k for k in keys if k.endswith(("_screen", "_page")) and not k.endswith("_root")]
+    # Prefer concrete child/title/tab anchors alongside container nodes so an unexposed *_screen container
+    # never blocks screen arrival when approved child anchors establish arrival.
+    preferred = titles + tabs_btns[:2] + roots + containers
+    ordered = list(dict.fromkeys(preferred if preferred else keys[:1]))
+    return [[locs[k].strategy, locs[k].value, k] for k in ordered[:4]]
 
 
 def _swipe_direction_from_trigger(trigger: dict[str, Any], payload: dict[str, Any]) -> str | None:
@@ -699,6 +718,12 @@ def _resolve_semantic_prerequisite(
                 entry["fixture_ref"] = "FIXTURE_VALID_EMAIL"
                 fixture_ref = fixture_ref or "FIXTURE_VALID_EMAIL"
             elif "password" in lk and "login" in lk:
+                entry["fixture_ref"] = "FIXTURE_VALID_PASSWORD"
+                fixture_ref = fixture_ref or "FIXTURE_VALID_PASSWORD"
+            elif "email" in lk and ("signup" in lk or "register" in lk or "sign up" in low):
+                entry["fixture_ref"] = "FIXTURE_SIGNUP_EMAIL"
+                entry["synthetic_unique_email"] = True
+            elif "password" in lk and ("signup" in lk or "register" in lk or "sign up" in low):
                 entry["fixture_ref"] = "FIXTURE_VALID_PASSWORD"
                 fixture_ref = fixture_ref or "FIXTURE_VALID_PASSWORD"
             input_plan.append(entry)
@@ -1130,6 +1155,9 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
             step["timing_source"] = t_meta["timing_source"]
         if t_meta["auto_destination_screen_id"] is not None:
             step["auto_destination_screen_id"] = t_meta["auto_destination_screen_id"]
+            dst_anchors = _screen_anchors(ctx, int(t_meta["auto_destination_screen_id"]))
+            if dst_anchors:
+                step["auto_destination_anchors"] = dst_anchors
         return step
 
     # NAV-PATH-001 + UI-LOC-001: actionable transitions + minimum sync ONLY (no intermediate screen assertions).
@@ -1801,8 +1829,8 @@ def apply_nav_path_rule(
         stmt = stmt.where(TestCase.case_id.in_(case_ids))
     cases = list(db.scalars(stmt.order_by(TestCase.id)).all())
 
-    counts = {STATUS_COMPLETE: 0, STATUS_INCOMPLETE: 0, STATUS_BLOCKED: 0, STATUS_NOT_APPLICABLE: 0}
-    before = {STATUS_COMPLETE: 0, STATUS_INCOMPLETE: 0, STATUS_BLOCKED: 0, STATUS_NOT_APPLICABLE: 0}
+    counts = {STATUS_COMPLETE: 0, STATUS_INCOMPLETE: 0, STATUS_BLOCKED: 0}
+    before = {STATUS_COMPLETE: 0, STATUS_INCOMPLETE: 0, STATUS_BLOCKED: 0}
     corrected: list[str] = []
     reapproval: list[str] = []
     blocked_items: list[dict[str, Any]] = []
@@ -1825,7 +1853,7 @@ def apply_nav_path_rule(
         v = validate_case(ctx, tc)
         before[v["status"]] = before.get(v["status"], 0) + 1
         if v["status"] == STATUS_NOT_APPLICABLE:
-            counts[STATUS_NOT_APPLICABLE] += 1
+            counts[STATUS_NOT_APPLICABLE] = counts.get(STATUS_NOT_APPLICABLE, 0) + 1
             if correct:
                 _record_status(tc, v)
                 apply_platform_status_columns(tc, platform, v.get("platform_applicability") or {})

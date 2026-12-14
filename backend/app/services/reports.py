@@ -102,6 +102,71 @@ def write_junit(execution: Execution, results: list[ExecutionResult]) -> str:
     return str(out)
 
 
+def _classify_run_metrics(execution: Execution, ordered: list[ExecutionResult]) -> dict[str, Any]:
+    """Compute honest failure/skip classification and product pass rate (excluding navigation failures)."""
+    passed = int(execution.passed or 0)
+    failed = int(execution.failed or 0)
+    blocked = int(execution.blocked or 0)
+    skipped = int(execution.skipped or 0)
+    infra = int(execution.error_infra or 0)
+    not_executed = sum(1 for r in ordered if r.status == "not_executed")
+
+    nav_failed = 0
+    locator_failed = 0
+    assertion_failed = 0
+    skipped_platform = 0
+    skipped_fixture = 0
+    skipped_other = 0
+    for r in ordered:
+        fk = (r.failure_kind or "").strip().lower()
+        if r.status == "failed":
+            if fk in {"navigation_failure", "navigation"}:
+                nav_failed += 1
+            elif fk in {"locator_not_found", "locator"}:
+                locator_failed += 1
+            else:
+                assertion_failed += 1
+        elif r.status == "skipped":
+            if fk == "platform_mismatch":
+                skipped_platform += 1
+            elif fk == "missing_fixture":
+                skipped_fixture += 1
+            else:
+                skipped_other += 1
+
+    # When ExecutionResult rows exist, exclude navigation_failure (which prevented product assertions from running)
+    # from the product pass-rate denominator so navigation issues do not distort product assertion pass rate.
+    if ordered:
+        valid_product_total = passed + assertion_failed + locator_failed
+    else:
+        valid_product_total = passed + failed
+    product_pass_rate = (
+        round((passed / valid_product_total) * 100, 2)
+        if valid_product_total
+        else None
+    )
+    executed = passed + failed + blocked + skipped + infra
+    overall_rate = round((passed / executed) * 100, 2) if executed else None
+    return {
+        "passed": passed,
+        "failed": failed,
+        "assertion_failed": assertion_failed,
+        "locator_failed": locator_failed,
+        "navigation_failed": nav_failed,
+        "blocked": blocked,
+        "skipped": skipped,
+        "skipped_platform": skipped_platform,
+        "skipped_fixture": skipped_fixture,
+        "skipped_other": skipped_other,
+        "infra": infra,
+        "not_executed": not_executed,
+        "valid_product_total": valid_product_total,
+        "product_pass_rate": product_pass_rate,
+        "executed": executed,
+        "overall_rate": overall_rate,
+    }
+
+
 def write_html(
     execution: Execution,
     results: list[ExecutionResult],
@@ -145,28 +210,23 @@ def write_html(
             f"<td>{r.duration_s or 0:.2f}s</td>"
             "</tr>"
         )
-    not_executed = sum(1 for r in ordered if r.status == "not_executed")
-    valid_product_total = (execution.passed or 0) + (execution.failed or 0)
-    product_pass_rate = (
-        round((execution.passed / valid_product_total) * 100, 2)
-        if valid_product_total and execution.passed is not None
-        else None
-    )
-    executed = (
-        (execution.passed or 0)
-        + (execution.failed or 0)
-        + (execution.blocked or 0)
-        + (execution.skipped or 0)
-        + (execution.error_infra or 0)
-    )
-    overall_rate = (
-        round((execution.passed / executed) * 100, 2) if executed and execution.passed is not None else None
-    )
+    metrics = _classify_run_metrics(execution, ordered)
+    not_executed = metrics["not_executed"]
+    valid_product_total = metrics["valid_product_total"]
+    product_pass_rate = metrics["product_pass_rate"]
+    executed = metrics["executed"]
+    overall_rate = metrics["overall_rate"]
     pass_rate_html = (
-        f"<div>Product pass rate (completed valid assertions): {product_pass_rate}% "
-        f"(passed / (passed + test failed) = {execution.passed}/{valid_product_total})</div>"
+        f"<div>Product pass rate (completed valid assertions, excl. navigation failures): {product_pass_rate}% "
+        f"(passed / (passed + assertion/locator failed) = {execution.passed}/{valid_product_total})</div>"
         if product_pass_rate is not None
         else "<div>Product pass rate: Not Available — 0 valid product assertion checks completed</div>"
+    )
+    breakdown_html = (
+        f"<div>Failure &amp; Skip Breakdown: assertion={metrics['assertion_failed']}, "
+        f"locator={metrics['locator_failed']}, navigation={metrics['navigation_failed']}, "
+        f"missing_fixture={metrics['skipped_fixture']}, platform_mismatch={metrics['skipped_platform']}, "
+        f"blocked={metrics['blocked']}, infra={metrics['infra']}</div>"
     )
     overall_rate_html = (
         f"<div>Overall run pass rate (incl. blocked/skipped/infra): {overall_rate}% ({execution.passed}/{executed})</div>"
@@ -202,6 +262,7 @@ th{{background:#0b1f3a;color:#fff}}
 <div>Log File: {html.escape(execution.log_path or 'n/a')}</div>
 <div>Status: {html.escape(execution.status)}</div>
 <div>Passed/Test Failed/Blocked/Skipped/Infra Error/Not Executed: {execution.passed}/{execution.failed}/{execution.blocked}/{execution.skipped}/{execution.error_infra}/{not_executed}</div>
+{breakdown_html}
 {pass_rate_html}
 {overall_rate_html}
 <div>Generated: {datetime.now(timezone.utc).isoformat()}</div>
@@ -229,21 +290,14 @@ def write_excel(
     ordered = _ordered_results(results, meta)
     wb = Workbook()
 
-    not_executed_xl = sum(1 for r in ordered if r.status == "not_executed")
-    valid_product_total = (execution.passed or 0) + (execution.failed or 0)
+    metrics_xl = _classify_run_metrics(execution, ordered)
+    not_executed_xl = metrics_xl["not_executed"]
     product_pass_rate = (
-        round((execution.passed or 0) / valid_product_total * 100, 2)
-        if valid_product_total
+        metrics_xl["product_pass_rate"]
+        if metrics_xl["product_pass_rate"] is not None
         else "Not Available"
     )
-    executed = (
-        (execution.passed or 0)
-        + (execution.failed or 0)
-        + (execution.blocked or 0)
-        + (execution.skipped or 0)
-        + (execution.error_infra or 0)
-    )
-    pass_rate = round((execution.passed or 0) / executed * 100, 2) if executed else "n/a"
+    pass_rate = metrics_xl["overall_rate"] if metrics_xl["overall_rate"] is not None else "n/a"
 
     # 1. Execution Summary
     summary = wb.active
@@ -264,8 +318,13 @@ def write_excel(
     summary.append(["Log Path", execution.log_path])
     summary.append(["Passed", execution.passed])
     summary.append(["Test Failed", execution.failed])
+    summary.append(["Product Assertion Failed", metrics_xl["assertion_failed"]])
+    summary.append(["Locator Failed", metrics_xl["locator_failed"]])
+    summary.append(["Navigation Failed", metrics_xl["navigation_failed"]])
     summary.append(["Blocked", execution.blocked])
     summary.append(["Skipped", execution.skipped])
+    summary.append(["Skipped (Missing Fixture)", metrics_xl["skipped_fixture"]])
+    summary.append(["Skipped (Platform Mismatch)", metrics_xl["skipped_platform"]])
     summary.append(["Infrastructure Errors", execution.error_infra])
     summary.append(["Not Executed", not_executed_xl])
     summary.append(["Duration (s)", execution.duration_s])

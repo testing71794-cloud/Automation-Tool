@@ -115,6 +115,13 @@ def classify_case_eligibility(
             readiness = "Design Ready"
         elif st == ScriptReadinessStatus.DRAFT:
             readiness = "Pending Runtime Validation"
+        elif st == ScriptReadinessStatus.NOT_APPLICABLE:
+            readiness = "Not Applicable (Platform Mismatch)"
+            blocker_reasons = [
+                f"PLATFORM_MISMATCH: Case is not applicable on {platform.upper()}."
+            ]
+            missing_dependency = None
+            recommended_resolution = f"Execute on the applicable target platform (skipped automatically on {platform.upper()})."
         elif st == ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE:
             readiness = "No Automated UI Coverage"
             blocker_reasons = raw_blockers or [

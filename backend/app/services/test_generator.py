@@ -1221,7 +1221,12 @@ def build_positive_functional_candidate(
             continue
         lkey = (el.element_key or loc_val or _locator_key_for(el)).strip()
         prof = input_test_data_profile(el)
-        pos_data = prof.get("positive") or {"value": "ValidSample123", "partition": "valid_input"}
+        pos_data = dict(prof.get("positive") or {"value": "ValidSample123", "partition": "valid_input"})
+        if "email" in lkey.lower():
+            if "signup" in lkey.lower() or "register" in lkey.lower():
+                pos_data = {"fixture_ref": "FIXTURE_SIGNUP_EMAIL", "partition": "unique_signup_email"}
+            elif "login" in lkey.lower():
+                pos_data = {"fixture_ref": "FIXTURE_VALID_EMAIL", "partition": "approved_valid_email"}
         resolved_inputs.append((el, lbl, loc_val, lkey, pos_data))
     if not resolved_inputs:
         return None
@@ -1466,18 +1471,15 @@ def build_independent_scenario_candidates(
                 "execution_steps": [
                     f"Confirm screen '{target}' is displayed",
                     f"Enter {pos_val_desc} into '{label}'" + (f" (id='{loc_val}')" if loc_val else ""),
-                    submit_step,
                     f"Verify '{label}' accepts the valid value and no validation error is displayed",
                 ],
                 "expected_results": [
                     f"'{label}' accepts {pos_val_desc} with no validation error displayed",
-                    f"Action '{submit_label or 'submit'}' proceeds per documented flow",
                 ],
-                "final_expected_outcome": f"Valid input for '{label}' is accepted and submitted cleanly.",
+                "final_expected_outcome": f"Valid input for '{label}' is accepted cleanly without unintended errors.",
                 "expected_screens": [screen.screen_code],
                 "actions": [
                     {"kind": "input", "locator_key": lkey, "element_id": el.id, "automation_id": loc_val, "data": pos_data},
-                    *_submit_action(),
                 ],
                 "assertions": [
                     {"kind": "input_accepted", "locator_key": lkey, "automation_id": loc_val, "partition": pos_part},
@@ -1624,7 +1626,7 @@ def build_independent_scenario_candidates(
                     "execution_steps": [
                         f"Confirm screen '{target}' is displayed",
                         f"Enter boundary value/length={bval.get('length_or_value')} ({b_part}) into '{label}'" + (f" (id='{loc_val}')" if loc_val else ""),
-                        submit_step,
+                        *([submit_step] if is_reject else []),
                     ],
                     "expected_results": [
                         (
@@ -1637,7 +1639,7 @@ def build_independent_scenario_candidates(
                     "expected_screens": [screen.screen_code],
                     "actions": [
                         {"kind": "input", "locator_key": lkey, "element_id": el.id, "automation_id": loc_val, "data": bval},
-                        *_submit_action(),
+                        *(_submit_action() if is_reject else []),
                     ],
                     "assertions": (
                         [
@@ -1714,7 +1716,7 @@ def build_independent_scenario_candidates(
                     "execution_steps": [
                         f"Confirm screen '{target}' is displayed",
                         f"Enter {repr(ed.get('value', ''))} into '{label}'" + (f" (id='{loc_val}')" if loc_val else ""),
-                        submit_step,
+                        *([submit_step] if ek == "edge_whitespace" else []),
                     ],
                     "expected_results": [
                         (
@@ -1727,7 +1729,7 @@ def build_independent_scenario_candidates(
                     "expected_screens": [screen.screen_code],
                     "actions": [
                         {"kind": "input", "locator_key": lkey, "element_id": el.id, "automation_id": loc_val, "data": ed},
-                        *_submit_action(),
+                        *(_submit_action() if ek == "edge_whitespace" else []),
                     ],
                     "assertions": [
                         {"kind": "edge_behavior_verified", "locator_key": lkey, "expected_partition": e_part},
@@ -2024,7 +2026,8 @@ def generate_candidates(
     skipped_locator_excluded = 0
     from app.services.test_case_sequence import build_sequence_context, element_coverage_breakdown
 
-    seq_ctx_for_ui = build_sequence_context(db, project_id) if "ui" in active_categories else None
+    seq_ctx_android = build_sequence_context(db, project_id, platform="android") if "ui" in active_categories else None
+    seq_ctx_ios = build_sequence_context(db, project_id, platform="ios") if "ui" in active_categories else None
 
     for screen in screens:
         if limit is not None and len(candidates) >= limit:
@@ -2057,9 +2060,18 @@ def generate_candidates(
                 # or re-insert an already-covered screen category.
                 skipped_gap += 1
                 continue
-            if cat == "ui" and seq_ctx_for_ui is not None:
-                br = element_coverage_breakdown(seq_ctx_for_ui, screen.id)
-                if len(br.get("eligible") or []) == 0:
+            if cat == "ui" and (seq_ctx_android is not None or seq_ctx_ios is not None):
+                scr_plat = detect_screen_platform(screen)
+                if scr_plat == "ios":
+                    eligible_cnt = len(element_coverage_breakdown(seq_ctx_ios, screen.id).get("eligible") or [])
+                elif scr_plat == "android":
+                    eligible_cnt = len(element_coverage_breakdown(seq_ctx_android, screen.id).get("eligible") or [])
+                else:
+                    eligible_cnt = max(
+                        len(element_coverage_breakdown(seq_ctx_android, screen.id).get("eligible") or []),
+                        len(element_coverage_breakdown(seq_ctx_ios, screen.id).get("eligible") or []),
+                    )
+                if eligible_cnt == 0:
                     skipped_locator_excluded += 1
                     continue
             # TC-GEN-UNIV-001 Section 0: NEVER suppress functional/scenario generation

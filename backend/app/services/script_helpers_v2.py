@@ -7,10 +7,12 @@ from __future__ import annotations
 EXTENDED_HELPERS_MODULE = '''"""Reusable Appium Python helpers generated for Mobile Automation Portal."""
 from __future__ import annotations
 
-__HELPER_BUNDLE_VERSION__ = "2026.12.14.1"
+__HELPER_BUNDLE_VERSION__ = "2026.12.14.3"
 
 import os
+import threading
 import time
+import uuid
 from typing import Any
 
 from appium.webdriver.common.appiumby import AppiumBy
@@ -109,6 +111,73 @@ def assert_not_visible(driver, strategy: str, value: str, timeout: float = 5, la
         raise AssertionError(f"Element still visible unexpectedly: {label or value}") from exc
 
 
+def _is_keyboard_shown(driver) -> bool:
+    try:
+        fn = getattr(driver, "is_keyboard_shown", None)
+        return bool(fn()) if callable(fn) else False
+    except Exception:
+        return False
+
+
+def hide_keyboard(driver) -> bool:
+    """Safely dismiss the soft keyboard if currently shown."""
+    try:
+        fn = getattr(driver, "hide_keyboard", None)
+        if callable(fn):
+            if _is_keyboard_shown(driver) or getattr(driver, "capabilities", None):
+                fn()
+                time.sleep(0.25)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _scroll_down_bounded(driver, max_scrolls: int = 2) -> None:
+    """Perform a single bounded scroll gesture to bring off-screen form controls into view."""
+    plat = str((getattr(driver, "capabilities", None) or {}).get("platformName") or "").lower()
+    try:
+        size = driver.get_window_size()
+        w, h = int(size["width"]), int(size["height"])
+    except Exception:
+        return
+    for _ in range(max(1, int(max_scrolls))):
+        try:
+            if plat == "android":
+                driver.execute_script(
+                    "mobile: scrollGesture",
+                    {
+                        "left": int(w * 0.1),
+                        "top": int(h * 0.25),
+                        "width": int(w * 0.8),
+                        "height": int(h * 0.55),
+                        "direction": "down",
+                        "percent": 0.65,
+                    },
+                )
+            elif plat == "ios":
+                driver.execute_script("mobile: scroll", {"direction": "down"})
+            time.sleep(0.25)
+            return
+        except Exception:
+            return
+
+
+def _find_control_with_obstruction_recovery(driver, strategy: str, value: str, *, timeout: float = 20, label: str = ""):
+    """Find a visible control, clearing soft keyboard obstruction or bounded scroll if initially hidden."""
+    try:
+        return assert_visible(driver, strategy, value, timeout=min(float(timeout), 2.5), label=label)
+    except AssertionError:
+        if _is_keyboard_shown(driver):
+            hide_keyboard(driver)
+            try:
+                return assert_visible(driver, strategy, value, timeout=min(float(timeout), 3.0), label=label)
+            except AssertionError:
+                pass
+        _scroll_down_bounded(driver, max_scrolls=1)
+        return assert_visible(driver, strategy, value, timeout=timeout, label=label)
+
+
 def assert_enabled(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
     el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
     assert el.is_enabled(), f"Element not enabled: {label or value}"
@@ -116,9 +185,25 @@ def assert_enabled(driver, strategy: str, value: str, timeout: float = 20, label
 
 
 def assert_disabled(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
-    el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
-    assert not el.is_enabled(), f"Element expected disabled but was enabled: {label or value}"
-    return el
+    el = _find_control_with_obstruction_recovery(driver, strategy, value, timeout=timeout, label=label)
+    if not el.is_enabled():
+        return el
+    plat = str((getattr(driver, "capabilities", None) or {}).get("platformName") or "").lower()
+    if plat == "android":
+        try:
+            clickable = str(el.get_attribute("clickable") or "").strip().lower()
+        except Exception:
+            clickable = ""
+        if clickable == "false":
+            has_clickable_child = False
+            try:
+                children = el.find_elements(AppiumBy.XPATH, ".//*[@clickable='true']")
+                has_clickable_child = any(getattr(c, "is_displayed", lambda: True)() for c in (children or []))
+            except Exception:
+                has_clickable_child = False
+            if not has_clickable_child:
+                return el
+    raise AssertionError(f"Element expected disabled but was enabled: {label or value}")
 
 
 def assert_android_editable(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
@@ -179,12 +264,34 @@ def assert_input_placeholder(driver, strategy: str, value: str, expected: str, t
 
 
 def tap(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
-    el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
+    el = _find_control_with_obstruction_recovery(driver, strategy, value, timeout=timeout, label=label)
+    plat = str((getattr(driver, "capabilities", None) or {}).get("platformName") or "").lower()
+    if plat == "android":
+        try:
+            if str(el.get_attribute("clickable") or "").strip().lower() == "false":
+                children = [
+                    c for c in (el.find_elements(AppiumBy.XPATH, ".//*[@clickable='true']") or [])
+                    if getattr(c, "is_displayed", lambda: True)()
+                ]
+                if children:
+                    children[0].click()
+                    return children[0]
+        except Exception:
+            pass
     el.click()
     return el
 
 
-def enter_text(driver, strategy: str, value: str, text: str, clear: bool = True, timeout: float = 20, label: str = ""):
+def enter_text(
+    driver,
+    strategy: str,
+    value: str,
+    text: str,
+    clear: bool = True,
+    timeout: float = 20,
+    label: str = "",
+    dismiss_keyboard: bool = False,
+):
     el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
     # Flutter/Android EditText ignores send_keys until the control is focused by tap/click.
     try:
@@ -201,6 +308,8 @@ def enter_text(driver, strategy: str, value: str, text: str, clear: bool = True,
             pass
     if text:
         el.send_keys(text)
+    if dismiss_keyboard:
+        hide_keyboard(driver)
     return el
 
 
@@ -311,10 +420,121 @@ def _is_fatal_webdriver_error(exc: Exception) -> bool:
     )
 
 
+_ANDROID_PERMISSION_PACKAGES = frozenset(
+    {
+        "com.android.permissioncontroller",
+        "com.google.android.permissioncontroller",
+        "com.android.packageinstaller",
+    }
+)
+_ANDROID_PERMISSION_ALLOW_IDS = (
+    "com.android.permissioncontroller:id/permission_allow_button",
+    "com.android.permissioncontroller:id/permission_allow_foreground_only_button",
+    "com.google.android.permissioncontroller:id/permission_allow_button",
+    "com.google.android.permissioncontroller:id/permission_allow_foreground_only_button",
+    "com.android.packageinstaller:id/permission_allow_button",
+)
+_ANDROID_PERMISSION_DIALOG_IDS = (
+    "com.android.permissioncontroller:id/grant_dialog",
+    "com.google.android.permissioncontroller:id/grant_dialog",
+)
+
+
+def handle_os_permission_dialog_if_present(
+    driver,
+    *,
+    timeout: float = 2.5,
+    allow_permission_handling: bool = True,
+) -> bool:
+    """Detect and allow a verified native OS runtime permission dialog if present.
+
+    Strictly checks verified OS permission controller identity / native controls.
+    Never accepts arbitrary application dialogs and respects allow_permission_handling=False
+    for permission-specific test objectives.
+    """
+    if not allow_permission_handling:
+        return False
+    plat = str((getattr(driver, "capabilities", None) or {}).get("platformName") or "").lower()
+    finder = getattr(driver, "find_elements", None)
+    if not callable(finder):
+        return False
+
+    handled_any = False
+    if plat == "android":
+        for _ in range(2):
+            try:
+                cur_pkg = str(getattr(driver, "current_package", "") or "").strip().lower()
+            except Exception:
+                cur_pkg = ""
+            allow_el = None
+            for res_id in _ANDROID_PERMISSION_ALLOW_IDS:
+                try:
+                    hits = finder(AppiumBy.ID, res_id) or []
+                except WebDriverException as exc:
+                    if _is_fatal_webdriver_error(exc):
+                        raise
+                    hits = []
+                for el in hits:
+                    try:
+                        if not getattr(el, "is_displayed", lambda: True)():
+                            continue
+                        el_pkg = str(el.get_attribute("package") or cur_pkg or "").strip().lower()
+                        if el_pkg and el_pkg not in _ANDROID_PERMISSION_PACKAGES:
+                            continue
+                        allow_el = el
+                        break
+                    except Exception:
+                        continue
+                if allow_el is not None:
+                    break
+            if allow_el is None and cur_pkg in _ANDROID_PERMISSION_PACKAGES:
+                try:
+                    hits = finder(AppiumBy.XPATH, "//*[@clickable='true' and (@text='Allow' or @text='While using the app')]") or []
+                    for el in hits:
+                        if getattr(el, "is_displayed", lambda: True)() and str(el.get_attribute("package") or cur_pkg).lower() in _ANDROID_PERMISSION_PACKAGES:
+                            allow_el = el
+                            break
+                except Exception:
+                    pass
+            if allow_el is None:
+                break
+            allow_el.click()
+            handled_any = True
+            dismiss_deadline = time.monotonic() + max(0.5, float(timeout))
+            while time.monotonic() < dismiss_deadline:
+                still_open = False
+                for dlg_id in (*_ANDROID_PERMISSION_DIALOG_IDS, *_ANDROID_PERMISSION_ALLOW_IDS[:2]):
+                    try:
+                        if any(getattr(e, "is_displayed", lambda: True)() for e in (finder(AppiumBy.ID, dlg_id) or [])):
+                            still_open = True
+                            break
+                    except Exception:
+                        pass
+                if not still_open:
+                    break
+                time.sleep(0.15)
+        return handled_any
+
+    if plat == "ios":
+        try:
+            alerts = finder(
+                AppiumBy.IOS_CLASS_CHAIN,
+                "**/XCUIElementTypeAlert/**/XCUIElementTypeButton[`name == 'Allow' OR name == 'Allow While Using App'`]",
+            ) or []
+            for btn in alerts:
+                if getattr(btn, "is_displayed", lambda: True)():
+                    btn.click()
+                    time.sleep(0.4)
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def _probe_any_anchor_visible(driver, anchors: list[tuple[str, str, str]]) -> bool:
     """Fast non-blocking check whether any supplied anchor is currently visible."""
     seen: set[tuple[str, str]] = set()
-    for strategy, value, _key in anchors[:3]:
+    for strategy, value, _key in anchors[:6]:
         pair = (strategy, value)
         if pair in seen:
             continue
@@ -341,6 +561,27 @@ def _probe_any_anchor_visible(driver, anchors: list[tuple[str, str, str]]) -> bo
     return False
 
 
+def _record_observed_transient_anchors(driver, anchors: list[tuple[str, str, str]]) -> None:
+    try:
+        obs = getattr(driver, "_map_observed_transient_anchors", None)
+        if not isinstance(obs, set):
+            obs = set()
+            setattr(driver, "_map_observed_transient_anchors", obs)
+        for strategy, value, _key in anchors:
+            obs.add((str(strategy).upper(), str(value)))
+            obs.add(str(value))
+    except Exception:
+        pass
+
+
+def assert_transient_captured(driver, strategy: str, value: str, timeout: float = 8, label: str = ""):
+    """Verify a transient anchor observed during launch without issuing a second post-disappearance lookup."""
+    obs = getattr(driver, "_map_observed_transient_anchors", None)
+    if isinstance(obs, set) and ((str(strategy).upper(), str(value)) in obs or str(value) in obs):
+        return True
+    return assert_visible(driver, strategy, value, timeout=timeout, label=label)
+
+
 def assert_screen_loaded(
     driver,
     anchors: list[tuple[str, str, str]],
@@ -349,6 +590,9 @@ def assert_screen_loaded(
     *,
     is_transient: bool = False,
     observation_window_s: float | None = None,
+    require_all: bool = False,
+    handle_os_permissions: bool = False,
+    downstream_anchors: list[tuple[str, str, str]] | None = None,
 ):
     if not anchors:
         raise AssertionError(f"No screen anchors supplied for {label or 'screen'}")
@@ -363,23 +607,50 @@ def assert_screen_loaded(
             continue
         seen.add(pair)
         deduped.append((strategy, value, key))
-    is_android = str((getattr(driver, "capabilities", None) or {}).get("platformName") or "").lower() == "android"
-    if is_transient and is_android:
-        try:
-            driver.update_settings({"waitForIdleTimeout": 0})
-        except Exception:
-            pass
-    try:
+
+    if is_transient:
+        obs = getattr(driver, "_map_observed_transient_anchors", None)
+        if isinstance(obs, set) and any((str(s).upper(), str(v)) in obs or str(v) in obs for s, v, _k in deduped):
+            return
+        deadline = time.monotonic() + max(0.5, eff_timeout)
+        dst_list = [tuple(a) for a in (downstream_anchors or [])]
+        while True:
+            if _probe_any_anchor_visible(driver, deduped):
+                _record_observed_transient_anchors(driver, deduped)
+                _capture_transient_evidence(driver, label or "transient_screen")
+                return
+            if dst_list and _probe_any_anchor_visible(driver, dst_list):
+                raise AssertionError(
+                    f"Element not found/visible: {deduped[0][2] or deduped[0][1]} "
+                    f"(Transient screen anchor was not observed during launch window before downstream screen appeared)"
+                )
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"Element not found/visible: {deduped[0][2] or deduped[0][1]} "
+                    f"(Runtime locator validation failed for exact Figma ID {deduped[0][1]!r})"
+                )
+            time.sleep(0.05)
+
+    if require_all:
         for strategy, value, key in deduped[:3]:
             assert_visible(driver, strategy, value, timeout=eff_timeout, label=key)
-        if is_transient:
-            _capture_transient_evidence(driver, label or "transient_screen")
-    finally:
-        if is_transient and is_android:
-            try:
-                driver.update_settings({"waitForIdleTimeout": 10000})
-            except Exception:
-                pass
+        return
+
+    deadline = time.monotonic() + max(0.5, eff_timeout)
+    while True:
+        if _probe_any_anchor_visible(driver, deduped):
+            return
+        if handle_os_permissions and handle_os_permission_dialog_if_present(driver, allow_permission_handling=True):
+            if _probe_any_anchor_visible(driver, deduped):
+                return
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.15)
+    tried = ", ".join(k or v for _s, v, k in deduped[:4])
+    raise AssertionError(
+        f"Element not found/visible: {deduped[0][2] or deduped[0][1]} "
+        f"(Runtime locator validation failed for exact Figma ID {deduped[0][1]!r}; checked anchors: {tried})"
+    )
 
 
 def assert_no_unintended_navigation(
@@ -400,6 +671,7 @@ def assert_no_unintended_navigation(
         anchors,
         timeout=timeout,
         label=f"{expected_screen_label or 'source_screen'} (no unintended navigation)",
+        require_all=False,
     )
 
 
@@ -556,28 +828,79 @@ def clean_state_init(driver):
         driver.execute_script("mobile: clearApp", {"appId": package})
 
 
-def _default_test_value_for_field(locator_key: str) -> str:
+_SIGNUP_EMAIL_TS_LOCK = threading.Lock()
+_LAST_SIGNUP_EPOCH_MS = 0
+
+
+def _next_signup_epoch_ms() -> str:
+    global _LAST_SIGNUP_EPOCH_MS
+    with _SIGNUP_EMAIL_TS_LOCK:
+        now_ms = int(time.time() * 1000)
+        if now_ms <= _LAST_SIGNUP_EPOCH_MS:
+            now_ms = _LAST_SIGNUP_EPOCH_MS + 1
+        _LAST_SIGNUP_EPOCH_MS = now_ms
+        return str(now_ms)
+
+
+def _synthetic_unique_signup_email(driver=None) -> str:
+    if driver is not None:
+        cached = getattr(driver, "_map_run_signup_email", None)
+        if isinstance(cached, str) and cached:
+            return cached
+    suffix = _next_signup_epoch_ms()
+    tmpl = str(os.getenv("MAP_SIGNUP_EMAIL_TEMPLATE") or "").strip()
+    if tmpl and "{suffix}" in tmpl:
+        email = tmpl.replace("{suffix}", suffix)
+    else:
+        local_part, _, domain = tmpl.partition("@")
+        if local_part and domain:
+            email = f"{local_part}.{suffix}@{domain}"
+        else:
+            email = f"appium.signup.{suffix}@yopmail.com"
+    if driver is not None:
+        try:
+            setattr(driver, "_map_run_signup_email", email)
+        except Exception:
+            pass
+    return email
+
+
+def resolve_signup_email(driver=None) -> str:
+    """Resolve explicit pinned signup email or generate a fresh Date.now()-style unique email."""
+    pinned = (os.getenv("FIXTURE_SIGNUP_EMAIL") or "").strip()
+    if pinned:
+        return pinned
+    return _synthetic_unique_signup_email(driver)
+
+
+def _default_test_value_for_field(locator_key: str, *, driver=None) -> str:
     low = (locator_key or "").lower()
     if "email" in low:
-        return os.getenv("MAP_TEST_EMAIL", "qa.automation@example.com")
+        if "signup" in low or "register" in low:
+            return os.getenv("FIXTURE_SIGNUP_EMAIL") or _synthetic_unique_signup_email(driver)
+        return os.getenv("FIXTURE_VALID_EMAIL") or os.getenv("FIXTURE_EXISTING_EMAIL") or os.getenv("MAP_TEST_EMAIL", "qa.user.valid@example.com")
     if "password" in low or "pass" in low:
-        return os.getenv("MAP_TEST_PASSWORD", "Sprocket@2026!")
+        return os.getenv("FIXTURE_VALID_PASSWORD") or os.getenv("MAP_TEST_PASSWORD", "Sprocket@2026!")
     if "name" in low:
         return os.getenv("MAP_TEST_FULL_NAME", "QA Automation")
     return os.getenv("MAP_TEST_INPUT_VALUE", "ValidInput123")
 
 
-def _resolve_nav_field_value(fld: dict[str, Any]) -> str:
+def _resolve_nav_field_value(fld: dict[str, Any], *, driver=None) -> str:
+    if fld.get("synthetic_unique_email"):
+        return _synthetic_unique_signup_email(driver)
     fref = fld.get("fixture_ref")
     if fref:
         val = os.getenv(str(fref))
         if val is None or val == "":
+            if str(fref) == "FIXTURE_SIGNUP_EMAIL":
+                return _synthetic_unique_signup_email(driver)
             import pytest
             pytest.skip(f"Missing approved fixture env var {fref}")
         return str(val)
     if fld.get("test_value") is not None:
         return str(fld["test_value"])
-    return _default_test_value_for_field(str(fld.get("locator_key") or ""))
+    return _default_test_value_for_field(str(fld.get("locator_key") or ""), driver=driver)
 
 
 def fill_input_fields(driver, step: dict[str, Any]):
@@ -603,7 +926,7 @@ def fill_input_fields(driver, step: dict[str, Any]):
     did_type = False
     for fld in fields:
         key = str(fld.get("locator_key") or "")
-        val = _resolve_nav_field_value(fld)
+        val = _resolve_nav_field_value(fld, driver=driver)
         cache_k = (str(fld["strategy"]), str(fld["value"]))
         if entered_cache.get(cache_k) == val and step.get("kind") == "input":
             continue
@@ -611,10 +934,7 @@ def fill_input_fields(driver, step: dict[str, Any]):
         entered_cache[cache_k] = val
         did_type = True
     if did_type and step.get("dismiss_keyboard", True):
-        try:
-            driver.hide_keyboard()
-        except Exception:
-            pass
+        hide_keyboard(driver)
 
 
 def _is_skip_splash_verification() -> bool:
@@ -641,6 +961,7 @@ def run_navigation_path(
     reuse_verified_state: bool | None = None,
     *,
     dedicated_objective: bool = False,
+    handle_os_permissions: bool = True,
 ):
     """NAV-PATH-001 shared path executor: reach the target through actionable transitions and minimum sync.
 
@@ -652,6 +973,11 @@ def run_navigation_path(
     if reuse_verified_state is None:
         reuse_verified_state = os.getenv("MAP_REUSE_VERIFIED_STATE") == "1"
     configure_android_locator_settings(driver)
+    try:
+        setattr(driver, "_map_run_signup_email", None)
+        setattr(driver, "_map_observed_transient_anchors", set())
+    except Exception:
+        pass
     sync_steps = [s for s in path if s.get("kind") in {"sync_target", "verify_screen"}]
     skip_splash = _is_skip_splash_verification()
     is_splash_only = bool(sync_steps) and all(
@@ -664,19 +990,24 @@ def run_navigation_path(
     # Fixture preflight: fail fast before clean_state_init / app launch if required fixture env vars are absent.
     for _st in path:
         if _st.get("fixture_ref"):
-            if not os.getenv(str(_st["fixture_ref"])):
+            if str(_st["fixture_ref"]) != "FIXTURE_SIGNUP_EMAIL" and not os.getenv(str(_st["fixture_ref"])):
                 import pytest
                 pytest.skip(f"Missing approved fixture env var {_st['fixture_ref']}")
         for _fld in _st.get("input_fields") or []:
             if isinstance(_fld, dict) and _fld.get("fixture_ref"):
-                if not os.getenv(str(_fld["fixture_ref"])):
+                if str(_fld["fixture_ref"]) != "FIXTURE_SIGNUP_EMAIL" and not os.getenv(str(_fld["fixture_ref"])):
                     import pytest
                     pytest.skip(f"Missing approved fixture env var {_fld['fixture_ref']}")
     final_sync = sync_steps[-1] if sync_steps else None
     if reuse_verified_state and final_sync and final_sync.get("anchors"):
         try:
-            assert_screen_loaded(driver, [tuple(a) for a in final_sync["anchors"]], timeout=3,
-                                 label=final_sync.get("screen_name", ""))
+            assert_screen_loaded(
+                driver,
+                [tuple(a) for a in final_sync["anchors"]],
+                timeout=3,
+                label=final_sync.get("screen_name", ""),
+                handle_os_permissions=handle_os_permissions,
+            )
             return
         except Exception:
             pass
@@ -686,88 +1017,106 @@ def run_navigation_path(
     )
     for idx_step, step in enumerate(path):
         kind = step.get("kind")
-        if kind == "clean_state_init":
-            clean_state_init(driver)
-        elif kind == "launch":
-            launch_app(driver, async_android=has_transient_launch)
-        elif kind == "sync_target":
-            anchors = [tuple(a) for a in step.get("anchors") or []]
-            if anchors:
-                is_trans = bool(step.get("is_transient"))
-                obs_win = step.get("observation_window_s")
-                assert_screen_loaded(
-                    driver,
-                    anchors,
-                    timeout=float(obs_win) if (is_trans and obs_win) else (7.0 if is_trans else 10.0),
-                    label=step.get("screen_name", ""),
-                    is_transient=is_trans,
-                    observation_window_s=float(obs_win) if obs_win is not None else None,
-                )
-        elif kind == "verify_screen":
-            # Legacy compatibility: never assert intermediate screens; synchronize ONLY on final target.
-            is_final_target = idx_step == len(path) - 1
-            anchors = [tuple(a) for a in step.get("anchors") or []]
-            if is_final_target and anchors:
-                is_trans = bool(step.get("is_transient"))
-                obs_win = step.get("observation_window_s")
-                assert_screen_loaded(
-                    driver,
-                    anchors,
-                    timeout=float(obs_win) if (is_trans and obs_win) else (7.0 if is_trans else 10.0),
-                    label=step.get("screen_name", ""),
-                    is_transient=is_trans,
-                    observation_window_s=float(obs_win) if obs_win is not None else None,
-                )
-        elif kind == "tap":
-            if not step.get("strategy") or not step.get("value"):
-                trig = step.get("trigger_name") or step.get("locator_key") or "unnamed transition"
+        try:
+            if kind == "clean_state_init":
+                clean_state_init(driver)
+            elif kind == "launch":
+                launch_app(driver, async_android=has_transient_launch)
+            elif kind == "sync_target":
+                anchors = [tuple(a) for a in step.get("anchors") or []]
+                if anchors:
+                    is_trans = bool(step.get("is_transient"))
+                    obs_win = step.get("observation_window_s")
+                    dst_anchors = [tuple(a) for a in step.get("auto_destination_anchors") or []]
+                    assert_screen_loaded(
+                        driver,
+                        anchors,
+                        timeout=float(obs_win) if (is_trans and obs_win) else (7.0 if is_trans else 10.0),
+                        label=step.get("screen_name", ""),
+                        is_transient=is_trans,
+                        observation_window_s=float(obs_win) if obs_win is not None else None,
+                        require_all=False,
+                        handle_os_permissions=handle_os_permissions and not is_trans,
+                        downstream_anchors=dst_anchors,
+                    )
+            elif kind == "verify_screen":
+                # Legacy compatibility: never assert intermediate screens; synchronize ONLY on final target.
+                is_final_target = idx_step == len(path) - 1
+                anchors = [tuple(a) for a in step.get("anchors") or []]
+                if is_final_target and anchors:
+                    is_trans = bool(step.get("is_transient"))
+                    obs_win = step.get("observation_window_s")
+                    assert_screen_loaded(
+                        driver,
+                        anchors,
+                        timeout=float(obs_win) if (is_trans and obs_win) else (7.0 if is_trans else 10.0),
+                        label=step.get("screen_name", ""),
+                        is_transient=is_trans,
+                        observation_window_s=float(obs_win) if obs_win is not None else None,
+                        require_all=False,
+                        handle_os_permissions=handle_os_permissions and not is_trans,
+                    )
+            elif kind == "tap":
+                if not step.get("strategy") or not step.get("value"):
+                    trig = step.get("trigger_name") or step.get("locator_key") or "unnamed transition"
+                    raise AssertionError(
+                        f"NAV-PATH-001: Missing executable locator for navigation tap step '{trig}' "
+                        f"(from screen {step.get('from_screen_id')} -> {step.get('to_screen_id')})"
+                    )
+                tap(driver, step["strategy"], step["value"], label=step.get("locator_key", ""))
+            elif kind == "input":
+                fill_input_fields(driver, step)
+            elif kind == "input_and_submit":
+                fill_input_fields(driver, step)
+                sub = step.get("submit_locator") if isinstance(step.get("submit_locator"), dict) else None
+                if sub and sub.get("strategy") and sub.get("value"):
+                    tap(driver, sub["strategy"], sub["value"], label=sub.get("locator_key", ""))
+            elif kind == "condition_prerequisite":
+                cond_lbl = step.get("condition") or step.get("trigger_name") or "uncontrolled condition"
                 raise AssertionError(
-                    f"NAV-PATH-001: Missing executable locator for navigation tap step '{trig}' "
+                    f"NAV-PATH-001: Unsatisfied prerequisite condition '{cond_lbl}' "
                     f"(from screen {step.get('from_screen_id')} -> {step.get('to_screen_id')})"
                 )
-            tap(driver, step["strategy"], step["value"], label=step.get("locator_key", ""))
-        elif kind == "input":
-            fill_input_fields(driver, step)
-        elif kind == "input_and_submit":
-            fill_input_fields(driver, step)
-            sub = step.get("submit_locator") if isinstance(step.get("submit_locator"), dict) else None
-            if sub and sub.get("strategy") and sub.get("value"):
-                tap(driver, sub["strategy"], sub["value"], label=sub.get("locator_key", ""))
-        elif kind == "condition_prerequisite":
-            cond_lbl = step.get("condition") or step.get("trigger_name") or "uncontrolled condition"
-            raise AssertionError(
-                f"NAV-PATH-001: Unsatisfied prerequisite condition '{cond_lbl}' "
-                f"(from screen {step.get('from_screen_id')} -> {step.get('to_screen_id')})"
-            )
-        elif kind == "swipe":
-            swipe_direction(driver, direction=step["direction"])
-            dst_anchors = [tuple(a) for a in step.get("destination_anchors") or []]
-            next_step = path[idx_step + 1] if idx_step + 1 < len(path) else None
-            # Only wait on destination anchor here if next step does not already wait on a locator
-            if dst_anchors and (next_step is None or next_step.get("kind") in {"swipe", "auto", "back"}):
-                assert_screen_loaded(driver, dst_anchors, timeout=5.0, label=str(step.get("to_screen_id") or "swipe_dest"))
-        elif kind == "auto":
-            t_ms = step.get("timeout_ms")
-            exp_s = step.get("expected_duration_s")
-            if isinstance(exp_s, (int, float)) and exp_s > 0:
-                wait_s = float(exp_s)
-            elif isinstance(t_ms, (int, float)) and t_ms > 0:
-                wait_s = (float(t_ms) / 1000.0) if t_ms > 100 else float(t_ms)
+            elif kind == "swipe":
+                swipe_direction(driver, direction=step["direction"])
+                dst_anchors = [tuple(a) for a in step.get("destination_anchors") or []]
+                next_step = path[idx_step + 1] if idx_step + 1 < len(path) else None
+                # Only wait on destination anchor here if next step does not already wait on a locator
+                if dst_anchors and (next_step is None or next_step.get("kind") in {"swipe", "auto", "back"}):
+                    assert_screen_loaded(driver, dst_anchors, timeout=5.0, label=str(step.get("to_screen_id") or "swipe_dest"))
+            elif kind == "auto":
+                t_ms = step.get("timeout_ms")
+                exp_s = step.get("expected_duration_s")
+                if isinstance(exp_s, (int, float)) and exp_s > 0:
+                    wait_s = float(exp_s)
+                elif isinstance(t_ms, (int, float)) and t_ms > 0:
+                    wait_s = (float(t_ms) / 1000.0) if t_ms > 100 else float(t_ms)
+                else:
+                    wait_s = 5.0
+                wait_for_auto_transition(
+                    driver,
+                    timeout_s=wait_s,
+                    tolerance_s=1.5,
+                    source_anchors=step.get("source_anchors"),
+                    destination_anchors=step.get("destination_anchors"),
+                    max_duration_s=step.get("observation_window_s"),
+                    label=step.get("text", "auto_transition"),
+                )
+            elif kind == "back":
+                press_back(driver)
             else:
-                wait_s = 5.0
-            wait_for_auto_transition(
-                driver,
-                timeout_s=wait_s,
-                tolerance_s=1.5,
-                source_anchors=step.get("source_anchors"),
-                destination_anchors=step.get("destination_anchors"),
-                max_duration_s=step.get("observation_window_s"),
-                label=step.get("text", "auto_transition"),
-            )
-        elif kind == "back":
-            press_back(driver)
-        else:
-            raise AssertionError(f"NAV-PATH-001: unsupported navigation step kind {kind!r}")
+                raise AssertionError(f"NAV-PATH-001: unsupported navigation step kind {kind!r}")
+        except BaseException as exc:
+            if type(exc).__name__ in {"Skipped", "SkipTest"}:
+                raise
+            if isinstance(exc, WebDriverException) and _is_fatal_webdriver_error(exc):
+                raise
+            msg = str(exc)
+            if "NAV-PATH-001" in msg:
+                raise
+            raise AssertionError(
+                f"NAV-PATH-001 navigation failure at step {idx_step + 1} ({kind}): {msg}"
+            ) from exc
 
 
 class SoftAssertionCollector:

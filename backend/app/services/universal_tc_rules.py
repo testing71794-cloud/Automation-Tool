@@ -716,7 +716,7 @@ def input_test_data_profile(el: Element, *, constraint_text: str | None = None) 
     if "email" in blob:
         prof: dict[str, Any] = {
             "field": (el.name or el.element_key or "Email").strip(),
-            "positive": {"value": "qa.user+valid@example.com", "partition": "valid_email_format"},
+            "positive": {"value": "qa.user.valid@example.com", "partition": "valid_email_format"},
             "negative_invalid": {"value": "invalid-email-format", "partition": "missing_at_and_domain"},
             "negative_empty": {"value": "", "partition": "empty_required_field"},
             "edge_whitespace": {"value": "   ", "partition": "whitespace_only_trim_check"},

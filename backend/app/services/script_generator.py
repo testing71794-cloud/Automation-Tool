@@ -347,7 +347,7 @@ def validate_script_bundle_compatibility(
     *,
     sync_helpers: bool = True,
     run_collect_only: bool = False,
-    timeout_s: int = 30,
+    timeout_s: int = 90,
 ) -> dict[str, Any]:
     """Validate script imports, callable signatures, and optional pytest --collect-only compatibility."""
     if sync_helpers:
@@ -450,35 +450,73 @@ def validate_script_bundle_compatibility(
     collection_ok = True
     collection_output_parts: list[str] = []
     if run_collect_only and valid_targets and not errors:
+        eff_timeout = max(30, int(timeout_s))
+        all_under_tests_dir = (
+            tests_dir.is_dir()
+            and len(valid_targets) >= 20
+            and all(p.parent == tests_dir for p in valid_targets)
+        )
         rel_args = []
         for p in valid_targets:
             try:
                 rel_args.append(str(p.relative_to(platform_root)))
             except ValueError:
                 rel_args.append(str(p))
-        chunk_size = 80
-        for idx in range(0, len(rel_args), chunk_size):
-            chunk = rel_args[idx : idx + chunk_size]
-            proc = subprocess.run(
-                [sys.executable, "-m", "pytest", "--collect-only", "-q", *chunk],
-                cwd=str(platform_root),
-                capture_output=True,
-                text=True,
-                timeout=max(20, int(timeout_s)),
-                check=False,
-            )
-            chunk_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-            if chunk_out:
-                collection_output_parts.append(chunk_out)
-            if proc.returncode != 0:
-                collection_ok = False
-                errors.append(
-                    {
-                        "script": str(platform_root),
-                        "kind": "script_bundle_defect",
-                        "detail": f"pytest --collect-only failed (exit={proc.returncode}): {chunk_out[-600:]}",
-                    }
+
+        fast_ok = False
+        if all_under_tests_dir:
+            try:
+                proc_fast = subprocess.run(
+                    [sys.executable, "-m", "pytest", "--collect-only", "-q", "tests"],
+                    cwd=str(platform_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=eff_timeout,
+                    check=False,
                 )
+                fast_out = ((proc_fast.stdout or "") + "\n" + (proc_fast.stderr or "")).strip()
+                if proc_fast.returncode == 0:
+                    fast_ok = True
+                    if fast_out:
+                        collection_output_parts.append(fast_out)
+            except subprocess.TimeoutExpired:
+                pass
+
+        if not fast_ok:
+            chunk_size = 40
+            chunks = [rel_args[idx : idx + chunk_size] for idx in range(0, len(rel_args), chunk_size)]
+            for chunk in chunks:
+                try:
+                    proc = subprocess.run(
+                        [sys.executable, "-m", "pytest", "--collect-only", "-q", *chunk],
+                        cwd=str(platform_root),
+                        capture_output=True,
+                        text=True,
+                        timeout=eff_timeout,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    collection_ok = False
+                    errors.append(
+                        {
+                            "script": str(platform_root),
+                            "kind": "script_bundle_defect",
+                            "detail": f"pytest --collect-only timed out after {int(exc.timeout or eff_timeout)}s for {len(valid_targets)} script(s)",
+                        }
+                    )
+                    break
+                chunk_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                if chunk_out:
+                    collection_output_parts.append(chunk_out)
+                if proc.returncode != 0:
+                    collection_ok = False
+                    errors.append(
+                        {
+                            "script": str(platform_root),
+                            "kind": "script_bundle_defect",
+                            "detail": f"pytest --collect-only failed (exit={proc.returncode}): {chunk_out[-600:]}",
+                        }
+                    )
     collection_output = "\n".join(collection_output_parts).strip()
 
     return {
@@ -871,12 +909,22 @@ def _match_trigger_locator(
 def _anchors_for_screen_locs(locs: list[Locator]) -> list[tuple[str, str, str]]:
     if not locs:
         return []
-    ordered = (
-        [l for l in locs if (l.element_key or "").endswith("_root")]
-        + [l for l in locs if (l.element_key or "").endswith(("_screen", "_page")) and not (l.element_key or "").endswith("_root")]
-        + [l for l in locs if "title" in (l.element_key or "") and not (l.element_key or "").endswith(("_root", "_screen", "_page"))]
-    )
-    pick = ordered[:2] if ordered else locs[:2]
+    titles = [l for l in locs if "title" in (l.element_key or "") and not (l.element_key or "").endswith(("_root", "_screen", "_page"))]
+    tabs_btns = [
+        l for l in locs
+        if l not in titles
+        and not (l.element_key or "").endswith(("_root", "_screen", "_page"))
+        and any(tok in (l.element_key or "") for tok in ("_tab_", "_btn_", "_heading", "_label"))
+    ]
+    roots = [l for l in locs if (l.element_key or "").endswith("_root")]
+    containers = [l for l in locs if (l.element_key or "").endswith(("_screen", "_page")) and not (l.element_key or "").endswith("_root")]
+    ordered: list[Locator] = []
+    seen_ids: set[int] = set()
+    for l in [*titles, *tabs_btns[:2], *roots, *containers, *locs[:2]]:
+        if id(l) not in seen_ids:
+            seen_ids.add(id(l))
+            ordered.append(l)
+    pick = ordered[:4] if ordered else locs[:4]
     return [(l.strategy, l.value, l.element_key) for l in pick]
 
 
@@ -1029,6 +1077,55 @@ def _compile_semantic_script(
     locator_reconciliation: list[dict[str, Any]] = []
 
     nav_status = (nav_gate or {}).get("status")
+    if nav_status == "not_applicable":
+        from app.services.portal_platform import platform_scope_export_label
+        plat_info = (nav_gate or {}).get("platform_applicability") or {}
+        scope_lbl = platform_scope_export_label(plat_info.get("screen_scope") or [])
+        skip_msg = f"PLATFORM_MISMATCH: Case {case.case_id} is scoped to {scope_lbl} and not applicable on {platform}"
+        content = "\n".join(
+            [
+                '"""Platform-scoped Appium Python test stub generated by Mobile Automation Portal.',
+                f"Case ID: {case.case_id}",
+                f"Title: {case.title or ''}",
+                f"Type: {case.test_type or kind}",
+                f"Platform Scope: {scope_lbl} (not applicable on {platform})",
+                '"""',
+                "from __future__ import annotations",
+                "",
+                "import pytest",
+                "",
+                f"CASE_ID = {case.case_id!r}",
+                "",
+                "",
+                f"@pytest.mark.{kind}",
+                f"def test_{_safe_name(case.case_id)}():",
+                f"    pytest.skip({skip_msg!r})",
+                "",
+            ]
+        )
+        semantic = {
+            "compiler_version": "3",
+            "script_kind": kind,
+            "action_count": 0,
+            "assertion_count": 0,
+            "locator_count": len(locators),
+            "missing_locators": [],
+            "manual_checks": [],
+            "excluded_ui_elements": [],
+            "coverage_status": "platform_not_applicable",
+            "platform_not_applicable": True,
+            "platform_scope": plat_info.get("screen_scope") or [],
+            "partially_automatable": False,
+            "automation_classification": "Not Applicable",
+            "blocked": False,
+            "blocked_reasons": [],
+            "design_time_ready": False,
+            "requires_runtime_verification": False,
+            "nav_path": {"rule": "NAV-PATH-001", "status": "not_applicable", "step_count": 0, "reasons": []},
+            "tc_seq": {"rule": "TC-SEQ-001", "status": "not_applicable", "reasons": []},
+        }
+        return content, semantic
+
     nav_path: list[dict[str, Any]] = []
     if nav_status == "complete":
         nav_path = list(((nav_gate or {}).get("validation") or {}).get("expected_path_steps") or [])
@@ -1107,9 +1204,166 @@ def _compile_semantic_script(
     if not raw_assertions and parsed_assertions:
         raw_assertions = parsed_assertions
 
+    # Pre-resolve approved QA validation oracles BEFORE emitting actions so disabled-control
+    # oracles (e.g. QA-1748/1749/1750) suppress tapping the disabled submit button, and
+    # field-only validation cases never emit unnecessary Submit taps.
+    pre_resolved_oracles: dict[int, dict[str, Any]] = {}
+    pre_whitespace_disabled_oracle: dict[str, Any] | None = None
+    if approved_validation_rows:
+        from app.services.validation_oracles import find_approved_validation_oracle, flow_group_for_case
+
+        for _idx_a, _asrt_a in enumerate(raw_assertions):
+            if not isinstance(_asrt_a, dict):
+                continue
+            _ak_a = str(_asrt_a.get("kind") or "").strip().lower()
+            _lkey_a = str(_asrt_a.get("locator_key") or _asrt_a.get("element_key") or "").strip()
+            _part_a = str(_asrt_a.get("expected_partition") or _asrt_a.get("partition") or _ak_a).strip()
+            _fg_a = flow_group_for_case(
+                locator_key=_lkey_a,
+                screen_locs=own_screen_locs or locators,
+                module=case.module,
+            )
+            if _ak_a in {"validation_error_displayed", "boundary_rejected"}:
+                _or_a = find_approved_validation_oracle(
+                    approved_rows=approved_validation_rows,
+                    case_id=case.case_id,
+                    partition=_part_a,
+                    flow_group=_fg_a,
+                    own_screen_locs=own_screen_locs or locators,
+                    all_active_by_value=_all_active_by_val,
+                )
+                if _or_a is not None:
+                    pre_resolved_oracles[_idx_a] = _or_a
+            elif _ak_a == "edge_behavior_verified" and "whitespace" in _part_a.lower():
+                _or_ws = find_approved_validation_oracle(
+                    approved_rows=approved_validation_rows,
+                    case_id=case.case_id,
+                    partition=_part_a,
+                    flow_group=_fg_a,
+                    own_screen_locs=own_screen_locs or locators,
+                    all_active_by_value=_all_active_by_val,
+                )
+                if _or_ws is not None:
+                    pre_resolved_oracles[_idx_a] = _or_ws
+                else:
+                    _or_empty = find_approved_validation_oracle(
+                        approved_rows=approved_validation_rows,
+                        case_id=case.case_id,
+                        partition="empty_required_field",
+                        flow_group=_fg_a,
+                        own_screen_locs=own_screen_locs or locators,
+                        all_active_by_value=_all_active_by_val,
+                    )
+                    if _or_empty is not None and _or_empty.get("kind") == "disabled_control":
+                        pre_whitespace_disabled_oracle = _or_empty
+                        pre_resolved_oracles[_idx_a] = _or_empty
+
+    has_disabled_oracle = any(
+        o.get("kind") == "disabled_control" for o in pre_resolved_oracles.values()
+    )
+    meta_td = structured.get("metadata") if isinstance(structured.get("metadata"), dict) else {}
+    val_kind = str(meta_td.get("validation_kind") or "").lower()
+    is_field_only_validation = (
+        not has_disabled_oracle
+        and (
+            val_kind in {"valid_input", "edge_edge_special_chars"}
+            or (
+                (case.test_type or "").strip().lower() == "field validation"
+                and bool(raw_assertions)
+                and all(
+                    str(a.get("kind") or "").lower()
+                    in {"input_accepted", "boundary_accepted", "no_validation_error", "no_crash_or_unexpected_nav", "edge_behavior_verified"}
+                    for a in raw_assertions
+                    if isinstance(a, dict)
+                )
+                and "whitespace" not in val_kind
+            )
+        )
+    )
+    suppress_submit_tap = has_disabled_oracle or is_field_only_validation
+
     body_lines: list[str] = []
     action_count = 0
     assertion_count = 0
+
+    def _is_submit_action_dict(act: dict[str, Any]) -> bool:
+        if str(act.get("kind") or "").strip().lower() != "tap":
+            return False
+        lk = str(act.get("locator_key") or act.get("automation_id") or "").lower()
+        lbl = str(act.get("label") or "").lower()
+        return any(tok in lk for tok in ("btn_submit", "btn_send_email", "_submit")) or lbl in {"submit", "sign up", "log in", "send recovery email", "send email"}
+
+    effective_actions: list[dict[str, Any]] = [
+        act for act in raw_actions
+        if isinstance(act, dict) and not (suppress_submit_tap and _is_submit_action_dict(act))
+    ]
+    has_submit_tap = any(_is_submit_action_dict(a) for a in effective_actions)
+    entered_input_keys: set[str] = {
+        str(a.get("locator_key") or a.get("element_key") or "").strip()
+        for a in effective_actions
+        if str(a.get("kind") or "").strip().lower() in {"type", "input", "enter", "fill"}
+    }
+    sibling_inputs_emitted = False
+    _preflight_extra_fixtures: list[str] = []
+
+    def _emit_missing_sibling_inputs() -> None:
+        nonlocal sibling_inputs_emitted, action_count
+        if sibling_inputs_emitted or not has_submit_tap:
+            return
+        sibling_inputs_emitted = True
+        screen_inputs = [
+            l for l in (own_screen_locs or [])
+            if "_input_" in (l.element_key or "").lower()
+            and (l.element_key or "").strip() not in entered_input_keys
+            and (l.provenance_status or "") not in {"superseded_by_figma", "superseded_by_sheet"}
+        ]
+        for sloc in screen_inputs:
+            skey = (sloc.element_key or "").lower()
+            if "email" in skey:
+                if "signup" in skey or "register" in skey:
+                    fref = "FIXTURE_SIGNUP_EMAIL"
+                else:
+                    fref = "FIXTURE_VALID_EMAIL"
+                if fref not in _preflight_extra_fixtures:
+                    _preflight_extra_fixtures.append(fref)
+                if fref == "FIXTURE_SIGNUP_EMAIL":
+                    body_lines.append(
+                        f"    _sib_email = resolve_signup_email(driver)"
+                    )
+                    body_lines.append(
+                        f"    enter_text(driver, {sloc.strategy!r}, {sloc.value!r}, _sib_email, label={sloc.element_key!r})"
+                    )
+                else:
+                    body_lines.append(
+                        f"    _sib_email = os.getenv('FIXTURE_VALID_EMAIL') or os.getenv('FIXTURE_EXISTING_EMAIL')"
+                    )
+                    body_lines.append(
+                        f"    if _sib_email is None: pytest.skip('Missing approved fixture env var FIXTURE_VALID_EMAIL')"
+                    )
+                    body_lines.append(
+                        f"    enter_text(driver, {sloc.strategy!r}, {sloc.value!r}, _sib_email, label={sloc.element_key!r})"
+                    )
+            elif "password" in skey or "pass" in skey:
+                fref = "FIXTURE_VALID_PASSWORD"
+                if fref not in _preflight_extra_fixtures:
+                    _preflight_extra_fixtures.append(fref)
+                body_lines.append(f"    _sib_pw = os.getenv('FIXTURE_VALID_PASSWORD')")
+                body_lines.append(
+                    f"    if _sib_pw is None: pytest.skip('Missing approved fixture env var FIXTURE_VALID_PASSWORD')"
+                )
+                body_lines.append(
+                    f"    enter_text(driver, {sloc.strategy!r}, {sloc.value!r}, _sib_pw, label={sloc.element_key!r})"
+                )
+            elif "name" in skey:
+                body_lines.append(
+                    f"    enter_text(driver, {sloc.strategy!r}, {sloc.value!r}, 'QA Test User', label={sloc.element_key!r})"
+                )
+            else:
+                body_lines.append(
+                    f"    enter_text(driver, {sloc.strategy!r}, {sloc.value!r}, 'ValidInput123', label={sloc.element_key!r})"
+                )
+            entered_input_keys.add(sloc.element_key or "")
+            action_count += 1
 
     # 1. Navigation phase from resolved NavFlow edges (no hardcoded SENSE/onboarding assumptions)
     for nav_step in nav_struct:
@@ -1132,7 +1386,8 @@ def _compile_semantic_script(
             body_lines.append(f"    # Nav context: {label}")
 
     # 2. Actions phase (real Appium interactions)
-    for act in raw_actions:
+    did_enter_text = False
+    for act in effective_actions:
         if not isinstance(act, dict):
             continue
         akind = str(act.get("kind") or "").strip().lower()
@@ -1295,6 +1550,11 @@ def _compile_semantic_script(
                 unsupported_steps.append(f"Action '{akind}' has no target locator")
             continue
         if akind == "tap":
+            if _is_submit_action_dict(act):
+                _emit_missing_sibling_inputs()
+                if did_enter_text or entered_input_keys:
+                    body_lines.append("    hide_keyboard(driver)")
+                    did_enter_text = False
             body_lines.append(
                 f"    tap(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
             )
@@ -1306,24 +1566,56 @@ def _compile_semantic_script(
                 sample_val = data_obj.get("value")
             if sample_val is None and data_obj.get("fixture_ref"):
                 fref = str(data_obj["fixture_ref"])
-                body_lines.append(
-                    f"    _fixture_val = os.getenv({fref!r})"
-                )
-                body_lines.append(
-                    f"    if _fixture_val is None: pytest.skip('Missing approved fixture env var {fref}')"
-                )
+                if fref == "FIXTURE_SIGNUP_EMAIL":
+                    body_lines.append(
+                        "    _fixture_val = resolve_signup_email(driver)"
+                    )
+                else:
+                    body_lines.append(
+                        f"    _fixture_val = os.getenv({fref!r})"
+                    )
+                    body_lines.append(
+                        f"    if _fixture_val is None: pytest.skip('Missing approved fixture env var {fref}')"
+                    )
                 body_lines.append(
                     f"    enter_text(driver, {loc.strategy!r}, {loc.value!r}, _fixture_val, label={loc.element_key!r})"
                 )
+                did_enter_text = True
                 action_count += 1
                 continue
             if sample_val is None:
                 unsupported_steps.append(f"Missing approved input value for '{lkey}'")
                 continue
             sample = str(sample_val)
+            # Normalize legacy '+' subaddressed email example (rejected by apps forbidding '+')
+            # and avoid static email collisions on Positive Sign Up objectives.
+            lkey_low = (loc.element_key or "").lower()
+            if sample == "qa.user+valid@example.com":
+                if ("signup" in lkey_low or "register" in lkey_low) and str(case.test_type or "").lower() == "positive":
+                    if "FIXTURE_SIGNUP_EMAIL" not in _preflight_extra_fixtures:
+                        _preflight_extra_fixtures.append("FIXTURE_SIGNUP_EMAIL")
+                    body_lines.append(
+                        "    _valid_email = resolve_signup_email(driver)"
+                    )
+                    body_lines.append(
+                        f"    enter_text(driver, {loc.strategy!r}, {loc.value!r}, _valid_email, label={loc.element_key!r})"
+                    )
+                else:
+                    if "FIXTURE_VALID_EMAIL" not in _preflight_extra_fixtures:
+                        _preflight_extra_fixtures.append("FIXTURE_VALID_EMAIL")
+                    body_lines.append(
+                        "    _valid_email = os.getenv('FIXTURE_VALID_EMAIL') or 'qa.user.valid@example.com'"
+                    )
+                    body_lines.append(
+                        f"    enter_text(driver, {loc.strategy!r}, {loc.value!r}, _valid_email, label={loc.element_key!r})"
+                    )
+                did_enter_text = True
+                action_count += 1
+                continue
             body_lines.append(
                 f"    enter_text(driver, {loc.strategy!r}, {loc.value!r}, {sample!r}, label={loc.element_key!r})"
             )
+            did_enter_text = True
             action_count += 1
         elif akind == "toggle":
             body_lines.append(
@@ -1338,6 +1630,10 @@ def _compile_semantic_script(
             action_count += 1
         else:
             unsupported_steps.append(f"Unsupported action kind '{akind}' on '{lkey}'")
+
+    if did_enter_text:
+        body_lines.append("    hide_keyboard(driver)")
+        did_enter_text = False
 
     # 3. Assertions phase (real Appium assertions)
     fixture_data = structured.get("case_specific_test_data") or {}
@@ -1408,6 +1704,71 @@ def _compile_semantic_script(
             # Auto-resolve authoritative error/validation locators on the same screen or sibling flow error screens (TC-GEN-UNIV-003)
             error_locs = _resolve_flow_error_locators(own_screen_locs or locators, screen_locs_map)
             if askind in {"validation_error_displayed", "boundary_rejected"}:
+                # Consult approved QA validation oracles FIRST so explicit QA decisions
+                # (e.g. disabled_control on empty required fields) are never overridden by heuristics.
+                _oracle = pre_resolved_oracles.get(index)
+                if _oracle is None and approved_validation_rows:
+                    from app.services.validation_oracles import find_approved_validation_oracle, flow_group_for_case
+
+                    _part_raw = str(asrt.get("expected_partition") or asrt.get("partition") or askind).strip()
+                    _fg = flow_group_for_case(
+                        locator_key=lkey_b,
+                        screen_locs=own_screen_locs or locators,
+                        module=case.module,
+                    )
+                    _oracle = find_approved_validation_oracle(
+                        approved_rows=approved_validation_rows,
+                        case_id=case.case_id,
+                        partition=_part_raw,
+                        flow_group=_fg,
+                        own_screen_locs=own_screen_locs or locators,
+                        all_active_by_value=_all_active_by_val,
+                    )
+                if _oracle is not None:
+                    _oloc = _oracle.get("locator")
+                    _okey = _oracle.get("question_key")
+                    _oid = _oracle.get("clarification_id")
+                    validation_oracles_used.append({
+                        "clarification_id": _oid,
+                        "question_key": _okey,
+                        "kind": _oracle["kind"],
+                        "locator_value": _oracle.get("locator_value"),
+                        "expected_copy": _oracle.get("expected_copy") or None,
+                    })
+                    if _oracle["kind"] == "disabled_control" and _oloc is not None:
+                        body_lines.append(
+                            f"    # Approved QA oracle QA-{_oid} ({_okey}): control stays disabled"
+                        )
+                        body_lines.append(
+                            f"    assert_disabled(driver, {_oloc.strategy!r}, {_oloc.value!r}, label={_oloc.element_key!r})"
+                        )
+                        assertion_count += 1
+                        continue
+                    if _oracle["kind"] == "error_locator" and _oloc is not None:
+                        _ocopy = str(_oracle.get("expected_copy") or "").strip()
+                        body_lines.append(
+                            f"    # Approved QA oracle QA-{_oid} ({_okey}): expected validation error locator"
+                        )
+                        if _ocopy:
+                            body_lines.append(
+                                f"    assert_text_contains(driver, {_oloc.strategy!r}, {_oloc.value!r}, {_ocopy!r}, label={_oloc.element_key!r})"
+                            )
+                        else:
+                            body_lines.append(
+                                f"    assert_visible(driver, {_oloc.strategy!r}, {_oloc.value!r}, label={_oloc.element_key!r})"
+                            )
+                        assertion_count += 1
+                        continue
+                    if _oracle["kind"] == "stay_no_error":
+                        body_lines.append(
+                            f"    # Approved QA oracle QA-{_oid} ({_okey}): remain on screen with no error text"
+                        )
+                        for _eloc in error_locs[:2]:
+                            body_lines.append(
+                                f"    assert_not_visible(driver, {_eloc.strategy!r}, {_eloc.value!r}, label={_eloc.element_key!r})"
+                            )
+                        assertion_count += 1
+                        continue
                 part_low = str(asrt.get("expected_partition") or asrt.get("partition") or "").lower()
                 target_err = loc_b if (loc_b and loc_b in error_locs) else None
                 if target_err is None and error_locs:
@@ -1432,69 +1793,6 @@ def _compile_semantic_script(
                     )
                     assertion_count += 1
                     continue
-                # Consult approved QA validation oracles (validation:<partition>:<flow_group> or linked case_id)
-                if approved_validation_rows:
-                    from app.services.validation_oracles import find_approved_validation_oracle, flow_group_for_case
-
-                    _part_raw = str(asrt.get("expected_partition") or asrt.get("partition") or askind).strip()
-                    _fg = flow_group_for_case(
-                        locator_key=lkey_b,
-                        screen_locs=own_screen_locs or locators,
-                        module=case.module,
-                    )
-                    _oracle = find_approved_validation_oracle(
-                        approved_rows=approved_validation_rows,
-                        case_id=case.case_id,
-                        partition=_part_raw,
-                        flow_group=_fg,
-                        own_screen_locs=own_screen_locs or locators,
-                        all_active_by_value=_all_active_by_val,
-                    )
-                    if _oracle is not None:
-                        _oloc = _oracle.get("locator")
-                        _okey = _oracle.get("question_key")
-                        _oid = _oracle.get("clarification_id")
-                        validation_oracles_used.append({
-                            "clarification_id": _oid,
-                            "question_key": _okey,
-                            "kind": _oracle["kind"],
-                            "locator_value": _oracle.get("locator_value"),
-                            "expected_copy": _oracle.get("expected_copy") or None,
-                        })
-                        if _oracle["kind"] == "disabled_control" and _oloc is not None:
-                            body_lines.append(
-                                f"    # Approved QA oracle QA-{_oid} ({_okey}): control stays disabled"
-                            )
-                            body_lines.append(
-                                f"    assert_disabled(driver, {_oloc.strategy!r}, {_oloc.value!r}, label={_oloc.element_key!r})"
-                            )
-                            assertion_count += 1
-                            continue
-                        if _oracle["kind"] == "error_locator" and _oloc is not None:
-                            _ocopy = str(_oracle.get("expected_copy") or "").strip()
-                            body_lines.append(
-                                f"    # Approved QA oracle QA-{_oid} ({_okey}): expected validation error locator"
-                            )
-                            if _ocopy:
-                                body_lines.append(
-                                    f"    assert_text_contains(driver, {_oloc.strategy!r}, {_oloc.value!r}, {_ocopy!r}, label={_oloc.element_key!r})"
-                                )
-                            else:
-                                body_lines.append(
-                                    f"    assert_visible(driver, {_oloc.strategy!r}, {_oloc.value!r}, label={_oloc.element_key!r})"
-                                )
-                            assertion_count += 1
-                            continue
-                        if _oracle["kind"] == "stay_no_error":
-                            body_lines.append(
-                                f"    # Approved QA oracle QA-{_oid} ({_okey}): remain on screen with no error text"
-                            )
-                            for _eloc in error_locs[:2]:
-                                body_lines.append(
-                                    f"    assert_not_visible(driver, {_eloc.strategy!r}, {_eloc.value!r}, label={_eloc.element_key!r})"
-                                )
-                            assertion_count += 1
-                            continue
             elif askind == "no_validation_error":
                 if error_locs:
                     for eloc in error_locs[:3]:
@@ -1525,6 +1823,30 @@ def _compile_semantic_script(
                     assertion_count += 1
                     continue
                 if "whitespace" in part_edge:
+                    _ws_oracle = pre_resolved_oracles.get(index) or pre_whitespace_disabled_oracle
+                    if _ws_oracle is not None and _ws_oracle.get("kind") == "disabled_control" and _ws_oracle.get("locator") is not None:
+                        _oloc = _ws_oracle["locator"]
+                        _okey = _ws_oracle.get("question_key")
+                        _oid = _ws_oracle.get("clarification_id")
+                        validation_oracles_used.append({
+                            "clarification_id": _oid,
+                            "question_key": _okey,
+                            "kind": "disabled_control",
+                            "locator_value": _ws_oracle.get("locator_value"),
+                            "expected_copy": None,
+                        })
+                        body_lines.append(
+                            f"    # Approved QA oracle QA-{_oid} ({_okey}): whitespace-only blank input keeps submit disabled"
+                        )
+                        body_lines.append(
+                            f"    assert_disabled(driver, {_oloc.strategy!r}, {_oloc.value!r}, label={_oloc.element_key!r})"
+                        )
+                        if loc_b:
+                            body_lines.append(
+                                f"    assert_visible(driver, {loc_b.strategy!r}, {loc_b.value!r}, label={loc_b.element_key!r})"
+                            )
+                        assertion_count += 1
+                        continue
                     field_tokens = [
                         tok for tok in ("email", "password", "phone", "name")
                         if tok in lkey_b.lower()
@@ -1788,11 +2110,14 @@ def _compile_semantic_script(
         "    assert_screen_loaded,\n"
         "    assert_text_contains,\n"
         "    assert_text_equals,\n"
+        "    assert_transient_captured,\n"
         "    assert_visible,\n"
         "    configure_android_locator_settings,\n"
         "    enter_text,\n"
+        "    hide_keyboard,\n"
         "    launch_app,\n"
         "    press_back,\n"
+        "    resolve_signup_email,\n"
         "    run_navigation_path,\n"
         "    select_option,\n"
         "    swipe_direction,\n"
@@ -1831,7 +2156,7 @@ def _compile_semantic_script(
     body_lines = _deduped_body
 
     _preflight_fixtures: list[str] = []
-    for _act in raw_actions:
+    for _act in effective_actions:
         if isinstance(_act, dict):
             _d = _act.get("data") if isinstance(_act.get("data"), dict) else {}
             if _d.get("fixture_ref") and str(_d["fixture_ref"]) not in _preflight_fixtures:
@@ -1843,6 +2168,10 @@ def _compile_semantic_script(
             for _fld in _nst.get("input_fields") or []:
                 if isinstance(_fld, dict) and _fld.get("fixture_ref") and str(_fld["fixture_ref"]) not in _preflight_fixtures:
                     _preflight_fixtures.append(str(_fld["fixture_ref"]))
+    for _xf in _preflight_extra_fixtures:
+        if _xf not in _preflight_fixtures and _xf not in {"FIXTURE_SIGNUP_EMAIL", "FIXTURE_VALID_EMAIL"}:
+            _preflight_fixtures.append(_xf)
+    _preflight_fixtures = [f for f in _preflight_fixtures if f != "FIXTURE_SIGNUP_EMAIL"]
 
     _needs_os = bool(_preflight_fixtures) or any("os.getenv(" in bl or "os.environ" in bl for bl in body_lines)
     _std_imports = ["import os", "import pytest"] if _needs_os else ["import pytest"]
@@ -1898,12 +2227,21 @@ def _compile_semantic_script(
             and exec_path[-1].get("kind") in {"verify_screen", "sync_target"}
             and exec_path[-1].get("is_transient")
         )
-        if nav_path:
-            lines.append(
-                "    run_navigation_path(driver, NAV_PATH, dedicated_objective=True)"
-                if _is_dedicated_transient
-                else "    run_navigation_path(driver, NAV_PATH)"
+        _is_permission_objective = bool(
+            re.search(
+                r"\b(permission|allow|deny|don'?t\s+allow|notifications?\s+prompt|bluetooth\s+permission)\b",
+                f"{case.title or ''} {case.scenario or ''} {case.steps or ''}",
+                re.IGNORECASE,
             )
+        )
+        if nav_path:
+            _nav_kwargs: list[str] = []
+            if _is_dedicated_transient:
+                _nav_kwargs.append("dedicated_objective=True")
+            if _is_permission_objective:
+                _nav_kwargs.append("handle_os_permissions=False")
+            _nav_arg_str = f", {', '.join(_nav_kwargs)}" if _nav_kwargs else ""
+            lines.append(f"    run_navigation_path(driver, NAV_PATH{_nav_arg_str})")
         else:
             lines.append("    launch_app(driver)")
 
@@ -1919,16 +2257,23 @@ def _compile_semantic_script(
                 lines.append(f"    # {bl.strip()}")
     else:
         last_verify = exec_path[-1] if exec_path and exec_path[-1].get("kind") in {"verify_screen", "sync_target"} else None
-        if last_verify and last_verify.get("is_transient") and last_verify.get("anchors") and kind != "transition":
+        if last_verify and last_verify.get("is_transient") and last_verify.get("anchors"):
             transient_vals = {str(a[1]) for a in last_verify["anchors"] if len(a) >= 2}
-            filtered_body = [
-                bl for bl in body_lines
-                if not (
-                    (bl.lstrip().startswith("assert_visible(") or bl.lstrip().startswith("assert_screen_loaded("))
-                    and any(repr(v) in bl for v in transient_vals)
-                )
-            ]
-            lines.extend(filtered_body if filtered_body else body_lines)
+            first_anchor = last_verify["anchors"][0]
+            rewritten_body: list[str] = []
+            for bl in body_lines:
+                if "collector.check(" in bl and "assert_visible," in bl and any(repr(v) in bl for v in transient_vals):
+                    rewritten_body.append(bl.replace("assert_visible,", "assert_transient_captured,", 1))
+                elif bl.lstrip().startswith("assert_visible(") and any(repr(v) in bl for v in transient_vals):
+                    rewritten_body.append(bl.replace("assert_visible(", "assert_transient_captured(", 1))
+                elif bl.lstrip().startswith("assert_screen_loaded(") and any(repr(v) in bl for v in transient_vals):
+                    if "is_transient=" not in bl and bl.rstrip().endswith(")"):
+                        rewritten_body.append(f"{bl.rstrip()[:-1]}, is_transient=True)")
+                    else:
+                        rewritten_body.append(bl)
+                else:
+                    rewritten_body.append(bl)
+            lines.extend(rewritten_body)
         else:
             lines.extend(body_lines)
         for check in manual_checks:

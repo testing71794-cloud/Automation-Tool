@@ -133,9 +133,10 @@ def build_execution_plan(
     cases_by_screen: dict[int | None, list[dict[str, Any]]] = {}
     classifications: dict[str, str] = {}
     blocked_cases: list[dict[str, Any]] = []
+    platform_mismatched_cases: list[dict[str, Any]] = []
     manual_cases: list[str] = []
 
-    from app.services.navigation_completeness import STATUS_COMPLETE, validate_case
+    from app.services.navigation_completeness import STATUS_COMPLETE, STATUS_NOT_APPLICABLE, validate_case
     from app.services.test_case_sequence import build_sequence_context, reasons_for, validate_sequence_case
 
     nav_ctx = build_sequence_context(db, project_id, platform=platform)
@@ -180,6 +181,19 @@ def build_execution_plan(
             blockers.append(f"Pending QA clarifications: {', '.join(open_clarifs_by_screen[sid][:3])}")
         nav_v = validate_case(nav_ctx, tc)
         nav_path_counts[nav_v["status"]] = nav_path_counts.get(nav_v["status"], 0) + 1
+        if nav_v["status"] == STATUS_NOT_APPLICABLE:
+            platform_mismatched_cases.append(
+                {
+                    "case_id": tc.case_id,
+                    "title": tc.title,
+                    "module": tc.module,
+                    "screen_id": sid,
+                    "skip_reason": "PLATFORM_MISMATCH",
+                    "reason": (nav_v.get("platform_applicability") or {}).get("reason")
+                    or f"PLATFORM_MISMATCH: Not applicable on {platform}",
+                }
+            )
+            continue
         if nav_v["status"] != STATUS_COMPLETE:
             refs = ", ".join(f"QA-{c:04d}" for c in nav_v["blocking_clarification_ids"][:3])
             blockers.append(
@@ -361,6 +375,7 @@ def build_execution_plan(
         "manual_only_cases": len(manual_cases),
         "executable_ready_cases": sum(1 for c in (x for lst in cases_by_screen.values() for x in lst) if c["executable_ready"]),
         "blocked_cases": len(blocked_cases),
+        "platform_mismatched_cases": len(platform_mismatched_cases),
         "unmapped_screen_cases": len(unmapped_cases),
         "journey_count": len(journeys),
         "resolved_nav_edges_used": len(edges),
@@ -400,6 +415,7 @@ def build_execution_plan(
         "summary": summary,
         "journeys": journeys,
         "blocked_cases": blocked_cases,
+        "platform_mismatched_cases": platform_mismatched_cases,
         "manual_only_cases": manual_cases,
         "unmapped_cases": unmapped_cases,
     }

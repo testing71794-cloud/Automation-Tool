@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -209,6 +210,7 @@ from app.services.script_generator import (
     update_script_content,
 )
 from app.services.script_execution_adapter import (
+    ExecutionConflictError,
     get_adapter_progress,
     get_script_metrics_summary,
     list_project_app_builds,
@@ -219,6 +221,21 @@ from app.services.script_execution_adapter import (
     start_script_adapter_execution,
     start_unified_execution,
 )
+from app.services.fixture_resolver import redact_fixture_values
+
+_logger = logging.getLogger(__name__)
+
+
+def _raise_execution_http_error(exc: Exception, *, context: str, project_id: int) -> None:
+    if isinstance(exc, LookupError):
+        raise HTTPException(404, str(exc)) from exc
+    if isinstance(exc, ExecutionConflictError):
+        raise HTTPException(409, str(exc)) from exc
+    if isinstance(exc, ValueError):
+        raise HTTPException(400, str(exc)) from exc
+    _logger.exception("%s failed (project_id=%s)", context, project_id)
+    safe_msg = redact_fixture_values(str(exc) or "Unexpected backend error during execution initiation", {})
+    raise HTTPException(500, detail=f"{context} failed ({type(exc).__name__}): {safe_msg[:400]}") from exc
 from app.services.test_case_export import MASTER_SPEC_EXCEL_COLUMNS, test_case_list_query, write_test_cases_workbook
 from app.services.test_generator import approve_test_cases, generate_test_cases
 from app.automation.session import SessionRequest, session_manager
@@ -2596,8 +2613,8 @@ def execution_prepare(
             auto_generate_missing=payload.auto_generate_missing,
             require_approved=payload.require_approved,
         )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        _raise_execution_http_error(exc, context="Execution preparation", project_id=project.id)
     if res.get("auto_generated_case_ids"):
         invalidate_dashboard_cache(project.id)
     return res
@@ -2633,10 +2650,8 @@ def execution_unified_start(
             allow_draft=payload.allow_draft,
             authorize_device=payload.authorize_device,
         )
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        _raise_execution_http_error(exc, context="Unified execution start", project_id=project.id)
     if result.get("started") or (result.get("handoff") or {}).get("auto_generated_case_ids"):
         invalidate_dashboard_cache(project.id)
     return result
@@ -2690,10 +2705,8 @@ def execution_scripts_start(
             allow_draft=payload.allow_draft,
             authorize_device=payload.authorize_device,
         )
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        _raise_execution_http_error(exc, context="Script execution start", project_id=project.id)
     if result.get("started"):
         invalidate_dashboard_cache(project.id)
     return result
@@ -2716,10 +2729,8 @@ def execution_retry(
             authorize_device=payload.authorize_device,
             allow_draft=payload.allow_draft,
         )
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        _raise_execution_http_error(exc, context="Execution retry", project_id=project.id)
     if result.get("started"):
         invalidate_dashboard_cache(project.id)
     return result
@@ -2854,9 +2865,9 @@ def get_execution(
         return (0 if (tc and tc.sequence_index is not None) else 1, seq, dfd, module, serial, r.case_id)
 
     results = sorted(results, key=_result_sort_key)
-    not_executed_cnt = sum(1 for row in results if row.status == "not_executed")
-    valid_product = (execution.passed or 0) + (execution.failed or 0)
-    product_pass_rate = round((execution.passed / valid_product) * 100, 2) if valid_product else None
+    from app.services.reports import _classify_run_metrics
+
+    metrics = _classify_run_metrics(execution, results)
     return {
         "execution": ExecutionOut.model_validate(execution),
         "results": [ExecutionResultOut.model_validate(r) for r in results],
@@ -2864,11 +2875,16 @@ def get_execution(
         "summary_metrics": {
             "passed": execution.passed,
             "failed": execution.failed,
+            "assertion_failed": metrics["assertion_failed"],
+            "locator_failed": metrics["locator_failed"],
+            "navigation_failed": metrics["navigation_failed"],
             "blocked": execution.blocked,
             "skipped": execution.skipped,
+            "skipped_platform": metrics["skipped_platform"],
+            "skipped_fixture": metrics["skipped_fixture"],
             "error_infra": execution.error_infra,
-            "not_executed": not_executed_cnt,
-            "product_pass_rate": product_pass_rate,
+            "not_executed": metrics["not_executed"],
+            "product_pass_rate": metrics["product_pass_rate"],
         },
     }
 

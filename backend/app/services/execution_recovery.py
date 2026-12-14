@@ -165,9 +165,9 @@ def classify_execution_failure(error_text: str | None, exit_code: int | None = N
         "failure_kind": "infra"
         if is_infra
         else (
-            "locator"
+            CAT_LOCATOR_NOT_FOUND
             if cat == CAT_LOCATOR_NOT_FOUND
-            else ("navigation" if cat == CAT_NAVIGATION_FAILURE else "assertion")
+            else (CAT_NAVIGATION_FAILURE if cat == CAT_NAVIGATION_FAILURE else "assertion")
         ),
         "is_infrastructure_failure": is_infra,
         "recoverable": is_infra,

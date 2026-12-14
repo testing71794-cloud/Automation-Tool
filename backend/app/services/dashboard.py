@@ -102,15 +102,30 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
     executed = passed + failed + blocked + skipped
     # coverage_pct = script generation among eligible only (NOT verified automation).
     coverage_pct = _pct(scripts_generated, automation_eligible or total_cases)
-    product_valid = passed + failed
-    pass_rate_pct = _pct(passed, product_valid) if product_valid else 0.0
-
     last_exec = db.scalar(
         select(Execution)
         .where(Execution.project_id == pid)
         .order_by(Execution.created_at.desc())
         .limit(1)
     )
+    nav_failed_latest = 0
+    if last_exec is not None:
+        from app.models import ExecutionResult
+
+        nav_failed_latest = int(
+            db.scalar(
+                select(func.count())
+                .select_from(ExecutionResult)
+                .where(
+                    ExecutionResult.execution_id == last_exec.id,
+                    ExecutionResult.status == "failed",
+                    ExecutionResult.failure_kind.in_(("navigation_failure", "navigation")),
+                )
+            )
+            or 0
+        )
+    product_valid = passed + max(0, failed - nav_failed_latest)
+    pass_rate_pct = _pct(passed, product_valid) if product_valid else 0.0
     if last_exec:
         last_run = LastRunStats(
             run_id=last_exec.run_id,

@@ -22,6 +22,7 @@ class ScriptReadinessStatus(str, Enum):
     RUNTIME_VERIFIED = "Runtime Verified"
     PENDING_DEVELOPER_ID = "Pending Developer ID Implementation"
     NO_AUTOMATED_UI_COVERAGE = "No Automated UI Coverage"
+    NOT_APPLICABLE = "Not Applicable (Platform Mismatch)"
     # Legacy aliases kept for callers/tests that still reference prior names
     GENERATED = "Draft"
     SYNTAX_VALID = "Draft"
@@ -160,9 +161,31 @@ def _semantic_blocked(script: GeneratedScript) -> bool:
         return False
 
 
+_GENUINE_SCRIPT_BLOCK_RE = re.compile(
+    r"Uncontrolled prerequisite|unsupported/manual step|Required Automation ID missing|"
+    r"No executable functional/outcome assertions|has no Automation ID in Figma|hardware|"
+    r"needs QA-provided test data|requires QA-provided test data|requires.*test data",
+    re.IGNORECASE,
+)
+
+
+def _has_genuine_script_blocker(sem: dict) -> bool:
+    if not isinstance(sem, dict) or not sem.get("blocked"):
+        return False
+    reasons = [str(r) for r in (sem.get("blocked_reasons") or [])]
+    return any(_GENUINE_SCRIPT_BLOCK_RE.search(r) for r in reasons)
+
+
 def compute_script_readiness(
     db: Session, script: GeneratedScript
 ) -> ScriptReadinessStatus:
+    try:
+        sem_pre = json.loads(script.semantic_json or "{}")
+    except json.JSONDecodeError:
+        sem_pre = {}
+    if isinstance(sem_pre, dict) and sem_pre.get("platform_not_applicable"):
+        return ScriptReadinessStatus.NOT_APPLICABLE
+
     from app.services.figma_locator_sync import validate_script_figma_provenance
 
     provenance_issues = validate_script_figma_provenance(db, script)
@@ -193,7 +216,7 @@ def compute_script_readiness(
         nav_cache[cache_key] = nav_ctx
     nav_live = _validate_nav_case(nav_ctx, case)
     if nav_live["status"] == STATUS_NOT_APPLICABLE:
-        return ScriptReadinessStatus.BLOCKED
+        return ScriptReadinessStatus.NOT_APPLICABLE
     if nav_live["status"] != STATUS_COMPLETE:
         return ScriptReadinessStatus.BLOCKED
 
@@ -204,10 +227,7 @@ def compute_script_readiness(
         seq_cache[cache_key] = seq_ctx
     if _validate_seq_case(seq_ctx, case)["status"] != STATUS_COMPLETE:
         return ScriptReadinessStatus.BLOCKED
-    try:
-        sem = json.loads(script.semantic_json or "{}")
-    except json.JSONDecodeError:
-        sem = {}
+    sem = sem_pre
     # Live NAV/SEQ validation is canonical; stale semantic_json from older generations must not
     # block scripts after approved sources and case steps have been reconciled.
 
@@ -222,7 +242,7 @@ def compute_script_readiness(
     live_gates_ok = nav_live["status"] == STATUS_COMPLETE and _validate_seq_case(seq_ctx, case)["status"] == STATUS_COMPLETE
     if not script.syntax_valid:
         return ScriptReadinessStatus.BLOCKED
-    if _semantic_blocked(script) and not live_gates_ok:
+    if _semantic_blocked(script) and (not live_gates_ok or _has_genuine_script_blocker(sem)):
         return ScriptReadinessStatus.BLOCKED
 
     from app.services.runtime_evidence_gate import required_keys, structured_runtime_issues

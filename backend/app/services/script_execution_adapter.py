@@ -20,7 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -51,7 +51,87 @@ _UDID_LOCKS_GUARD = threading.Lock()
 _UDID_LOCKS: dict[str, threading.Lock] = {}
 _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS: dict[str, subprocess.Popen[str]] = {}
+_ACTIVE_WORKERS: set[str] = set()
 _CANCELLED_RUNS: set[str] = set()
+
+
+class ExecutionConflictError(RuntimeError):
+    """Raised when a duplicate execution is initiated for an already-active run."""
+
+
+def _ensure_no_duplicate_active_execution(
+    db: Session,
+    *,
+    project_id: int,
+    platform: str,
+    device_udid: str | None = None,
+) -> None:
+    """Prevent duplicate concurrent launches for the same project/platform/device."""
+    q = (
+        select(Execution)
+        .where(
+            Execution.project_id == project_id,
+            Execution.platform == platform,
+            Execution.status.in_(("queued", "running")),
+        )
+        .order_by(Execution.id.desc())
+    )
+    if device_udid:
+        q = q.where(or_(Execution.device_udid == device_udid, Execution.device_udid.is_(None)))
+    now = datetime.now(timezone.utc)
+    for row in db.scalars(q).all():
+        with _ACTIVE_PROCS_LOCK:
+            in_worker = row.run_id in _ACTIVE_WORKERS or row.run_id in _ACTIVE_PROCS
+        created = row.created_at
+        if created is not None and created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        fresh_queued = row.status in {"queued", "running"} and created is not None and (now - created).total_seconds() <= 30.0
+        if in_worker or fresh_queued:
+            dev_note = f" on device '{row.device_udid}'" if row.device_udid else ""
+            raise ExecutionConflictError(
+                f"Execution run '{row.run_id}' is already {row.status} for {platform}{dev_note}. "
+                "Wait for completion or cancel it before starting another run."
+            )
+
+
+def _start_execution_worker_thread(run_id: str, worker_args: tuple[Any, ...]) -> None:
+    """Spawn the daemon execution worker thread for a queued run."""
+    t = threading.Thread(
+        target=_execute_adapter_run,
+        args=worker_args,
+        daemon=True,
+        name=f"script-adapter-{run_id}",
+    )
+    t.start()
+
+
+def _cleanup_orphaned_execution(
+    db: Session,
+    *,
+    execution_id: int | None,
+    run_id: str,
+    run_dir: Path | None = None,
+) -> None:
+    """Remove an unstarted queued Execution & its ExecutionResult rows if initiation fails."""
+    if execution_id is None:
+        return
+    try:
+        db.rollback()
+        ex = db.get(Execution, execution_id)
+        if ex and ex.status == "queued":
+            db.query(ExecutionResult).where(ExecutionResult.execution_id == ex.id).delete()
+            db.delete(ex)
+            db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()
+    with _PROGRESS_LOCK:
+        _PROGRESS.pop(run_id, None)
+    if run_dir is not None:
+        try:
+            if run_dir.is_dir() and not any(run_dir.iterdir()):
+                run_dir.rmdir()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
@@ -237,6 +317,7 @@ def get_script_readiness_platform_summary(db: Session, project_id: int, platform
         "runtime_verified": by_status.get(ScriptReadinessStatus.RUNTIME_VERIFIED.value, 0),
         "pending_developer_id": by_status.get(ScriptReadinessStatus.PENDING_DEVELOPER_ID.value, 0),
         "blocked": by_status.get(ScriptReadinessStatus.BLOCKED.value, 0),
+        "not_applicable": by_status.get(ScriptReadinessStatus.NOT_APPLICABLE.value, 0),
         "no_ui_coverage": by_status.get(ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE.value, 0),
         "draft": by_status.get(ScriptReadinessStatus.DRAFT.value, 0),
         "by_status": by_status,
@@ -466,9 +547,33 @@ def validate_script_run_plan(
 
     executable: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
+    platform_mismatched: list[dict[str, Any]] = []
     excluded_manual: list[dict[str, Any]] = []
+
+    from app.services.portal_platform import evaluate_case_platform_applicability
+
+    screens_by_id = {
+        s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
+    }
+    matched_case_ids: set[str] = set()
     for s in scripts:
+        matched_case_ids.add(s.case_id)
         tc = tc_map.get(s.case_id)
+        if tc is not None:
+            plat_ev = evaluate_case_platform_applicability(tc, screens_by_id.get(tc.screen_id), platform=platform)
+            if plat_ev.get("status") == "not_applicable":
+                platform_mismatched.append(
+                    {
+                        "script_id": s.id,
+                        "case_id": s.case_id,
+                        "module": tc.module,
+                        "case_title": tc.title,
+                        "sequence_index": tc.sequence_index,
+                        "skip_reason": "PLATFORM_MISMATCH",
+                        "reason": f"PLATFORM_MISMATCH: {plat_ev.get('reason') or f'Not applicable on {platform}'}",
+                    }
+                )
+                continue
         if tc is not None and is_case_manual_only(tc):
             excluded_manual.append(
                 {
@@ -545,6 +650,14 @@ def validate_script_run_plan(
                 )
             )
             blocked.append(item)
+        elif readiness == ScriptReadinessStatus.NOT_APPLICABLE:
+            platform_mismatched.append(
+                {
+                    **item,
+                    "skip_reason": "PLATFORM_MISMATCH",
+                    "reason": f"PLATFORM_MISMATCH: Case is not applicable on {platform}",
+                }
+            )
         elif readiness == ScriptReadinessStatus.DRAFT and not allow_draft:
             item["reason"] = "Script is Draft; regenerate or authorize execution with allow_draft"
             blocked.append(item)
@@ -558,6 +671,33 @@ def validate_script_run_plan(
             )
             executable.append(item)
 
+    # Also flag any explicitly requested case_ids that lack a script for `platform` solely due to platform mismatch
+    if case_ids:
+        for req_cid in case_ids:
+            if req_cid in matched_case_ids:
+                continue
+            tc = tc_map.get(req_cid)
+            if tc is None:
+                continue
+            plat_ev = evaluate_case_platform_applicability(tc, screens_by_id.get(tc.screen_id), platform=platform)
+            if plat_ev.get("status") == "not_applicable":
+                platform_mismatched.append(
+                    {
+                        "script_id": None,
+                        "case_id": tc.case_id,
+                        "module": tc.module,
+                        "case_title": tc.title,
+                        "sequence_index": tc.sequence_index,
+                        "skip_reason": "PLATFORM_MISMATCH",
+                        "reason": f"PLATFORM_MISMATCH: {plat_ev.get('reason') or f'Not applicable on {platform}'}",
+                    }
+                )
+
+    from app.services.fixture_resolver import preflight_script_fixtures
+
+    fix_pf = preflight_script_fixtures(db, project_id, executable)
+    fix_pf_public = {k: v for k, v in fix_pf.items() if k != "resolved_env"}
+
     app_installed: bool | None = None
     if platform == "android" and device_udid and app_package:
         try:
@@ -570,13 +710,16 @@ def validate_script_run_plan(
     return {
         "project_id": project_id,
         "platform": platform,
-        "total_selected": len(executable) + len(blocked),
+        "total_selected": len(executable) + len(blocked) + len(platform_mismatched),
         "executable_count": len(executable),
         "blocked_count": len(blocked),
+        "platform_mismatch_count": len(platform_mismatched),
         "excluded_manual_count": len(excluded_manual),
         "executable": executable,
         "blocked": blocked,
+        "platform_mismatched": platform_mismatched,
         "excluded_manual": excluded_manual,
+        "fixture_preflight": fix_pf_public,
         "app_package": app_package,
         "app_installed": app_installed,
         "app_build_path": app_build_path,
@@ -650,10 +793,28 @@ def prepare_execution_handoff(
         key=lambda tc: _case_sequence_sort_key(tc, tc.case_id),
     )
 
+    from app.services.portal_platform import evaluate_case_platform_applicability
+
+    screens_by_id = {
+        s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
+    }
     eligible_cases: list[TestCase] = []
     excluded_manual: list[dict[str, Any]] = []
     excluded_unapproved: list[dict[str, Any]] = []
+    platform_mismatched_cases: list[dict[str, Any]] = []
     for tc in matched_cases:
+        plat_ev = evaluate_case_platform_applicability(tc, screens_by_id.get(tc.screen_id), platform=platform)
+        if plat_ev.get("status") == "not_applicable":
+            platform_mismatched_cases.append(
+                {
+                    "case_id": tc.case_id,
+                    "module": tc.module,
+                    "title": tc.title,
+                    "skip_reason": "PLATFORM_MISMATCH",
+                    "reason": f"PLATFORM_MISMATCH: {plat_ev.get('reason') or f'Not applicable on {platform}'}",
+                }
+            )
+            continue
         if is_case_manual_only(tc):
             excluded_manual.append(
                 {
@@ -696,22 +857,26 @@ def prepare_execution_handoff(
                 existing_by_case[tc.case_id] = new_script
                 auto_generated_case_ids.append(tc.case_id)
 
-    eligible_ids = [tc.case_id for tc in eligible_cases]
+    eligible_ids = [c.case_id for c in eligible_cases]
+    all_handoff_ids = eligible_ids + [m["case_id"] for m in platform_mismatched_cases]
     plan = (
-        validate_script_run_plan(db, project_id, platform=platform, case_ids=eligible_ids)
-        if eligible_ids
+        validate_script_run_plan(db, project_id, platform=platform, case_ids=all_handoff_ids)
+        if all_handoff_ids
         else validate_script_run_plan(db, project_id, platform=platform, case_ids=["__none__"])
     )
 
     executable_case_ids = [item["case_id"] for item in plan["executable"]]
     executable_script_ids = [item["script_id"] for item in plan["executable"]]
     blocked_case_ids = [item["case_id"] for item in plan["blocked"]]
+    platform_mismatch_case_ids = [item["case_id"] for item in plan.get("platform_mismatched") or []]
 
     parts = [f"{len(executable_case_ids)} executable"]
     if auto_generated_case_ids:
         parts.append(f"{len(auto_generated_case_ids)} auto-generated/refreshed")
     if blocked_case_ids:
         parts.append(f"{len(blocked_case_ids)} blocked")
+    if platform_mismatch_case_ids:
+        parts.append(f"{len(platform_mismatch_case_ids)} skipped (PLATFORM_MISMATCH)")
     if excluded_manual:
         parts.append(f"{len(excluded_manual)} manual-only excluded")
     if excluded_unapproved:
@@ -726,6 +891,8 @@ def prepare_execution_handoff(
         "executable_case_ids": executable_case_ids,
         "executable_script_ids": executable_script_ids,
         "blocked_case_ids": blocked_case_ids,
+        "platform_mismatch_case_ids": platform_mismatch_case_ids,
+        "platform_mismatched_cases": plan.get("platform_mismatched") or [],
         "excluded_manual_cases": excluded_manual,
         "excluded_unapproved_cases": excluded_unapproved,
         "auto_generated_case_ids": auto_generated_case_ids,
@@ -761,6 +928,13 @@ def _parse_junit_case(junit_path: Path) -> tuple[str, str | None, str | None, fl
                     message = f"{attr_msg}: {body_msg}"[:2000]
                 else:
                     message = (body_msg or attr_msg or fallback)[:2000]
+                if tag == "skipped" and "platform_mismatch" in message.lower():
+                    return "skipped", "platform_mismatch", message, duration
+                if tag == "skipped" and (
+                    "missing approved fixture" in message.lower()
+                    or "missing controlled test fixture" in message.lower()
+                ):
+                    return "skipped", "missing_fixture", message, duration
                 if tag == "skipped" and "blocked" in message.lower():
                     return "blocked", "blocked", message, duration
                 if tag == "error" and any(
@@ -1151,6 +1325,7 @@ def _default_pytest_runner(
     timeout_s: int = 180,
     preserve_state: bool = False,
     skip_splash_verification: bool | None = None,
+    fixture_env: dict[str, str] | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> tuple[int, str, str]:
     from app.services.appium_session_manager import (
@@ -1237,6 +1412,10 @@ def _default_pytest_runner(
             env["PATH"] = adb_dir + os.pathsep + env.get("PATH", "")
         if skip_splash_verification is not None:
             env["SKIP_SPLASH_VERIFICATION"] = "true" if skip_splash_verification else "false"
+        if fixture_env:
+            for fk, fv in fixture_env.items():
+                if fk and fv and not env.get(fk):
+                    env[str(fk)] = str(fv)
         with _ACTIVE_PROCS_LOCK:
             if run_id in _CANCELLED_RUNS:
                 return -1, "", f"Run {run_id} cancelled before pytest launch"
@@ -1305,7 +1484,11 @@ def _default_pytest_runner(
             if locals().get("rc", -1) != 0:
                 cleanup_device_uiautomation(device_udid, slot.port, adb_path=adb_bin)
         GLOBAL_SLOT_MANAGER.release_slot(device_udid, run_id)
-    return rc, "".join(out_lines), ""
+    out_txt = "".join(out_lines)
+    if fixture_env:
+        from app.services.fixture_resolver import redact_fixture_values
+        out_txt = redact_fixture_values(out_txt, fixture_env)
+    return rc, out_txt, ""
 
 
 def start_script_adapter_execution(
@@ -1367,8 +1550,20 @@ def start_script_adapter_execution(
             ),
         }
 
-    # Preflight gate when running real devices (skipped only when custom test runner injected)
-    pf_dict: dict[str, Any] = {"ok": True, "checks": []}
+    _ensure_no_duplicate_active_execution(
+        db, project_id=project_id, platform=platform, device_udid=device_udid
+    )
+
+    # Preflight ALL fixture dependencies across executable scripts before launching device runs
+    from app.services.fixture_resolver import preflight_script_fixtures
+
+    fix_pf = preflight_script_fixtures(db, project_id, plan.get("executable") or [])
+    fixture_env = dict(fix_pf.get("resolved_env") or {})
+    pf_dict: dict[str, Any] = {
+        "ok": True,
+        "checks": [],
+        "fixture_preflight": {k: v for k, v in fix_pf.items() if k != "resolved_env"},
+    }
     device_name = device_udid
     os_version: str | None = None
     if runner is None and plan["executable"]:
@@ -1423,7 +1618,7 @@ def start_script_adapter_execution(
                 app_package=eff_package,
                 app_activity=app_activity,
             )
-            pf_dict = pf.model_dump()
+            pf_dict = {**pf.model_dump(), "fixture_preflight": pf_dict.get("fixture_preflight")}
             if not pf.ok:
                 raise ValueError(
                     "Preflight failed: "
@@ -1471,76 +1666,82 @@ def start_script_adapter_execution(
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "adapter.log"
 
-    execution = Execution(
-        project_id=project_id,
-        run_id=run_id,
-        platform=platform,
-        device_udid=device_udid,
-        device_name=device_name,
-        os_version=os_version,
-        app_package=eff_package or eff_bundle,
-        appium_url=eff_appium,
-        status="queued",
-        total=plan["total_selected"],
-        preflight_json=json.dumps(pf_dict, ensure_ascii=False),
-        log_path=str(log_path),
-        app_build_path=app_build_path,
-        execution_mode="generated_script_adapter",
-        retry_of_run_id=retry_of_run_id,
-    )
-    db.add(execution)
-    db.flush()
+    execution_id: int | None = None
+    try:
+        execution = Execution(
+            project_id=project_id,
+            run_id=run_id,
+            platform=platform,
+            device_udid=device_udid,
+            device_name=device_name,
+            os_version=os_version,
+            app_package=eff_package or eff_bundle,
+            appium_url=eff_appium,
+            status="queued",
+            total=plan["total_selected"],
+            preflight_json=json.dumps(pf_dict, ensure_ascii=False),
+            log_path=str(log_path),
+            app_build_path=app_build_path,
+            execution_mode="generated_script_adapter",
+            retry_of_run_id=retry_of_run_id,
+        )
+        db.add(execution)
+        db.flush()
+        execution_id = execution.id
 
-    for item in [*plan["executable"], *plan["blocked"]]:
-        db.add(
-            ExecutionResult(
-                project_id=project_id,
-                execution_id=execution.id,
-                case_id=item["case_id"],
-                status="pending",
+        for item in [*plan["executable"], *plan["blocked"], *(plan.get("platform_mismatched") or [])]:
+            db.add(
+                ExecutionResult(
+                    project_id=project_id,
+                    execution_id=execution.id,
+                    case_id=item["case_id"],
+                    status="pending",
+                )
             )
-        )
-    db.commit()
-    db.refresh(execution)
-
-    _set_progress(
-        run_id,
-        status="queued",
-        total=plan["total_selected"],
-        completed=0,
-        passed=0,
-        failed=0,
-        blocked=0,
-        skipped=0,
-        error_infra=0,
-        current_case=None,
-    )
-
-    skip_splash = get_project_skip_splash_verification(db, project_id)
-    worker_args = (
-        execution.id,
-        run_id,
-        plan,
-        eff_appium,
-        eff_package,
-        app_activity,
-        app_build_path,
-        eff_bundle,
-        runner or partial(_default_pytest_runner, preserve_state=strategy == "preserve_state", skip_splash_verification=skip_splash),
-        runner is None,
-        strategy,
-    )
-    if run_async:
-        t = threading.Thread(
-            target=_execute_adapter_run,
-            args=worker_args,
-            daemon=True,
-            name=f"script-adapter-{run_id}",
-        )
-        t.start()
-    else:
-        _execute_adapter_run(*worker_args, external_db=db)
+        db.commit()
         db.refresh(execution)
+
+        _set_progress(
+            run_id,
+            status="queued",
+            total=plan["total_selected"],
+            completed=0,
+            passed=0,
+            failed=0,
+            blocked=0,
+            skipped=0,
+            error_infra=0,
+            current_case=None,
+        )
+
+        skip_splash = get_project_skip_splash_verification(db, project_id)
+        worker_args = (
+            execution.id,
+            run_id,
+            plan,
+            eff_appium,
+            eff_package,
+            app_activity,
+            app_build_path,
+            eff_bundle,
+            runner or partial(
+                _default_pytest_runner,
+                preserve_state=strategy == "preserve_state",
+                skip_splash_verification=skip_splash,
+                fixture_env=fixture_env,
+            ),
+            runner is None,
+            strategy,
+            fixture_env,
+        )
+        if run_async:
+            _start_execution_worker_thread(run_id, worker_args)
+        else:
+            _execute_adapter_run(*worker_args, external_db=db)
+            db.refresh(execution)
+    except Exception:
+        _cleanup_orphaned_execution(db, execution_id=execution_id, run_id=run_id, run_dir=run_dir)
+        raise
 
     return {
         "started": True,
@@ -1564,6 +1765,7 @@ def _execute_adapter_run(
     runner: Callable[..., tuple[int, str, str]],
     collect_device_artifacts: bool = False,
     reset_strategy: str = "clean_run_start",
+    fixture_env: dict[str, str] | None = None,
     *,
     external_db: Session | None = None,
 ) -> None:
@@ -1582,6 +1784,8 @@ def _execute_adapter_run(
     own_session = external_db is None
     db = external_db or SessionLocal()
     started = time.monotonic()
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_WORKERS.add(run_id)
     try:
         execution = db.get(Execution, execution_id)
         if not execution:
@@ -1605,6 +1809,15 @@ def _execute_adapter_run(
             }
             passed = failed = blocked = skipped = error_infra = completed = 0
 
+            fix_pf = plan.get("fixture_preflight") or {}
+            if fix_pf.get("missing_fixtures"):
+                miss_msg = (
+                    f"[PREFLIGHT] Missing fixture dependencies ({len(fix_pf['missing_fixtures'])}): "
+                    + ", ".join(fix_pf["missing_fixtures"])
+                )
+                log_lines.append(miss_msg)
+                _append_log(run_id, miss_msg)
+
             # Record pre-blocked scripts immediately without faking execution
             for item in plan["blocked"]:
                 r = results_by_case.get(item["case_id"])
@@ -1622,6 +1835,26 @@ def _execute_adapter_run(
                 blocked += 1
                 completed += 1
                 msg_line = f"[BLOCKED] {item['case_id']}: {r.message}"
+                log_lines.append(msg_line)
+                _append_log(run_id, msg_line)
+
+            # Record platform-mismatched cases explicitly as PLATFORM_MISMATCH skips (never blocked)
+            for item in plan.get("platform_mismatched") or []:
+                r = results_by_case.get(item["case_id"])
+                if not r:
+                    continue
+                r.status = "skipped"
+                r.failure_kind = "platform_mismatch"
+                r.message = item.get("reason") or f"PLATFORM_MISMATCH: Case not applicable on {execution.platform}"
+                r.started_at = _utcnow()
+                r.finished_at = _utcnow()
+                r.duration_s = 0.0
+                r.step_results_json = json.dumps(
+                    [{"step": "platform_check", "status": "skipped", "skip_reason": "PLATFORM_MISMATCH", "detail": r.message}]
+                )
+                skipped += 1
+                completed += 1
+                msg_line = f"[SKIPPED:PLATFORM_MISMATCH] {item['case_id']}: {r.message}"
                 log_lines.append(msg_line)
                 _append_log(run_id, msg_line)
 
@@ -1644,10 +1877,12 @@ def _execute_adapter_run(
                 _runner_accepts_preserve = "preserve_state" in _runner_sig.parameters or _has_varkw
                 _runner_accepts_log_cb = "log_cb" in _runner_sig.parameters or _has_varkw
                 _runner_accepts_run_id = "run_id" in _runner_sig.parameters or _has_varkw
+                _runner_accepts_fixture_env = "fixture_env" in _runner_sig.parameters or _has_varkw
             except (TypeError, ValueError):
                 _runner_accepts_preserve = False
                 _runner_accepts_log_cb = False
                 _runner_accepts_run_id = False
+                _runner_accepts_fixture_env = False
 
             last_screen_id: int | None = None
             last_case_passed = False
@@ -1725,7 +1960,26 @@ def _execute_adapter_run(
                             run_kwargs["log_cb"] = lambda ln, _cid=cid: _append_log(run_id, f"[{_cid}] {ln}")
                         if _runner_accepts_run_id:
                             run_kwargs["run_id"] = run_id
+                        case_fixture_env = dict(fixture_env or {})
+                        if case_fixture_env:
+                            try:
+                                pf_meta = json.loads(execution.preflight_json or "{}")
+                                fx_src = ((pf_meta.get("fixture_preflight") or {}).get("sources") or {})
+                            except Exception:
+                                fx_src = {}
+                            if fx_src.get("FIXTURE_SIGNUP_EMAIL") == "synthetic_approved":
+                                from app.services.fixture_resolver import format_synthetic_signup_email
+
+                                case_fixture_env["FIXTURE_SIGNUP_EMAIL"] = format_synthetic_signup_email(
+                                    case_fixture_env.get("MAP_SIGNUP_EMAIL_TEMPLATE")
+                                )
+                        if _runner_accepts_fixture_env and case_fixture_env:
+                            run_kwargs["fixture_env"] = case_fixture_env
                         rc_local, stdout, stderr = runner(Path(item["file_path"]), junit_path, **run_kwargs)
+                        if case_fixture_env:
+                            from app.services.fixture_resolver import redact_fixture_values
+                            stdout = redact_fixture_values(stdout, case_fixture_env)
+                            stderr = redact_fixture_values(stderr, case_fixture_env)
                         (case_dir / f"pytest_attempt_{attempt_idx}.log").write_text(
                             f"EXIT={rc_local}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n",
                             encoding="utf-8",
@@ -1893,6 +2147,9 @@ def _execute_adapter_run(
                     fkind = cat if cat in {CAT_LOCATOR_NOT_FOUND, CAT_NAVIGATION_FAILURE} else (last_attempt.get("failure_kind") or cat)
                     msg = last_attempt.get("error") or ""
 
+                if fixture_env:
+                    from app.services.fixture_resolver import redact_fixture_values
+                    msg = redact_fixture_values(msg, fixture_env)
                 r.status = status
                 r.failure_kind = fkind
                 r.message = msg
@@ -2024,6 +2281,8 @@ def _execute_adapter_run(
             db.commit()
         _set_progress(run_id, status="failed", error=str(exc))
     finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_WORKERS.discard(run_id)
         if own_session:
             db.close()
 
@@ -2125,6 +2384,12 @@ def start_unified_execution(
             raw_targets.append(u.strip())
     if device_udid and device_udid.strip() and device_udid.strip() not in raw_targets:
         raw_targets.append(device_udid.strip())
+
+    if authorize_device:
+        for tgt in (raw_targets or [None]):
+            _ensure_no_duplicate_active_execution(
+                db, project_id=project_id, platform=platform, device_udid=tgt
+            )
 
     # Auto-resolve package, bundle ID, and launch activity when omitted
     app_cfg = resolve_execution_app_config(
@@ -2239,9 +2504,11 @@ def start_unified_execution(
                 "eligible_count": len(handoff["eligible_case_ids"]),
                 "executable_count": len(handoff["executable_case_ids"]),
                 "blocked_count": len(handoff["blocked_case_ids"]),
+                "platform_mismatch_count": len(handoff.get("platform_mismatch_case_ids") or []),
                 "excluded_manual_count": len(handoff["excluded_manual_cases"]),
                 "excluded_unapproved_count": len(handoff["excluded_unapproved_cases"]),
                 "auto_generated_case_ids": handoff["auto_generated_case_ids"],
+                "platform_mismatched_cases": handoff.get("platform_mismatched_cases") or [],
                 "excluded_manual_cases": handoff["excluded_manual_cases"],
             },
             "plan": plan,
@@ -2274,6 +2541,11 @@ def start_unified_execution(
                     failing.append(f"[{dev_key}] {chk.get('detail')}")
         raise ValueError("Automatic preflight failed: " + "; ".join(failing))
 
+    for tgt in (target_devices or [None]):
+        _ensure_no_duplicate_active_execution(
+            db, project_id=project_id, platform=platform, device_udid=tgt
+        )
+
     # Persist explicitly confirmed app config to project when currently blank
     changed_cfg = False
     if platform == "android" and eff_package and not project.app_package:
@@ -2298,8 +2570,11 @@ def start_unified_execution(
     dispatch_targets: list[str | None] = list(target_devices) if target_devices else [None]
     eff_parallel_mode = "sharded" if (len(target_devices) > 1 and str(reset_strategy or "").lower() == "sharded") else "matrix"
     clean_udids = [d for d in dispatch_targets if d]
+    all_handoff_dispatch_ids = list(handoff["eligible_case_ids"]) + list(
+        handoff.get("platform_mismatch_case_ids") or []
+    )
     partitions = (
-        partition_cases_for_parallel_workers(handoff["eligible_case_ids"], clean_udids, mode=eff_parallel_mode)
+        partition_cases_for_parallel_workers(all_handoff_dispatch_ids, clean_udids, mode=eff_parallel_mode)
         if clean_udids
         else {}
     )
@@ -2307,7 +2582,7 @@ def start_unified_execution(
     runs: list[dict[str, Any]] = []
     for tgt in dispatch_targets:
         dev_appium = (appium_urls_by_device or {}).get(tgt or "") or eff_appium
-        device_cases = partitions.get(tgt, handoff["eligible_case_ids"]) if tgt else handoff["eligible_case_ids"]
+        device_cases = partitions.get(tgt, all_handoff_dispatch_ids) if tgt else all_handoff_dispatch_ids
         if not device_cases:
             continue
         started_run = start_script_adapter_execution(
@@ -2354,6 +2629,7 @@ def start_unified_execution(
             "eligible_count": len(handoff["eligible_case_ids"]),
             "executable_count": len(handoff["executable_case_ids"]),
             "blocked_count": len(handoff["blocked_case_ids"]),
+            "platform_mismatch_count": len(handoff.get("platform_mismatch_case_ids") or []),
             "excluded_manual_count": len(handoff["excluded_manual_cases"]),
             "auto_generated_case_ids": handoff["auto_generated_case_ids"],
         },
