@@ -246,9 +246,9 @@ def test_offline_design_time_script_generation_and_separate_readiness_metrics() 
             assert s.syntax_valid is True
             ast.parse(read_script_content(s))
 
-        # DT-0001 (Splash auto-transition) & DT-0002 (Sign Up Options via Figma IDs) -> DESIGN_READY!
-        assert compute_script_readiness(db, s1) == ScriptReadinessStatus.DESIGN_READY
-        assert compute_script_readiness(db, s2) == ScriptReadinessStatus.DESIGN_READY
+        # DT-0001 (Splash auto-transition) & DT-0002 (Sign Up Options via Figma IDs) -> Ready for Execution
+        assert compute_script_readiness(db, s1) == ScriptReadinessStatus.READY_FOR_EXECUTION
+        assert compute_script_readiness(db, s2) == ScriptReadinessStatus.READY_FOR_EXECUTION
         code2 = read_script_content(s2)
         assert "configure_android_locator_settings(driver)" in code2
         assert "auth_onboarding_btn_get_started" in code2

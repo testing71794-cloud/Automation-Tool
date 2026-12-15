@@ -964,7 +964,7 @@ def discover_and_map(
     Appium runtime caches MUST NOT auto-create production locators or remap screens (§3).
     Delegates to figma_locator_sync.sync_locators_strict_from_figma by default.
     """
-    from app.services.figma_locator_sync import sync_locators_strict_from_figma
+    from app.services.figma_locator_sync import sync_figma_locators_for_platforms
 
     before_cases = db.scalar(select(func.count()).select_from(TestCase).where(TestCase.project_id == project_id)) or 0
     before_locators = db.scalar(select(func.count()).select_from(Locator).where(Locator.project_id == project_id)) or 0
@@ -991,7 +991,19 @@ def discover_and_map(
         else {"created": 0, "updated": 0, "skipped": 0, "policy": "disabled_figma_single_source_of_truth"}
     )
     link_stats = link_screen_ids(db, project_id) if (link_screens and allow_legacy_cache) else {"cases_linked": 0, "locators_linked": 0}
-    figma_sync_stats = sync_locators_strict_from_figma(db, project_id, platform=platform)
+    # Figma Automation IDs are shared evidence: sync both platforms with platform-specific strategies.
+    # Keep the requested platform first so callers that inspect single-platform fields still see it.
+    plat = (platform or "android").strip().lower()
+    ordered = (plat, "ios") if plat == "android" else ((plat, "android") if plat == "ios" else ("android", "ios"))
+    multi = sync_figma_locators_for_platforms(db, project_id, platforms=ordered)
+    figma_sync_stats = {
+        **(multi.get("by_platform") or {}).get(plat, {}),
+        "multi_platform": multi,
+        "added_count": multi.get("added_count", 0),
+        "modified_count": multi.get("modified_count", 0),
+        "removed_count": multi.get("removed_count", 0),
+        "marked_stale_count": multi.get("marked_stale_count", 0),
+    }
     draft_stats: dict[str, int] = {"created": 0, "updated": 0, "skipped": 0, "cases_touched": 0}
     map_stats = {"locators_mapped": 0, "element_checks_mapped": 0}
     stale_stats = {

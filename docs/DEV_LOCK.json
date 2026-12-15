@@ -1,12 +1,12 @@
 {
-  "locked": false,
-  "holder_ide": null,
-  "holder_agent": null,
-  "branch": "feature/figma-flow-pipeline",
-  "scope": null,
-  "acquired_at": "2026-12-14T17:58:00+05:30",
-  "heartbeat_at": "2026-12-14T18:36:00+05:30",
-  "released_at": "2026-12-14T18:36:00+05:30",
-  "last_holder_ide": "antigravity",
-  "last_checkpoint": "docs/CHECKPOINT.md — P0 Execute Button HTTP 500 Fix: Bundle Compatibility Timeout, Duplicate/Orphan Guards & Backend Restart"
+    "locked": false,
+    "holder_ide": null,
+    "holder_agent": null,
+    "branch": "feature/figma-flow-pipeline",
+    "scope": null,
+    "acquired_at": null,
+    "heartbeat_at": null,
+    "released_at": "2026-12-15T14:45:00Z",
+    "last_holder_ide": "cursor",
+    "last_checkpoint": "docs/CHECKPOINT.md — Project 7 readiness/iOS parity/exec UX/perf 2026-12-15"
 }

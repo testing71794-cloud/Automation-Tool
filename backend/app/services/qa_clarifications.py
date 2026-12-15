@@ -96,11 +96,191 @@ def _evidence_dict(row: QAClarification) -> dict[str, Any]:
     return ev if isinstance(ev, dict) else {}
 
 
-def serialize_clarification(row: QAClarification, screen_name: str | None = None) -> dict[str, Any]:
+def compute_clarification_impact(
+    db: Session,
+    project_id: int,
+    *,
+    screen_id: int | None = None,
+    question_key: str | None = None,
+    evidence: dict[str, Any] | None = None,
+    existing_impacted: dict[str, Any] | None = None,
+) -> dict[str, list[Any]]:
+    """Deterministically resolve impacted nav_flow_ids, case_ids, and script_ids for a clarification."""
+    from app.services.universal_tc_rules import canonical_logical_form_key, is_active_case
+
+    ev = evidence if isinstance(evidence, dict) else {}
+    cur = existing_impacted if isinstance(existing_impacted, dict) else {}
+    # Evidence-interpreter questions describe a possible scenario gap, not every action
+    # on the screen. Only their explicit case/flow/script references are blocking links.
+    # Screen-wide expansion here used to make optional questions block unrelated cases.
+    if (question_key or "").startswith("scenario-evidence-qa:"):
+        nav_ids = {
+            int(x) for x in (ev.get("nav_flow_ids") or [])
+            if str(x).isdigit()
+        }
+        if ev.get("flow_id") is not None and str(ev["flow_id"]).isdigit():
+            nav_ids.add(int(ev["flow_id"]))
+        case_ids = {str(x) for x in (ev.get("case_ids") or []) if x}
+        if ev.get("conflicting_case_id"):
+            case_ids.add(str(ev["conflicting_case_id"]))
+        explicit_scripts = set(ev.get("script_ids") or [])
+        # Validate every referenced artifact against this project before returning links.
+        owned_flows = set(db.scalars(select(NavFlow.id).where(
+            NavFlow.project_id == project_id, NavFlow.id.in_(nav_ids)
+        )).all()) if nav_ids else set()
+        owned_cases = set(db.scalars(select(TestCase.case_id).where(
+            TestCase.project_id == project_id, TestCase.case_id.in_(case_ids)
+        )).all()) if case_ids else set()
+        owned_scripts = set(db.scalars(select(GeneratedScript.id).where(
+            GeneratedScript.project_id == project_id,
+            GeneratedScript.id.in_(explicit_scripts),
+        )).all()) if explicit_scripts else set()
+        return {
+            "nav_flow_ids": sorted(owned_flows),
+            "case_ids": sorted(owned_cases),
+            "script_ids": sorted(owned_scripts),
+        }
+    nav_ids: set[int] = {int(x) for x in (cur.get("nav_flow_ids") or []) if str(x).isdigit()}
+    case_ids: set[str] = {str(x) for x in (cur.get("case_ids") or []) if x}
+    script_ids: set[Any] = set(cur.get("script_ids") or [])
+
+    if ev.get("flow_id") is not None and str(ev.get("flow_id")).isdigit():
+        nav_ids.add(int(ev["flow_id"]))
+    if ev.get("conflicting_case_id"):
+        case_ids.add(str(ev["conflicting_case_id"]))
+    for cid in ev.get("case_ids") or []:
+        if cid:
+            case_ids.add(str(cid))
+
+    active_cases = [
+        tc
+        for tc in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all()
+        if is_active_case(tc)
+    ]
+    target_screen_ids: set[int] = set()
+    if screen_id is not None:
+        target_screen_ids.add(int(screen_id))
+    sc_code = str(ev.get("screen_code") or "").strip()
+    if sc_code:
+        for sc in db.scalars(
+            select(Screen).where(Screen.project_id == project_id, Screen.removed_at.is_(None))
+        ).all():
+            if sc.screen_code == sc_code or str(sc.screen_code or "").startswith(f"{sc_code}__"):
+                target_screen_ids.add(sc.id)
+
+    loc_key = str(ev.get("locator_key") or "").strip().lower()
+    if target_screen_ids:
+        screen_objs = {
+            s.id: s
+            for s in db.scalars(
+                select(Screen).where(Screen.project_id == project_id, Screen.id.in_(target_screen_ids))
+            ).all()
+        }
+        form_keys = {canonical_logical_form_key(s) for s in screen_objs.values()}
+        sibling_ids: set[int] = set()
+        if form_keys:
+            for sc in db.scalars(
+                select(Screen).where(Screen.project_id == project_id, Screen.removed_at.is_(None))
+            ).all():
+                if canonical_logical_form_key(sc) in form_keys:
+                    sibling_ids.add(sc.id)
+        for tc in active_cases:
+            if tc.screen_id in target_screen_ids:
+                case_ids.add(tc.case_id)
+            elif loc_key and tc.screen_id in sibling_ids and loc_key in (tc.test_data or "").lower():
+                case_ids.add(tc.case_id)
+            elif ev.get("scenario_expected_screens") and tc.screen_id in sibling_ids and (tc.test_type or "").lower() in {"positive", "functional"}:
+                case_ids.add(tc.case_id)
+
+        for nf in db.scalars(select(NavFlow).where(NavFlow.project_id == project_id)).all():
+            if nf.from_screen_id in target_screen_ids or nf.to_screen_id in target_screen_ids:
+                if nf.screen_removed is not True:
+                    nav_ids.add(nf.id)
+
+    if case_ids:
+        for sc_row in db.scalars(
+            select(GeneratedScript).where(
+                GeneratedScript.project_id == project_id,
+                GeneratedScript.case_id.in_(case_ids),
+            )
+        ).all():
+            script_ids.add(sc_row.id)
+        if not script_ids:
+            # Include active scripted case markers when DB rows haven't been synced yet.
+            for tc in active_cases:
+                if tc.case_id in case_ids and tc.has_script:
+                    script_ids.add(tc.case_id)
+
+    return {
+        "nav_flow_ids": sorted(nav_ids),
+        "case_ids": sorted(case_ids),
+        "script_ids": sorted(script_ids, key=str),
+    }
+
+
+def reconcile_clarification_impacts(
+    db: Session, project_id: int, *, clarification_ids: list[int] | None = None
+) -> int:
+    """Recompute non-empty impacted_json links for open & approved clarifications."""
+    stmt = select(QAClarification).where(
+        QAClarification.project_id == project_id,
+        QAClarification.status.in_(("open", "answered", "approved", "dismissed")),
+    )
+    if clarification_ids is not None:
+        if not clarification_ids:
+            return 0
+        stmt = stmt.where(QAClarification.id.in_(clarification_ids))
+    rows = list(db.scalars(stmt).all())
+    updated = 0
+    for row in rows:
+        ev = _evidence_dict(row)
+        cur = _loads(row.impacted_json, {"nav_flow_ids": [], "case_ids": [], "script_ids": []})
+        if not isinstance(cur, dict):
+            cur = {"nav_flow_ids": [], "case_ids": [], "script_ids": []}
+        comp = compute_clarification_impact(
+            db,
+            project_id,
+            screen_id=row.screen_id,
+            question_key=row.question_key,
+            evidence=ev,
+            existing_impacted=cur,
+        )
+        if comp != cur:
+            if (row.question_key or "").startswith("scenario-evidence-qa:"):
+                meta = _loads(row.answer_meta_json, {})
+                history = meta.setdefault("impact_link_history", [])
+                if not isinstance(history, list):
+                    history = []
+                    meta["impact_link_history"] = history
+                if not history or not isinstance(history[-1], dict) or history[-1].get("previous") != cur:
+                    history.append({"updated_at": _utcnow().isoformat(), "previous": cur})
+                row.answer_meta_json = _dumps(meta)
+            row.impacted_json = _dumps(comp)
+            updated += 1
+    if updated:
+        db.flush()
+    return updated
+
+
+def serialize_clarification(row: QAClarification, screen_name: str | None = None, *, db: Session | None = None) -> dict[str, Any]:
     answer_meta = _loads(row.answer_meta_json, {})
+    ev = _evidence_dict(row)
     impacted = _loads(row.impacted_json, {"nav_flow_ids": [], "case_ids": [], "script_ids": []})
     if not isinstance(impacted, dict):
         impacted = {"nav_flow_ids": [], "case_ids": [], "script_ids": []}
+    if (
+        db is not None
+        and not (impacted.get("nav_flow_ids") or impacted.get("case_ids") or impacted.get("script_ids"))
+        and (row.screen_id is not None or ev.get("conflicting_case_id") or ev.get("flow_id") is not None)
+    ):
+        impacted = compute_clarification_impact(
+            db,
+            row.project_id,
+            screen_id=row.screen_id,
+            question_key=row.question_key,
+            evidence=ev,
+            existing_impacted=impacted,
+        )
     nav_cnt = len(impacted.get("nav_flow_ids") or [])
     case_cnt = len(impacted.get("case_ids") or [])
     res_ev = answer_meta.get("resolution_evidence") if isinstance(answer_meta, dict) and isinstance(answer_meta.get("resolution_evidence"), dict) else {}
@@ -559,7 +739,7 @@ def list_clarifications(
                 + by_source.get("Approved Project Requirement", 0)
             ),
         },
-        "items": [serialize_clarification(r, screens.get(r.screen_id) if r.screen_id else None) for r in rows],
+        "items": [serialize_clarification(r, screens.get(r.screen_id) if r.screen_id else None, db=db) for r in rows],
     }
 
 

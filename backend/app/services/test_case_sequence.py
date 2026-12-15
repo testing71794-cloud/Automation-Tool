@@ -128,6 +128,12 @@ def build_sequence_context(db: Session, project_id: int, *, platform: str = "and
 
 def _tree(ctx: dict[str, Any], root: int) -> dict[int, dict[str, Any]]:
     """Shortest confirmed-edge tree from root (same BFS order as navigation_completeness.resolve_launch_path)."""
+    from app.services.navigation_completeness import (
+        EVIDENCE_MODE_HYBRID,
+        EVIDENCE_MODE_SOURCE,
+        is_chrome_screen,
+    )
+
     prev: dict[int, dict[str, Any]] = {}
     seen = {root}
     queue = [root]
@@ -140,6 +146,22 @@ def _tree(ctx: dict[str, Any], root: int) -> dict[int, dict[str, Any]]:
             seen.add(dst)
             prev[dst] = e
             queue.append(dst)
+    # Source/hybrid chrome surfaces are present after launch without a dedicated edge.
+    mode = ctx.get("evidence_mode") or ""
+    if mode in {EVIDENCE_MODE_SOURCE, EVIDENCE_MODE_HYBRID}:
+        for sid, sc in (ctx.get("screens") or {}).items():
+            if sid == root or sid in seen:
+                continue
+            if not is_chrome_screen(sc):
+                continue
+            prev[sid] = {
+                "id": None,
+                "from_screen_id": root,
+                "to_screen_id": sid,
+                "evidence": "source_chrome_present",
+                "payload": {"kind": "chrome_present", "evidence": "source_code"},
+            }
+            seen.add(sid)
     return prev
 
 

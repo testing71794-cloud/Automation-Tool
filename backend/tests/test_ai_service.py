@@ -132,6 +132,21 @@ def test_cache_hit_avoids_second_provider_call(ai_env):
         assert hit.cache_hit and hit.tokens_total is None
 
 
+def test_identical_ai_payload_is_not_reused_across_projects(ai_env):
+    first_project, second_project = _project("Sense"), _project("LEAVLY")
+    ai_env["cursor"].responses = [ok(EXPL), ok(EXPL)]
+
+    first = _run(first_project, payload={"details": "isolated project evidence"})
+    second = _run(second_project, payload={"details": "isolated project evidence"})
+
+    assert first.status == second.status == "ok"
+    assert len(ai_env["cursor"].calls) == 2
+    with SessionLocal() as db:
+        rows = db.scalars(select(AiRequest).where(AiRequest.id.in_([first.request_id, second.request_id]))).all()
+        assert {row.project_id for row in rows} == {first_project, second_project}
+        assert not any(row.cache_hit for row in rows)
+
+
 def test_retry_transient_then_success_and_unreported_usage_stays_null(ai_env):
     pid = _project()
     ai_env["cursor"].responses = [AiTransientError("blip"), ok(EXPL, tokens=False)]

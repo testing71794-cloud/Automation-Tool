@@ -122,7 +122,7 @@ function HighlightedPython({ code }: { code: string }) {
 }
 
 export function ScriptsPage() {
-  const { project, refresh: refreshProjects } = useProject()
+  const { project } = useProject()
   const navigate = useNavigate()
   const [platform, setPlatform] = useState<'android' | 'ios'>('android')
   const [scripts, setScripts] = useState<any[]>([])
@@ -153,6 +153,10 @@ export function ScriptsPage() {
   const [validation, setValidation] = useState<any | null>(null)
   const prevCasesRef = useRef<{ scopeKey: string; ids: Set<string> }>({ scopeKey: '', ids: new Set() })
   const loadGenerationRef = useRef(0)
+  const loadAbortRef = useRef<AbortController | null>(null)
+  const caseCacheRef = useRef(new Map<string, { fetchedAt: number; items: TestCase[] }>())
+  const scriptContentCacheRef = useRef(new Map<string, string>())
+  const contentAbortRef = useRef<AbortController | null>(null)
 
   const clearStaleScriptSelections = (projectId?: number) => {
     try {
@@ -171,21 +175,31 @@ export function ScriptsPage() {
     plat: 'android' | 'ios',
     targetProjectId: number,
     generation: number,
+    signal?: AbortSignal,
+    force = false,
   ) => {
     const scopeKey = `${targetProjectId}:${plat}`
+    const cached = caseCacheRef.current.get(scopeKey)
+    if (!force && cached && Date.now() - cached.fetchedAt < 60_000) {
+      setAllCases(cached.items)
+      setCasesScopeKey(scopeKey)
+      setLoadingCases(false)
+      return
+    }
     setLoadingCases(true)
     try {
       const collected: TestCase[] = []
       let page = 1
       let total = 0
       do {
-        const res = await api.testCases({ platform: plat, page, page_size: 200 })
+        const res = await api.testCases({ platform: plat, page, page_size: 200 }, signal)
         collected.push(...(res.items || []))
         total = res.total || 0
         if (!(res.items || []).length) break
         page += 1
       } while (collected.length < total && page <= 50)
       if (generation !== loadGenerationRef.current) return
+      caseCacheRef.current.set(scopeKey, { fetchedAt: Date.now(), items: collected })
       setAllCases(collected)
       setCasesScopeKey(scopeKey)
     } finally {
@@ -193,33 +207,29 @@ export function ScriptsPage() {
     }
   }
 
-  const load = async (plat: 'android' | 'ios', projectId: number) => {
+  const load = async (plat: 'android' | 'ios', projectId: number, forceCases = false) => {
+    loadAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadAbortRef.current = controller
     const generation = ++loadGenerationRef.current
     setError(null)
     setScriptsLoadState('loading')
     setSummary(null)
     try {
       const [rows, sum] = await Promise.all([
-        api.scripts({ platform: plat }),
-        api.scriptsSummary({ platform: plat }),
-        fetchAllProjectCases(plat, projectId, generation),
+        api.scripts({ platform: plat, signal: controller.signal }),
+        // Readiness is computed once with the script list; this summary is aggregate metadata only.
+        api.scriptsSummary({ signal: controller.signal }),
+        fetchAllProjectCases(plat, projectId, generation, controller.signal, forceCases),
       ])
-      if (generation !== loadGenerationRef.current) return
+      if (generation !== loadGenerationRef.current || controller.signal.aborted) return
       setScripts(rows)
       setSummary(sum)
       setScriptsLoadState('ready')
-      const apiTotal = sum?.readiness?.platform === plat ? sum.readiness.total : undefined
-      if (apiTotal != null && apiTotal !== rows.length) {
-        setError(
-          `Scripts inventory mismatch (API readiness total ${apiTotal} vs list ${rows.length}). Refresh or retry sync.`,
-        )
-      }
       if (rows.length > 0) {
         setSelected((prev: any | null) => {
           const match = prev ? rows.find((r) => r.id === prev.id) : null
-          const next = match || rows[0]
-          setContent(next.content || '')
-          return next
+          return match || rows[0]
         })
         const validScriptIds = new Set(rows.map((r: any) => r.id))
         setCheckedIds((prev) => {
@@ -237,6 +247,7 @@ export function ScriptsPage() {
         setCheckedIds(new Set())
       }
     } catch (e: unknown) {
+      if (controller.signal.aborted) return
       if (generation !== loadGenerationRef.current) return
       setScriptsLoadState('error')
       throw e
@@ -266,7 +277,37 @@ export function ScriptsPage() {
     setValidation(null)
     setMessage(null)
     load(platform, project.id).catch((e) => setError(String(e.message || e)))
+    return () => {
+      loadAbortRef.current?.abort()
+      contentAbortRef.current?.abort()
+    }
   }, [project?.id, platform])
+
+  useEffect(() => {
+    if (!selected?.id) {
+      setContent('')
+      return
+    }
+    contentAbortRef.current?.abort()
+    const controller = new AbortController()
+    contentAbortRef.current = controller
+    const contentCacheKey = `${selected.id}:${selected.updated_at || selected.content_hash || ''}`
+    const cached = scriptContentCacheRef.current.get(contentCacheKey)
+    if (cached !== undefined) {
+      setContent(cached)
+      return () => controller.abort()
+    }
+    setContent('')
+    api.script(Number(selected.id), controller.signal).then((detail) => {
+      if (controller.signal.aborted) return
+      const scriptContent = String(detail?.content || '')
+      scriptContentCacheRef.current.set(contentCacheKey, scriptContent)
+      setContent(scriptContent)
+    }).catch((e: unknown) => {
+      if (!controller.signal.aborted) setError(String((e as Error).message || e))
+    })
+    return () => controller.abort()
+  }, [selected?.id, selected?.updated_at, selected?.content_hash])
 
   const availableModules = useMemo(() => {
     const mods = new Set<string>()
@@ -280,7 +321,9 @@ export function ScriptsPage() {
   }, [scripts, allCases])
 
   const isCaseEligible = (tc: TestCase) =>
-    (tc.approval_status || '').toLowerCase() === 'approved' && !tc.is_manual_only
+    (tc.approval_status || '').toLowerCase() === 'approved' &&
+    tc.platform_automation?.[platform]?.status === 'Automatable' &&
+    !tc.is_manual_only
 
   const eligibleCaseIdSet = useMemo(
     () => new Set(allCases.filter(isCaseEligible).map((tc) => tc.case_id)),
@@ -395,45 +438,34 @@ export function ScriptsPage() {
     let blocked = 0
     let noUiCoverage = 0
     let runtimeVerified = 0
+    let notApplicable = 0
     for (const s of scripts) {
       if (s.readiness_status === 'Runtime Verified') runtimeVerified += 1
       else if (s.readiness_status === 'Ready for Execution') ready += 1
       else if (s.readiness_status === 'Design Ready / Pending Runtime Validation') designReady += 1
       else if (s.readiness_status === 'No Automated UI Coverage') noUiCoverage += 1
       else if (s.readiness_status === 'Pending Developer ID Implementation') pendingDevId += 1
+      else if (s.readiness_status === 'Not Applicable (Platform Mismatch)') notApplicable += 1
       else if (s.readiness_status === 'Blocked' || !s.syntax_valid) blocked += 1
-      else draft += 1
+      else if (s.readiness_status === 'Draft') draft += 1
     }
-    return { total: scripts.length, designReady, ready, draft, pendingDevId, blocked, noUiCoverage, runtimeVerified }
+    return { total: scripts.length, designReady, ready, draft, pendingDevId, blocked, noUiCoverage, runtimeVerified, notApplicable }
   }, [scripts])
 
-  const counts = useMemo(() => {
-    const rd = summary?.readiness
-    if (rd && rd.platform === platform && scriptsLoadState === 'ready') {
-      return {
-        total: rd.total,
-        designReady: rd.design_ready,
-        ready: rd.ready_for_execution,
-        draft: rd.draft,
-        pendingDevId: rd.pending_developer_id,
-        blocked: rd.blocked,
-        noUiCoverage: rd.no_ui_coverage,
-        runtimeVerified: rd.runtime_verified,
-      }
-    }
-    return clientCounts
-  }, [summary, platform, scriptsLoadState, clientCounts])
+  const counts = clientCounts
 
   const showRuntimeVerifiedKpi =
     scriptsLoadState === 'loading' || scriptsLoadState === 'error' || counts.runtimeVerified > 0
   const showNoUiCoverageKpi =
     scriptsLoadState === 'loading' || scriptsLoadState === 'error' || counts.noUiCoverage > 0
-  const kpiColumnClass =
-    showRuntimeVerifiedKpi && showNoUiCoverageKpi
-      ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-7'
-      : showRuntimeVerifiedKpi || showNoUiCoverageKpi
-        ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6'
-        : 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5'
+  const showNotApplicableKpi = scriptsLoadState === 'loading' || scriptsLoadState === 'error' || counts.notApplicable > 0
+  const optionalKpiCount = Number(showRuntimeVerifiedKpi) + Number(showNoUiCoverageKpi) + Number(showNotApplicableKpi)
+  const kpiColumnClass = ({
+    0: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-6',
+    1: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-7',
+    2: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-8',
+    3: 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-9',
+  } as const)[optionalKpiCount as 0 | 1 | 2 | 3]
 
   const filteredScripts = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -535,8 +567,8 @@ export function ScriptsPage() {
     setMessage(null)
     setError(null)
     try {
-      const body: any = { platform }
-      let label = `Generating Appium Python scripts (${platform.toUpperCase()})…`
+      const body: any = { platform, platforms: ['android', 'ios'] }
+      let label = 'Generating platform-eligible Appium Python scripts (Android + iOS)…'
       let detail = 'Compiling test steps, Figma locators, and assertions'
       if (mode === 'selected') {
         const ids =
@@ -573,23 +605,26 @@ export function ScriptsPage() {
           return
         }
         body.case_ids = invalidIds
+        body.platforms = [platform]
         label = `Regenerating ${invalidIds.length} invalid script(s) (${platform.toUpperCase()})…`
       }
       setGenProgress({ label, detail })
       const rows = await api.generateScripts(body)
       if (rows.length) {
-        const report = await api.scriptValidation({ ids: rows.map((row) => row.id), simulate: false })
-        setValidation(report)
-        const valid = (report.items || []).filter((item: { syntax_valid: boolean }) => item.syntax_valid).length
-        setMessage(`Checked ${report.total} script(s). ${valid} passed static validation.`)
+        const groups = rows.reduce((acc: Record<string, any[]>, row: any) => ((acc[row.platform] ||= []).push(row), acc), {})
+        const reports = await Promise.all(Object.entries(groups).map(async ([plat, platRows]) => ({
+          platform: plat,
+          report: await api.scriptValidation({ platform: plat, ids: (platRows as any[]).map((row) => row.id), simulate: false }),
+        })))
+        const reportItems = reports.flatMap(({ report }) => report.items || [])
+        setValidation({ total: reportItems.length, items: reportItems })
+        const valid = reportItems.filter((item: { syntax_valid: boolean }) => item.syntax_valid).length
+        setMessage(`Checked ${reportItems.length} script(s) across ${Object.keys(groups).join(' + ')}. ${valid} passed static validation.`)
       } else {
         setMessage('No eligible scripts matched the generation request.')
       }
-      if (project?.id) await Promise.all([load(platform, project.id), refreshProjects()])
-      if (rows[0]) {
-        setSelected(rows[0])
-        setContent(rows[0].content || '')
-      }
+      if (project?.id) await load(platform, project.id)
+      if (rows[0]) setSelected(rows[0])
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -664,7 +699,6 @@ export function ScriptsPage() {
 
   const viewScript = (s: any) => {
     setSelected(s)
-    setContent(s.content || '')
     setEditorMode('preview')
   }
 
@@ -686,7 +720,10 @@ export function ScriptsPage() {
     setError(null)
     try {
       const updated = (await api.updateScript(selected.id, content)) as any
+      const contentCacheKey = `${updated.id}:${updated.updated_at || updated.content_hash || ''}`
+      scriptContentCacheRef.current.set(contentCacheKey, String(updated.content || content))
       setSelected(updated)
+      setContent(String(updated.content || content))
       setMessage(updated.syntax_valid ? 'Saved edits — Python AST syntax valid.' : `Saved — ${updated.syntax_message}`)
       setValidation(await api.scriptValidation({ ids: [updated.id] }))
       if (project?.id) await load(platform, project.id)
@@ -803,10 +840,17 @@ export function ScriptsPage() {
         <KpiCard
           label="Ready for Execution"
           value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.ready}
-          hint="Syntax OK + runtime-verified locators"
+          hint="Syntax OK + approved Figma/dev locators (controlled runtime validation allowed)"
           tone="pass"
           onClick={() => setReadinessFilter(readinessFilter === 'Ready for Execution' ? '' : 'Ready for Execution')}
           active={readinessFilter === 'Ready for Execution'}
+        />
+        <KpiCard
+          label="Draft"
+          value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.draft}
+          hint="Generated, not yet readiness-cleared"
+          onClick={() => setReadinessFilter(readinessFilter === 'Draft' ? '' : 'Draft')}
+          active={readinessFilter === 'Draft'}
         />
         {showRuntimeVerifiedKpi && (
           <KpiCard
@@ -821,7 +865,7 @@ export function ScriptsPage() {
         <KpiCard
           label="Pending Dev ID"
           value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.pendingDevId}
-          hint={counts.draft > 0 ? `${counts.draft} draft · awaiting Figma IDs` : 'Awaiting developer Automation IDs'}
+          hint="Awaiting developer Automation IDs"
           tone={counts.pendingDevId > 0 ? 'blocked' : 'default'}
           onClick={() =>
             setReadinessFilter(
@@ -851,6 +895,15 @@ export function ScriptsPage() {
               )
             }
             active={readinessFilter === 'No Automated UI Coverage'}
+          />
+        )}
+        {showNotApplicableKpi && (
+          <KpiCard
+            label="Not Applicable"
+            value={scriptsLoadState === 'loading' ? '…' : scriptsLoadState === 'error' ? '—' : counts.notApplicable}
+            hint="Opposite platform; skipped only during execution"
+            onClick={() => setReadinessFilter(readinessFilter === 'Not Applicable (Platform Mismatch)' ? '' : 'Not Applicable (Platform Mismatch)')}
+            active={readinessFilter === 'Not Applicable (Platform Mismatch)'}
           />
         )}
       </div>
@@ -983,7 +1036,9 @@ export function ScriptsPage() {
                 size="sm"
                 variant="ghost"
                 disabled={loadingCases || !project?.id}
-                onClick={() => project?.id && fetchAllProjectCases(platform, project.id, loadGenerationRef.current)}
+                onClick={() => project?.id && fetchAllProjectCases(
+                  platform, project.id, loadGenerationRef.current, loadAbortRef.current?.signal, true,
+                )}
               >
                 <RefreshCw className={cn('h-3.5 w-3.5', loadingCases && 'animate-spin')} />
                 Sync

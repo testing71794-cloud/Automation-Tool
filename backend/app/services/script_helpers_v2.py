@@ -119,6 +119,33 @@ def _is_keyboard_shown(driver) -> bool:
         return False
 
 
+def assert_keyboard_shown(driver, label: str = "native keyboard") -> None:
+    if not _is_keyboard_shown(driver):
+        raise AssertionError(f"Expected {label} to be visible")
+
+
+def assert_focused(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
+    element = assert_visible(driver, strategy, value, timeout=timeout, label=label)
+    focused = element.get_attribute("focused")
+    if focused is None:
+        focused = element.get_attribute("hasFocus")
+    if str(focused).strip().lower() != "true":
+        raise AssertionError(f"Expected {label or value} to have focus; observed {focused!r}")
+    return element
+
+
+def assert_password_masked(driver, strategy: str, value: str, expected: bool, timeout: float = 20, label: str = ""):
+    element = assert_visible(driver, strategy, value, timeout=timeout, label=label)
+    observed = element.get_attribute("password")
+    if observed is None:
+        observed = element.get_attribute("secure")
+    if observed is None or str(observed).strip().lower() not in {"true", "false"}:
+        raise AssertionError(f"Password masking state is not exposed for {label or value}")
+    if (str(observed).strip().lower() == "true") != bool(expected):
+        raise AssertionError(f"Expected {label or value} masked={bool(expected)}, observed {observed!r}")
+    return element
+
+
 def hide_keyboard(driver) -> bool:
     """Safely dismiss the soft keyboard if currently shown."""
     try:
@@ -347,7 +374,7 @@ def swipe_left(driver, duration_ms: int = 600):
         )
     else:
         driver.execute_script("mobile: swipe", {"direction": "left"})
-    time.sleep(0.5)
+    # No fixed settle delay — callers synchronize via destination anchors / assert_screen_loaded.
 
 
 def swipe_right(driver, duration_ms: int = 600):
@@ -362,12 +389,12 @@ def swipe_right(driver, duration_ms: int = 600):
         )
     else:
         driver.execute_script("mobile: swipe", {"direction": "right"})
-    time.sleep(0.5)
+    # No fixed settle delay — callers synchronize via destination anchors / assert_screen_loaded.
 
 
 def press_back(driver):
     driver.back()
-    time.sleep(0.3)
+    # Prefer explicit destination waits at call sites over a fixed post-back sleep.
 
 
 def _capture_transient_evidence(driver, label: str) -> dict[str, Any]:
@@ -717,8 +744,13 @@ def wait_for_auto_transition(
     _capture_transient_evidence(driver, f"{label or 'auto_transition'}_start")
 
     if not src_list and not dst_list:
+        # No anchors available: poll the deadline instead of a single blocking sleep so the
+        # helper stays interruptible and consistent with the anchored path. Prefer supplying
+        # source/destination anchors from approved DFD/Figma so this branch is unused.
         wait_total = max(0.2, min(float(timeout_s or 2.0) + max(0.0, float(tolerance_s)), 10.0))
-        time.sleep(wait_total)
+        deadline = start_ts + wait_total
+        while time.monotonic() < deadline:
+            time.sleep(min(0.15, max(0.05, deadline - time.monotonic())))
         elapsed = round(time.monotonic() - start_ts, 3)
         return {
             "transitioned": True,
@@ -795,7 +827,16 @@ def launch_app(driver, *, async_android: bool = False):
 
 def cold_launch_android(driver, app_package: str, app_activity: str | None = None):
     driver.terminate_app(app_package)
-    time.sleep(0.5)
+    # Brief poll for process stop instead of a fixed half-second sleep.
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        try:
+            state = driver.query_app_state(app_package)
+            if int(state) in {0, 1}:  # NOT_INSTALLED / NOT_RUNNING
+                break
+        except Exception:
+            break
+        time.sleep(0.05)
     if app_activity:
         driver.start_activity(app_package, app_activity)
     else:
@@ -1081,9 +1122,14 @@ def run_navigation_path(
                 swipe_direction(driver, direction=step["direction"])
                 dst_anchors = [tuple(a) for a in step.get("destination_anchors") or []]
                 next_step = path[idx_step + 1] if idx_step + 1 < len(path) else None
-                # Only wait on destination anchor here if next step does not already wait on a locator
+                # Explicit destination wait when the next step will not already synchronize.
                 if dst_anchors and (next_step is None or next_step.get("kind") in {"swipe", "auto", "back"}):
-                    assert_screen_loaded(driver, dst_anchors, timeout=5.0, label=str(step.get("to_screen_id") or "swipe_dest"))
+                    assert_screen_loaded(
+                        driver,
+                        dst_anchors,
+                        timeout=5.0,
+                        label=str(step.get("to_screen_id") or "swipe_dest"),
+                    )
             elif kind == "auto":
                 t_ms = step.get("timeout_ms")
                 exp_s = step.get("expected_duration_s")
@@ -1104,6 +1150,14 @@ def run_navigation_path(
                 )
             elif kind == "back":
                 press_back(driver)
+                dst_anchors = [tuple(a) for a in step.get("destination_anchors") or []]
+                if dst_anchors:
+                    assert_screen_loaded(
+                        driver,
+                        dst_anchors,
+                        timeout=5.0,
+                        label=str(step.get("to_screen_id") or "back_dest"),
+                    )
             else:
                 raise AssertionError(f"NAV-PATH-001: unsupported navigation step kind {kind!r}")
         except BaseException as exc:

@@ -17,11 +17,19 @@ import re
 from collections import Counter
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from app.models import GeneratedScript, Locator, Screen, TestCase
+from app.models import Element, GeneratedScript, Locator, Screen, TestCase
 from app.services.script_readiness import ScriptReadinessStatus, compute_script_readiness
+
+
+def _loads(raw: str | None) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 _READINESS_LABELS = frozenset(
     {
@@ -30,6 +38,7 @@ _READINESS_LABELS = frozenset(
         "Pending Script",
         "Pending Runtime Validation",
         "Pending Developer ID Implementation",
+        "Pending Locators",
         "Blocked",
     }
 )
@@ -41,6 +50,381 @@ _TRUE_HARDWARE_STEP_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_HARDWARE_MODULES = {"splash", "onboarding", "sign up", "signup", "log in", "login", "forgot password", "authentication", "errors"}
+_LOCATOR_BAD_STATUSES = {"invalid", "stale", "missing", "rejected", "duplicate", "superseded", "unverified"}
+_LOCATOR_BAD_PROVENANCE = {
+    "superseded_by_figma", "superseded_by_developer", "not_in_app",
+    "retired_not_in_current_doc", "device_captured_rejected",
+}
+# Raw Figma node paths / status-chrome labels are not Automation IDs (UI-LOC-001).
+_FIGMA_NODE_ID_KEY_RE = re.compile(r"^I?\d+:\d+(?:;[I\d:]+)*(?:#\d+)?$", re.IGNORECASE)
+_NON_AUTOMATABLE_ELEMENT_NAMES = frozenset(
+    {
+        "time",
+        "status bar",
+        "statusbar",
+        "battery",
+        "signal",
+        "wifi",
+        "wi-fi",
+        "carrier",
+        "notch",
+        "home indicator",
+    }
+)
+
+
+def _approved_platform_locator(row: Locator) -> bool:
+    """Only authoritative Figma, developer, or QA-approved device mappings qualify."""
+    status = (row.verification_status or "").strip().lower()
+    provenance = (row.provenance_status or "").strip().lower()
+    source = (row.source or "").strip().lower()
+    if not row.value or provenance in _LOCATOR_BAD_PROVENANCE:
+        return False
+    # Default column value is "unverified"; that is not a Figma-authority reject when
+    # source/provenance already mark the row as Figma-defined (Schema v11).
+    hard_bad = _LOCATOR_BAD_STATUSES - {"unverified"}
+    if status in hard_bad:
+        return False
+    if source in {"figma_extract", "figma_draft", "figma_authoritative"}:
+        if status in {"figma_extracted", "verified", "mapped", "imported"}:
+            return True
+        # DB default "unverified" / blank until sync stamps figma_extracted.
+        if status in {"", "unverified"} and provenance in {
+            "", "figma_authoritative", "figma_extracted", "figma_draft",
+        }:
+            return True
+        return False
+    if status == "unverified":
+        return False
+    if source == "developer_provided":
+        try:
+            from app.services.developer_locators import is_usable_developer_locator
+
+            return status in {"developer_provided", "verified", "mapped", "imported"} and is_usable_developer_locator(row)
+        except Exception:
+            return False
+    return provenance == "device_captured_approved" and status in {"device_captured_approved", "verified"}
+
+
+def _is_raw_figma_node_key(value: str | None) -> bool:
+    raw = str(value or "").strip()
+    return bool(raw) and bool(_FIGMA_NODE_ID_KEY_RE.fullmatch(raw))
+
+
+def _element_lacks_automation_id(el: Element | None, *, platform: str) -> bool:
+    """True when the element cannot yield a Figma/developer Automation ID (informational only)."""
+    if el is None:
+        return True
+    name = (el.name or "").strip().casefold()
+    key = (el.element_key or "").strip()
+    if name in _NON_AUTOMATABLE_ELEMENT_NAMES or key.casefold() in _NON_AUTOMATABLE_ELEMENT_NAMES:
+        return True
+    if _is_raw_figma_node_key(key) or _is_raw_figma_node_key(el.figma_component_node):
+        # Layer has only a node path — no Automation ID annotation to map.
+        from app.services.figma_locator_sync import extract_exact_figma_locator
+
+        return extract_exact_figma_locator(el, platform=platform) is None
+    from app.services.figma_locator_sync import extract_exact_figma_locator
+
+    return extract_exact_figma_locator(el, platform=platform) is None
+
+
+def _key_is_non_mandatory_locator_gap(key: str | None) -> bool:
+    """Optional/decorative or runtime-only keys must not block whole-case eligibility (UI-LOC-001)."""
+    raw = str(key or "").strip()
+    if not raw:
+        return True
+    low = raw.casefold()
+    if low in _NON_AUTOMATABLE_ELEMENT_NAMES:
+        return True
+    if _is_raw_figma_node_key(raw):
+        return True
+    if low.endswith("__runtime") or low.startswith("runtime_"):
+        return True
+    return False
+
+
+def _case_locator_requirements(
+    db: Session,
+    case: TestCase,
+    platform: str,
+    *,
+    nav_ctx: dict[str, Any] | None = None,
+    nav_validation: dict[str, Any] | None = None,
+    elements_by_id: dict[int, Element] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return required target elements and actionable navigation locators (no intermediate anchors)."""
+    td = _loads(case.test_data)
+    metadata = td.get("metadata") if isinstance(td.get("metadata"), dict) else {}
+    key_targets: list[dict[str, Any]] = []
+    element_targets: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int | None]] = set()
+    seen_elements: set[int] = set()
+
+    def add_key(value: Any, screen_id: int | None = None, *, reason: str = "case objective") -> None:
+        key = str(value or "").strip()
+        if not key:
+            return
+        marker = (key, screen_id)
+        if marker not in seen_keys:
+            seen_keys.add(marker)
+            key_targets.append({"key": key, "screen_id": screen_id, "reason": reason})
+
+    def add_element(value: Any, *, reason: str = "case objective") -> None:
+        try:
+            element_id = int(value)
+        except (TypeError, ValueError):
+            return
+        if element_id not in seen_elements:
+            seen_elements.add(element_id)
+            element_targets.append({"element_id": element_id, "reason": reason})
+
+    for item in td.get("required_locator_keys") or []:
+        add_key(item, case.screen_id)
+    for item in [*(td.get("required_element_ids") or []), *(metadata.get("required_element_ids") or [])]:
+        add_element(item)
+    for ref in td.get("locator_refs") or []:
+        if isinstance(ref, dict):
+            add_element(ref.get("element_id"), reason="case locator reference")
+    for action in td.get("actions") or []:
+        if not isinstance(action, dict):
+            continue
+        kind = str(action.get("kind") or "").lower()
+        if kind in {"swipe", "wait", "auto", "launch", "clean_state_init"}:
+            continue
+        add_key(action.get("locator_key") or action.get("automation_id"), case.screen_id)
+        add_element(action.get("element_id"))
+    for assertion in td.get("assertions") or []:
+        if not isinstance(assertion, dict) or assertion.get("mandatory") is False:
+            continue
+        add_key(assertion.get("locator_key") or assertion.get("automation_id"), case.screen_id)
+        add_element(assertion.get("element_id"))
+
+    # Navigation actions are required; intermediate-screen anchors are intentionally not.
+    from app.services.navigation_completeness import build_nav_path_context, validate_case
+
+    if nav_ctx is None:
+        cache = db.info.setdefault("_platform_eligibility_nav_ctx", {})
+        cache_key = (int(case.project_id), platform)
+        nav_ctx = cache.get(cache_key)
+        if nav_ctx is None:
+            nav_ctx = build_nav_path_context(db, case.project_id, platform=platform)
+            cache[cache_key] = nav_ctx
+    if nav_validation is None:
+        nav_validation = validate_case(nav_ctx, case)
+    for step in nav_validation.get("expected_path_steps") or []:
+        kind = str(step.get("kind") or "").lower()
+        if kind in {"tap", "input", "input_and_submit"}:
+            source_id = step.get("from_screen_id")
+            try:
+                source_id = int(source_id) if source_id is not None else None
+            except (TypeError, ValueError):
+                source_id = None
+            add_key(step.get("locator_key") or step.get("trigger_locator"), source_id, reason="approved navigation action")
+            submit = step.get("submit_locator") if isinstance(step.get("submit_locator"), dict) else {}
+            add_key(submit.get("locator_key"), source_id, reason="approved navigation submit action")
+            add_element(step.get("element_id"), reason="approved navigation action")
+
+    return key_targets, element_targets
+
+
+def evaluate_platform_locator_eligibility(
+    db: Session,
+    case: TestCase,
+    *,
+    platform: str,
+    screen: Screen | None = None,
+    locator_rows: list[Locator] | None = None,
+) -> dict[str, Any]:
+    """Platform-specific locator gate, independent of selected device/Appium availability."""
+    plat = (platform or "android").strip().lower()
+    scr = screen or (db.get(Screen, case.screen_id) if case.screen_id else None)
+    cacheable = locator_rows is None
+    eval_cache = db.info.setdefault("_platform_eligibility_results", {})
+    eval_key = (int(case.project_id), str(case.case_id), plat, str(case.updated_at or ""))
+    if cacheable and eval_key in eval_cache:
+        return eval_cache[eval_key]
+
+    def finish(result: dict[str, Any]) -> dict[str, Any]:
+        if cacheable:
+            eval_cache[eval_key] = result
+        return result
+
+    from app.services.portal_platform import evaluate_case_platform_applicability
+
+    applicability = evaluate_case_platform_applicability(case, scr, platform=plat)
+    from app.services.universal_tc_rules import is_active_case
+    if not is_active_case(case):
+        return finish({
+            "platform": plat, "status": "Not Applicable", "eligible": False,
+            "reason": "Superseded historical cases are excluded from automation eligibility.",
+            "missing_locator_targets": [], "required_locator_count": 0, "available_locator_count": 0,
+        })
+    if applicability.get("status") == "not_applicable":
+        return finish({
+            "platform": plat, "status": "Not Applicable", "eligible": False,
+            "reason": applicability.get("reason"), "missing_locator_targets": [],
+            "required_locator_count": 0, "available_locator_count": 0,
+        })
+
+    if _is_genuinely_hardware_only(case, scr):
+        return finish({
+            "platform": plat, "status": "Manual Only", "eligible": False,
+            "reason": "This objective requires physical hardware or an external fixture unavailable to Appium.",
+            "missing_locator_targets": [], "required_locator_count": 0, "available_locator_count": 0,
+        })
+
+    if locator_rows is None:
+        cache = db.info.setdefault("_platform_eligibility_locator_rows", {})
+        rows = cache.get((int(case.project_id), plat))
+        if rows is None:
+            rows = list(db.scalars(select(Locator).where(Locator.project_id == case.project_id, Locator.platform == plat)).all())
+            cache[(int(case.project_id), plat)] = rows
+    else:
+        rows = locator_rows
+    approved_cache = db.info.setdefault("_platform_eligibility_approved_locators", {})
+    approved_key = (int(case.project_id), plat)
+    approved = approved_cache.get(approved_key)
+    if approved is None:
+        approved = [row for row in rows if _approved_platform_locator(row)]
+        approved_cache[approved_key] = approved
+    nav_cache = db.info.setdefault("_platform_eligibility_nav_ctx", {})
+    nav_ctx = nav_cache.get((int(case.project_id), plat))
+    if nav_ctx is None:
+        from app.services.navigation_completeness import build_nav_path_context
+
+        nav_ctx = build_nav_path_context(db, case.project_id, platform=plat)
+        nav_cache[(int(case.project_id), plat)] = nav_ctx
+    from app.services.navigation_completeness import validate_case
+
+    nav_results = db.info.setdefault("_platform_eligibility_nav_results", {})
+    nav_key = (int(case.project_id), plat, case.case_id)
+    nav_validation = nav_results.get(nav_key)
+    if nav_validation is None:
+        nav_validation = validate_case(nav_ctx, case)
+        nav_results[nav_key] = nav_validation
+    elements_cache = db.info.setdefault("_platform_eligibility_elements", {})
+    elements_by_id = elements_cache.get(int(case.project_id))
+    if elements_by_id is None:
+        elements_by_id = {
+            el.id: el for el in db.scalars(select(Element).where(Element.project_id == case.project_id)).all()
+        }
+        elements_cache[int(case.project_id)] = elements_by_id
+    key_targets, element_targets = _case_locator_requirements(
+        db, case, plat, nav_ctx=nav_ctx, nav_validation=nav_validation,
+        elements_by_id=elements_by_id,
+    )
+
+    index_cache = db.info.setdefault("_platform_eligibility_locator_index", {})
+    token_index = index_cache.get((int(case.project_id), plat))
+    if token_index is None:
+        token_index = set()
+        for row in approved:
+            sid = int(row.screen_id) if row.screen_id is not None else None
+            for raw in (row.element_key, row.value, row.figma_element_name, row.figma_element_node_id):
+                token = str(raw or "").strip().casefold()
+                if token:
+                    token_index.add((sid, token))
+        index_cache[(int(case.project_id), plat)] = token_index
+
+    def matches_key(target: dict[str, Any]) -> bool:
+        key = target["key"].casefold()
+        screen_id = target.get("screen_id")
+        return ((screen_id, key) in token_index or (None, key) in token_index) or (
+            screen_id is None and any(token == key for _sid, token in token_index)
+        )
+
+    missing: list[dict[str, Any]] = []
+    available = 0
+    informational_gaps: list[dict[str, Any]] = []
+    for target in key_targets:
+        key = str(target.get("key") or "")
+        if _key_is_non_mandatory_locator_gap(key):
+            informational_gaps.append({**target, "target": key, "classification": "optional_or_non_automatable"})
+            continue
+        if matches_key(target):
+            available += 1
+        else:
+            missing.append({**target, "target": key})
+    for target in element_targets:
+        el = elements_by_id.get(target["element_id"])
+        if el is None:
+            # Stale element id references are not mandatory Automation ID gaps.
+            informational_gaps.append({**target, "target": f"element_id:{target['element_id']}", "classification": "missing_element_row"})
+            continue
+        if _element_lacks_automation_id(el, platform=plat):
+            informational_gaps.append(
+                {
+                    **target,
+                    "target": el.element_key or el.name or f"element_id:{el.id}",
+                    "figma_node_id": el.figma_component_node,
+                    "screen_id": el.screen_id,
+                    "classification": "no_figma_automation_id",
+                }
+            )
+            continue
+        node = (el.figma_component_node or "").strip().casefold()
+        element_key = (el.element_key or "").strip().casefold()
+        from app.services.figma_locator_sync import extract_exact_figma_locator
+
+        exact = extract_exact_figma_locator(el, platform=plat)
+        exact_value = (exact[1] if exact else "").strip().casefold()
+        target_tokens = {token for token in (node, element_key, exact_value) if token}
+        sid = int(el.screen_id) if el.screen_id is not None else None
+        found = any((sid, token) in token_index or (None, token) in token_index for token in target_tokens)
+        if found:
+            available += 1
+        else:
+            missing.append({
+                **target,
+                "target": el.element_key or el.name or f"element_id:{el.id}",
+                "figma_node_id": el.figma_component_node,
+                "screen_id": el.screen_id,
+            })
+
+    for nav_reason in nav_validation.get("missing") or []:
+        text = str(nav_reason)
+        if "Figma locator" in text:
+            # Navigation actionable gaps remain mandatory; raw node-only mentions stay informational.
+            if _is_raw_figma_node_key(text) or "locator missing in Figma" in text.lower():
+                informational_gaps.append({"target": text, "reason": "approved navigation action", "classification": "nav_informational"})
+            else:
+                missing.append({"target": text, "reason": "approved navigation action"})
+
+    structured = _loads(case.test_data)
+    metadata = structured.get("metadata") if isinstance(structured.get("metadata"), dict) else {}
+    locator_mode = str(structured.get("locator_mapping_status") or metadata.get("locator_mapping_status") or "").strip().lower()
+    feasibility = str(structured.get("automation_feasible") or metadata.get("automation_feasibility") or "").strip().lower()
+    no_supported_recipe = feasibility in {"manual only", "manual-only", "manual"} and metadata.get("automation_recipe_available") is False
+    # An absent recipe says that automation work is incomplete; it does not prove
+    # that the scenario itself requires a human. Keep those states distinct.
+    explicit_manual = locator_mode == "manual_or_gesture_no_locator_required" or metadata.get("manual_execution_required") is True or (
+        not key_targets and not element_targets and "manual" in str(case.automation_tag or "").lower()
+    )
+    if explicit_manual:
+        return {
+            "platform": plat, "status": "Manual Only", "eligible": False,
+            "reason": "The approved case classification requires manual execution or a non-Appium interaction.",
+            "missing_locator_targets": [], "required_locator_count": 0, "available_locator_count": 0,
+        }
+
+    if missing:
+        status = "Pending Locators"
+        reason = f"{len(missing)} required {plat.upper()} locator target(s) are not covered by approved platform mappings."
+    elif no_supported_recipe:
+        status = "Pending Automation Recipe"
+        reason = "Approved test objectives are missing executable Appium actions/assertions; this is not a Manual Only determination."
+    else:
+        status = "Automatable"
+        reason = "All required objective and actionable navigation locators are approved for this platform."
+    return finish({
+        "platform": plat, "status": status, "eligible": status == "Automatable", "reason": reason,
+        "required_locator_count": available + len(missing),
+        "available_locator_count": available, "missing_locator_targets": missing,
+        "informational_locator_gaps": informational_gaps[:50],
+        "navigation_status": nav_validation.get("status"),
+        "navigation_blockers": list(nav_validation.get("missing") or []) + list(nav_validation.get("blocking_gaps") or []),
+    })
 
 
 def _is_genuinely_hardware_only(case: TestCase, screen: Screen | None) -> bool:
@@ -69,16 +453,47 @@ def classify_case_eligibility(
     scr = screen or (db.get(Screen, case.screen_id) if case.screen_id else None)
     text = f"{case.title or ''} {case.steps or ''} {case.expected_result or ''}".lower()
 
-    # 1. Automation capability (independent of whether a script/device/locator exists yet)
+    # 1. Automation capability (locator readiness is evaluated separately per platform).
+    platform_locator_status = evaluate_platform_locator_eligibility(db, case, platform=platform, screen=scr)
+    if platform_locator_status["status"] == "Not Applicable":
+        return {
+            "case_id": case.case_id,
+            "approval_status": case.approval_status or "draft",
+            "automation_capability": "Not Applicable",
+            "capability_reason": platform_locator_status.get("reason"),
+            "execution_readiness": "Not Applicable",
+            "execution_eligible": False,
+            "screen_code": scr.screen_code if scr else None,
+            "screen_name": scr.name if scr else None,
+            "screen_locator_count": screen_loc_count,
+            "has_script": script is not None,
+            "script_syntax_valid": bool(script.syntax_valid) if script else None,
+            "reason": platform_locator_status.get("reason"),
+            "blocker_reasons": [],
+            "affected_step": None,
+            "missing_dependency": None,
+            "source_ref": None,
+            "recommended_resolution": None,
+            "platform_automation": {platform: platform_locator_status},
+        }
     if _is_genuinely_hardware_only(case, scr):
         capability = "Manual-only"
         cap_reason = "Requires physical printer hardware or external Bluetooth/print fixture not automatable via Appium alone."
+    elif platform_locator_status["status"] == "Manual Only":
+        capability = "Manual-only"
+        cap_reason = platform_locator_status.get("reason") or "The case is explicitly classified for manual execution."
+    elif platform_locator_status["status"] == "Pending Automation Recipe":
+        capability = "Partially Automatable"
+        cap_reason = platform_locator_status["reason"]
     elif "visual presentation" in (case.title or "").lower() and screen_loc_count == 0:
         capability = "Partially Automatable"
         cap_reason = (
             "Layout/typography aesthetic checks are visual, while element presence/text assertions are Appium-automatable "
             "once Figma Automation IDs are annotated."
         )
+    elif platform_locator_status["status"] == "Pending Locators":
+        capability = "Partially Automatable"
+        cap_reason = platform_locator_status["reason"]
     else:
         capability = "Automatable"
         cap_reason = "All steps use Appium-supported mobile actions (launch, auto-transition, tap, swipe, text entry, visibility/state assertions)."
@@ -95,6 +510,16 @@ def classify_case_eligibility(
         missing_dependency = "Physical hardware / printer fixture"
         recommended_resolution = "Execute manually on physical printer fixture or keep excluded from Appium-only runs."
         blocker_reasons = [cap_reason]
+    elif platform_locator_status["status"] == "Pending Locators":
+        readiness = "Pending Locators"
+        missing_dependency = f"{len(platform_locator_status.get('missing_locator_targets') or [])} approved {platform.upper()} locator target(s)"
+        recommended_resolution = "Add or approve the exact platform locator mappings, then eligibility is reassessed automatically."
+        blocker_reasons = [platform_locator_status["reason"]]
+    elif platform_locator_status["status"] == "Pending Automation Recipe":
+        readiness = "Blocked"
+        missing_dependency = "Approved executable Appium actions and assertions"
+        recommended_resolution = "Derive or approve a traceable Appium recipe from the case evidence; do not mark the case Manual Only solely because the recipe is absent."
+        blocker_reasons = [platform_locator_status["reason"]]
     elif script is None:
         readiness = "Pending Script"
         missing_dependency = f"Generated {platform.upper()} Appium Python script"
@@ -192,6 +617,7 @@ def classify_case_eligibility(
         "missing_dependency": missing_dependency,
         "source_ref": source_ref,
         "recommended_resolution": recommended_resolution,
+        "platform_automation": {platform: platform_locator_status},
     }
 
 
@@ -206,6 +632,16 @@ def recalculate_project_eligibility(
     Strictly preserves case_id, approval_status, approved_by, approved_at, steps,
     expected_result, and test_data.
     """
+    db.info.pop("_platform_eligibility_locator_rows", None)
+    db.info.pop("_platform_eligibility_nav_ctx", None)
+    db.info.pop("_platform_eligibility_elements", None)
+    db.info.pop("_platform_eligibility_locator_index", None)
+    db.info.pop("_platform_eligibility_approved_locators", None)
+    db.info.pop("_platform_eligibility_results", None)
+    db.info.pop("_platform_eligibility_nav_results", None)
+    db.info.pop("_platform_eligibility_seq_ctx", None)
+    db.info.pop("_platform_eligibility_seq_results", None)
+    db.info.pop("_figma_script_provenance_cache", None)
     cases = list(
         db.scalars(
             select(TestCase)
@@ -217,39 +653,76 @@ def recalculate_project_eligibility(
         s.id: s
         for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
     }
-    locs_by_screen = Counter(
-        l.screen_id
-        for l in db.scalars(
-            select(Locator).where(Locator.project_id == project_id, Locator.platform == platform)
-        ).all()
-        if l.screen_id is not None
-    )
+    locator_rows_by_platform = {
+        plat: list(db.scalars(select(Locator).where(Locator.project_id == project_id, Locator.platform == plat)).all())
+        for plat in ("android", "ios")
+    }
+    locs_by_screen = {
+        plat: Counter(l.screen_id for l in rows if l.screen_id is not None)
+        for plat, rows in locator_rows_by_platform.items()
+    }
     scripts = {
-        s.case_id: s
+        (s.case_id, s.platform): s
         for s in db.scalars(
             select(GeneratedScript).where(
                 GeneratedScript.project_id == project_id,
-                GeneratedScript.platform == platform,
+                GeneratedScript.platform.in_(("android", "ios")),
             )
         ).all()
     }
 
     before_tags = Counter((c.automation_tag or "Unset") for c in cases)
+    original_updated_at = {c.id: c.updated_at for c in cases}
     updated_cases = 0
     cleared_false_hardware = 0
     cap_counts: Counter[str] = Counter()
     ready_counts: Counter[str] = Counter()
+    per_platform_counts: dict[str, Counter[str]] = {"android": Counter(), "ios": Counter()}
 
     for c in cases:
         scr = screens.get(c.screen_id) if c.screen_id else None
-        loc_cnt = locs_by_screen.get(c.screen_id, 0) if c.screen_id else 0
-        sc = scripts.get(c.case_id)
-        info = classify_case_eligibility(
-            db, c, screen=scr, screen_loc_count=loc_cnt, script=sc, platform=platform
-        )
-        cap = info["automation_capability"]
+        from app.services.universal_tc_rules import is_active_case
+        if not is_active_case(c):
+            for plat in ("android", "ios"):
+                per_platform_counts[plat]["Historical"] += 1
+            continue
+        platform_infos: dict[str, dict[str, Any]] = {}
+        for plat in ("android", "ios"):
+            loc_cnt = locs_by_screen[plat].get(c.screen_id, 0) if c.screen_id else 0
+            info = classify_case_eligibility(
+                db, c, screen=scr, screen_loc_count=loc_cnt, script=scripts.get((c.case_id, plat)), platform=plat
+            )
+            platform_infos[plat] = info
+            per_platform_counts[plat][info["platform_automation"][plat]["status"]] += 1
+        applicable_infos = [
+            (plat, info) for plat, info in platform_infos.items()
+            if info["platform_automation"][plat]["status"] != "Not Applicable"
+        ]
+        if not applicable_infos:
+            cap, desired_rd = "Not Applicable", "Not Applicable"
+        elif _is_genuinely_hardware_only(c, scr):
+            cap, desired_rd = "Manual-only", "Blocked"
+        elif applicable_infos and all(i["platform_automation"][plat]["status"] == "Manual Only" for plat, i in applicable_infos):
+            cap, desired_rd = "Manual-only", "Blocked"
+        elif applicable_infos and all(i["platform_automation"][plat]["status"] == "Automatable" for plat, i in applicable_infos):
+            cap = "Automatable"
+            desired_rd = "Execution Ready" if all(i["execution_readiness"] in {"Execution Ready", "Design Ready"} for _, i in applicable_infos) else "Pending Script"
+        else:
+            pending_locator = any(
+                info["platform_automation"][plat]["status"] == "Pending Locators"
+                for plat, info in applicable_infos
+            )
+            pending_recipe = any(
+                info["platform_automation"][plat]["status"] == "Pending Automation Recipe"
+                for plat, info in applicable_infos
+            )
+            cap, desired_rd = (
+                "Partially Automatable",
+                "Pending Locators" if pending_locator else ("Pending Automation Recipe" if pending_recipe else "Pending Script"),
+            )
+        representative = platform_infos.get(platform, platform_infos["android"])
         cap_counts[cap] += 1
-        ready_counts[info["execution_readiness"]] += 1
+        ready_counts[desired_rd] += 1
 
         # Clear stale false hardware scope on non-hardware screens (e.g. Onboarding Step 1 marketing text)
         if cap != "Manual-only" and (c.scope or "").lower().startswith("requires physical printer"):
@@ -259,22 +732,23 @@ def recalculate_project_eligibility(
 
         # Update automation_tag to reflect true capability (never downgrading approval_status!)
         desired_tag = (
-            "Manual"
-            if cap == "Manual-only"
-            else ("Partially Automatable" if cap == "Partially Automatable" else "Automatable")
+            "Manual Only" if cap == "Manual-only"
+            else ("Not Applicable" if cap == "Not Applicable"
+                  else ("Pending Locators" if desired_rd == "Pending Locators"
+                        else ("Pending Automation Recipe" if desired_rd == "Pending Automation Recipe"
+                              else ("Pending Locators" if cap == "Partially Automatable" else "Automatable"))))
         )
         if (c.automation_tag or "") != desired_tag:
             c.automation_tag = desired_tag
             updated_cases += 1
 
-        # Synchronize automation_readiness summary without touching approval_status
-        desired_rd = info["execution_readiness"]
-        if (c.automation_readiness or "").startswith("draft|hardware_blocked") and cap != "Manual-only":
-            c.automation_readiness = desired_rd
-            updated_cases += 1
-        elif c.automation_readiness != desired_rd and desired_rd in _READINESS_LABELS:
-            c.automation_readiness = desired_rd
+        # Scalar runtime readiness is deliberately preserved; per-platform eligibility is exposed separately.
 
+    db.commit()
+    # Eligibility metadata must not make an otherwise unchanged test objective look script-stale.
+    for case_id, updated_at in original_updated_at.items():
+        if updated_at is not None:
+            db.execute(update(TestCase).where(TestCase.id == case_id).values(updated_at=updated_at))
     db.commit()
     after_tags = Counter((c.automation_tag or "Unset") for c in cases)
     return {
@@ -288,6 +762,7 @@ def recalculate_project_eligibility(
         "after_tags": dict(after_tags),
         "by_capability": dict(cap_counts),
         "by_readiness": dict(ready_counts),
+        "by_platform": {plat: dict(counts) for plat, counts in per_platform_counts.items()},
     }
 
 

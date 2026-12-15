@@ -343,9 +343,17 @@ def test_approve_fills_gaps_and_auto_resolves_questions():
         ctx = build_nav_path_context(db, pid)
         assert ctx["entry"]["screen_id"] == ids["Screen/Onboarding"]
         path = resolve_launch_path(ctx, ids["Screen/Login"])
-        assert path is not None and len(path) == 1
-        action = _edge_action(ctx, path[0])
-        assert action["kind"] == "tap" and action["locator_key"] == "tid:onboarding_skip_btn" and action["figma_locator_found"]
+        # NAV-PATH prefers documented non-alternative edges; dashed Skip is retained but not shortest primary.
+        assert path is not None and len(path) >= 1
+        assert path[-1]["to_screen_id"] == ids["Screen/Login"]
+        skip = [
+            e
+            for e in ctx["adj"].get(ids["Screen/Onboarding"], [])
+            if e["to_screen_id"] == ids["Screen/Login"]
+        ]
+        assert skip, "Approved DFD Skip alternative Onboarding→Login must remain available"
+        skip_action = _edge_action(ctx, skip[0])
+        assert skip_action["kind"] == "tap" and skip_action["locator_key"] == "tid:onboarding_skip_btn" and skip_action["figma_locator_found"]
         swipe = [e for e in ctx["adj"].get(ids["Screen/Onboarding"], []) if e["to_screen_id"] == ids["State/Onboarding Page 2"]]
         assert swipe and _edge_action(ctx, swipe[0]) == {"kind": "swipe", "direction": "left"}
     again = client.post(f"/api/dfd/resolve-questions?project_id={pid}").json()
@@ -372,20 +380,51 @@ def test_raster_extraction_ai_unavailable_then_mocked_and_cached(monkeypatch):
     client = _client()
     vid = _upload(client, pid, "dfd.png", PNG_BYTES).json()["version"]["id"]
     plan = client.post(f"/api/dfd/versions/{vid}/analyse?project_id={pid}").json()
-    assert plan["requires_ai"] is True and plan["gemini"]["configured"] is False
+    assert plan["requires_ai"] is True
+    assert plan["ai"]["available"] is False
     res = client.post(f"/api/dfd/versions/{vid}/extract?project_id={pid}").json()
     assert res["status"] == "ai_unavailable"
-    calls = []
+    calls: list[str] = []
 
-    def fake(prompt, inline_file=None, temperature=0.1):
-        calls.append(inline_file[1] if inline_file else None)
-        return {"data": {"starting_point": "Login screen", "edges": [{"from": "Login screen", "to": "Home screen", "label": "Valid credentials"}]},
-                "model": "gemini-mock", "tokens_in": 120, "tokens_out": 30, "tokens_total": 150}
+    class _FakeCursor:
+        name = "cursor"
+        api_key = "test-key"
 
-    monkeypatch.setattr(settings, "gemini_api_key", "test-key")
-    monkeypatch.setattr(gemini_client, "generate_json", fake)
+        def configured(self) -> bool:
+            return True
+
+        def list_models(self):
+            return [{"id": "cursor-mock"}]
+
+        def generate(self, prompt, *, model=None, images=None):
+            from app.services.ai.providers import ProviderResult
+
+            mime = images[0][1] if images else None
+            calls.append(mime)
+            return ProviderResult(
+                provider="cursor",
+                model="cursor-mock",
+                data={
+                    "starting_point": "Login screen",
+                    "screens": ["Login screen", "Home screen"],
+                    "edges": [{"from": "Login screen", "to": "Home screen", "label": "Valid credentials"}],
+                    "notes": [],
+                },
+                tokens_in=120,
+                tokens_out=30,
+                tokens_total=150,
+                usage_reported=True,
+            )
+
+    from app.services.ai import service as ai_service
+
+    monkeypatch.setattr(ai_service, "provider_factory", lambda db: (_FakeCursor(), None, ["test-key"]))
+    monkeypatch.setattr(
+        "app.services.ai.config_store.module_availability",
+        lambda db, module: {"module": module, "available": True, "reason": "test"},
+    )
     res = client.post(f"/api/dfd/versions/{vid}/extract?project_id={pid}").json()
-    assert res["status"] == "extracted" and res["method"] == "gemini_vision" and res["ai_tokens"] == {"in": 120, "out": 30}
+    assert res["status"] == "extracted" and res["method"] == "cursor_vision" and res["ai_tokens"] == {"in": 120, "out": 30}
     assert calls == ["image/png"]
     vid2 = client.post(f"/api/dfd/upload?project_id={pid}", files={"file": ("same.png", PNG_BYTES)}, data={"document_name": "Copy", "auto_run": "false"}).json()["version"]["id"]
     res2 = client.post(f"/api/dfd/versions/{vid2}/extract?project_id={pid}").json()
@@ -418,17 +457,45 @@ def test_ai_suggestions_not_configured_then_mocked_batched_cached(monkeypatch):
     client = _client()
     r = client.post(f"/api/ai/suggestions/generate?project_id={pid}", json={"clarification_ids": [qid, qid2]}).json()
     assert r["status"] == "ai_not_configured" and r["created"] == 0
-    calls = []
+    calls: list[str] = []
 
-    def fake(prompt, inline_file=None, temperature=0.1):
-        calls.append(prompt)
-        return {"data": {"suggestions": [
-            {"id": qid, "answer": "Screen/Home", "reasoning": "Valid login leads home", "model_confidence": 0.9},
-            {"id": qid2, "answer": "INSUFFICIENT_EVIDENCE", "reasoning": "No evidence"}]},
-            "model": "gemini-mock", "tokens_in": 101, "tokens_out": 21, "tokens_total": 122}
+    class _FakeCursor:
+        name = "cursor"
+        api_key = "test-key"
 
-    monkeypatch.setattr(settings, "gemini_api_key", "test-key")
-    monkeypatch.setattr(gemini_client, "generate_json", fake)
+        def configured(self) -> bool:
+            return True
+
+        def list_models(self):
+            return [{"id": "cursor-mock"}]
+
+        def generate(self, prompt, *, model=None, images=None):
+            from app.services.ai.providers import ProviderResult
+
+            calls.append(prompt)
+            return ProviderResult(
+                provider="cursor",
+                model="cursor-mock",
+                data={
+                    "suggestions": [
+                        {"id": qid, "answer": "Screen/Home", "reasoning": "Valid login leads home", "model_confidence": 0.9},
+                        {"id": qid2, "answer": "INSUFFICIENT_EVIDENCE", "reasoning": "No evidence"},
+                    ]
+                },
+                tokens_in=101,
+                tokens_out=21,
+                tokens_total=122,
+                usage_reported=True,
+            )
+
+    from app.services.ai import service as ai_service
+
+    monkeypatch.setattr(ai_service, "provider_factory", lambda db: (_FakeCursor(), None, ["test-key"]))
+    # module_availability must see a configured Cursor key for generation to proceed
+    monkeypatch.setattr(
+        "app.services.ai.config_store.module_availability",
+        lambda db, module: {"module": module, "available": True, "reason": "test"},
+    )
     r = client.post(f"/api/ai/suggestions/generate?project_id={pid}", json={"clarification_ids": [qid, qid2]}).json()
     assert r["created"] == 2 and r["batches"] == 1 and len(calls) == 1
     assert (r["tokens_in"], r["tokens_out"]) == (101, 21)

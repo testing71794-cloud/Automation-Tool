@@ -56,6 +56,10 @@ export function SettingsPage() {
   const [msg, setMsg] = useState<string | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [workers, setWorkers] = useState<WorkerSummary[]>([])
+  const [iosAppiumUrl, setIosAppiumUrl] = useState('')
+  const [iosPreferredUdid, setIosPreferredUdid] = useState('')
+  const [iosSshUser, setIosSshUser] = useState('')
+  const [iosConfigBusy, setIosConfigBusy] = useState(false)
   const [figmaCfg, setFigmaCfg] = useState<FigmaConfig | null>(null)
   const [dbHealth, setDbHealth] = useState<Awaited<ReturnType<typeof api.databaseHealth>> | null>(null)
   const [deployGates, setDeployGates] = useState<Awaited<ReturnType<typeof api.deploymentGates>> | null>(null)
@@ -69,6 +73,17 @@ export function SettingsPage() {
     api.authRoles().then(setRoles).catch(() => setRoles([]))
     if (isAdmin) api.authUsers().then(setUsers).catch(() => setUsers([]))
     api.workers().then((r) => setWorkers(r.items)).catch(() => setWorkers([]))
+    if (isAdmin) {
+      api.iosExecutionConfig(project.id).then((cfg) => {
+        setIosAppiumUrl(cfg.global_appium_url || cfg.appium_url || '')
+        setIosPreferredUdid(cfg.preferred_device_udid || cfg.device_udid || '')
+        setIosSshUser(cfg.ssh_user || '')
+      }).catch(() => {
+        setIosAppiumUrl('')
+        setIosPreferredUdid('')
+        setIosSshUser('')
+      })
+    }
     api.figmaConfig().then(setFigmaCfg).catch(() => setFigmaCfg(null))
     api.databaseHealth().then(setDbHealth).catch(() => setDbHealth(null))
     api.deploymentGates().then(setDeployGates).catch(() => setDeployGates(null))
@@ -167,6 +182,33 @@ export function SettingsPage() {
       setMsg(`Password updated for ${u.email}.`)
     } catch (ex: unknown) {
       setErr(String((ex as Error).message || ex))
+    }
+  }
+
+  const onSaveIosExecutionConfig = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!project || !isAdmin) return
+    setErr(null)
+    setMsg(null)
+    setIosConfigBusy(true)
+    try {
+      // project_id is only for auth/context; Appium URL is stored portal-wide.
+      const cfg = await api.saveIosExecutionConfig(project.id, {
+        appium_url: iosAppiumUrl.trim(),
+        preferred_device_udid: iosPreferredUdid.trim() || undefined,
+        ssh_user: iosSshUser.trim(),
+        project_override: false,
+      })
+      setIosAppiumUrl(cfg.global_appium_url || cfg.appium_url)
+      setIosPreferredUdid(cfg.preferred_device_udid || cfg.device_udid || '')
+      setIosSshUser(cfg.ssh_user || '')
+      setMsg(
+        'Saved portal-wide remote Mac Appium URL. Select any connected iPhone on Automation Execution for each run.',
+      )
+    } catch (ex: unknown) {
+      setErr(String((ex as Error).message || ex))
+    } finally {
+      setIosConfigBusy(false)
     }
   }
 
@@ -385,45 +427,97 @@ export function SettingsPage() {
 
       {/* Devices & Workers Tab */}
       {tab === 'workers' && (
-        <SectionCard
-          title={`Registered Device Workers (${workers.length})`}
-          subtitle="Inbound worker registry and physical device reservations"
-          actions={
-            <Button size="sm" variant="secondary" asChild>
-              <Link to="/execution">Open Execution</Link>
-            </Button>
-          }
-        >
-          {workers.length === 0 ? (
-            <div className="text-xs text-muted py-4">
-              No external device workers registered. Local USB Android devices connect directly via ADB in Automation Execution.
-            </div>
-          ) : (
-            <div className="divide-y divide-border/70 text-sm">
-              {workers.map((w) => (
-                <div key={w.id} className="py-3 space-y-1.5">
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="font-semibold">{w.display_name}</span>
-                    <Badge className="bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
-                      {w.status}
-                    </Badge>
+        <div className="space-y-4">
+          {msg && <AlertBanner tone="success" message={msg} />}
+          {err && <AlertBanner tone="error" message={err} />}
+          {isAdmin && (
+            <SectionCard
+              title="Remote iOS Execution (Portal-wide)"
+              subtitle="One Mac Appium host for every project. On Automation Execution, select any connected iPhone from the live inventory — a fixed project UDID is not required."
+              actions={
+                <Button size="sm" variant="secondary" asChild>
+                  <Link to="/execution">Open Execution</Link>
+                </Button>
+              }
+            >
+              <form onSubmit={onSaveIosExecutionConfig} className="grid md:grid-cols-2 gap-3">
+                <div className="space-y-1 md:col-span-2">
+                  <label className="text-xs font-semibold text-muted">Remote Mac Appium URL</label>
+                  <Input
+                    value={iosAppiumUrl}
+                    onChange={(e) => setIosAppiumUrl(e.target.value)}
+                    placeholder="http://100.x.x.x:4723/wd/hub"
+                    disabled={iosConfigBusy}
+                    required
+                  />
+                  <div className="text-[11px] text-muted">
+                    Portal-wide Tailscale or LAN IP (not Windows localhost). Keep any path prefix such as <code>/wd/hub</code>. Applies to all projects.
                   </div>
-                  <div className="text-xs font-mono text-muted">{w.id}</div>
-                  {w.devices.length > 0 && (
-                    <ul className="text-xs text-muted pl-3 border-l-2 border-border space-y-0.5">
-                      {w.devices.map((d) => (
-                        <li key={d.udid}>
-                          {d.device_name || d.udid} ({d.platform}) — {d.status}
-                          {d.reserved_holder ? ` · held by ${d.reserved_holder}` : ''}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
                 </div>
-              ))}
-            </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-muted">Preferred iPhone UDID (optional)</label>
+                  <Input
+                    value={iosPreferredUdid}
+                    onChange={(e) => setIosPreferredUdid(e.target.value)}
+                    placeholder="Optional hint only — select connected devices on Execution"
+                    disabled={iosConfigBusy}
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-semibold text-muted">Mac SSH user (optional inventory)</label>
+                  <Input
+                    value={iosSshUser}
+                    onChange={(e) => setIosSshUser(e.target.value)}
+                    placeholder="e.g. pratima — key-based SSH, no password stored"
+                    disabled={iosConfigBusy}
+                  />
+                  <div className="text-[11px] text-muted">
+                    When set, the portal inventories UDIDs via <code>idevice_id -l</code> / <code>xcrun xctrace</code> on the Appium host.
+                  </div>
+                </div>
+                <div className="md:col-span-2 flex justify-end">
+                  <Button type="submit" disabled={iosConfigBusy || !iosAppiumUrl.trim()}>
+                    {iosConfigBusy ? 'Saving…' : 'Save Portal-wide Remote iOS Settings'}
+                  </Button>
+                </div>
+              </form>
+            </SectionCard>
           )}
-        </SectionCard>
+          <SectionCard
+            title={`Registered Device Workers (${workers.length})`}
+            subtitle="Inbound worker registry and physical device reservations"
+          >
+            {workers.length === 0 ? (
+              <div className="text-xs text-muted py-4">
+                No external device workers registered. Local Android devices connect through ADB; iOS sessions use the portal-wide Mac Appium host.
+              </div>
+            ) : (
+              <div className="divide-y divide-border/70 text-sm">
+                {workers.map((w) => (
+                  <div key={w.id} className="py-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="font-semibold">{w.display_name}</span>
+                      <Badge className="bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                        {w.status}
+                      </Badge>
+                    </div>
+                    <div className="text-xs font-mono text-muted">{w.id}</div>
+                    {w.devices.length > 0 && (
+                      <ul className="text-xs text-muted pl-3 border-l-2 border-border space-y-0.5">
+                        {w.devices.map((d) => (
+                          <li key={d.udid}>
+                            {d.device_name || d.udid} ({d.platform}) — {d.status}
+                            {d.reserved_holder ? ` · held by ${d.reserved_holder}` : ''}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </SectionCard>
+        </div>
       )}
 
       {/* Users & Permissions Tab */}

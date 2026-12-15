@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -95,7 +96,36 @@ EXTENDED_EXCEL_COLUMNS: tuple[str, ...] = MASTER_SPEC_EXCEL_COLUMNS + (
     "Lifecycle Status",
     "Platform Applicability",
     "Scenario ID",
+    "Scenario Type",
 )
+
+
+def test_case_scenario_type(tc: TestCase) -> str:
+    """Return the specific scenario family, falling back to the legacy test type."""
+    try:
+        payload = json.loads(tc.test_data or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    meta = payload.get("metadata") if isinstance(payload, dict) else {}
+    test_type = re.sub(r"[-\s]+", "_", str(tc.test_type or "").strip().lower())
+    # Preserve canonical legacy categories when old metadata only says "navigation".
+    if test_type in {"ui_verification", "positive", "negative", "field_validation", "transition"}:
+        return test_type
+    raw = (meta.get("scenario_type") or meta.get("category")) if isinstance(meta, dict) else None
+    raw = str(raw or test_type).strip().lower()
+    return re.sub(r"[-\s]+", "_", raw)
+
+
+def filter_test_case_query_by_scenario_type(db: Session, query: Select, scenario_type: str | None) -> Select:
+    """Portable scenario-family filtering for JSON text stored across SQLite/PostgreSQL."""
+    wanted = re.sub(r"[-\s]+", "_", str(scenario_type or "").strip().lower())
+    if not wanted:
+        return query
+    matching = [
+        tc.case_id for tc in db.scalars(query).all()
+        if test_case_scenario_type(tc) == wanted
+    ]
+    return query.where(TestCase.case_id.in_(matching or ["__no_scenario_type_match__"]))
 
 
 def test_case_to_excel_row(tc: TestCase, *, include_sequence: bool = False, screen: Screen | None = None) -> list[Any]:
@@ -155,7 +185,10 @@ def test_case_to_excel_row(tc: TestCase, *, include_sequence: bool = False, scre
                 plat = case_platform_export_label(tc, screen, parsed if isinstance(parsed, dict) else {})
             except (json.JSONDecodeError, TypeError):
                 pass
-        row.extend([seq_idx if seq_idx is not None else "", seq_src, readiness, lifecycle, plat, scen_id])
+        row.extend([
+            seq_idx if seq_idx is not None else "", seq_src, readiness, lifecycle, plat, scen_id,
+            test_case_scenario_type(tc),
+        ])
     return row
 
 
@@ -228,6 +261,7 @@ def write_test_cases_workbook(
     q: str | None = None,
     query: Select | None = None,
     automation_eligible: bool | None = None,
+    platform: str = "android",
     include_historical: bool = False,
 ) -> str:
     stmt = query if query is not None else select(TestCase).where(TestCase.project_id == project_id)
@@ -265,9 +299,12 @@ def write_test_cases_workbook(
             or needle in (tc.steps or "").lower()
         ]
     if automation_eligible is not None:
-        from app.services.script_generator import is_case_manual_only
+        from app.services.automation_eligibility import evaluate_platform_locator_eligibility
 
-        rows = [row for row in rows if (not is_case_manual_only(row)) == automation_eligible]
+        rows = [
+            row for row in rows
+            if (evaluate_platform_locator_eligibility(db, row, platform=platform).get("status") == "Automatable") == automation_eligible
+        ]
     if not include_historical and case_ids is None and not automation_readiness:
         from app.services.universal_tc_rules import is_active_case
 

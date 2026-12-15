@@ -197,8 +197,13 @@ def remap_project_test_case_locators(
         title_l = (tc.title or "").lower()
         steps_l = (tc.steps or "").lower()
 
-        if ttype_l in {"ui verification", "screen verification"} or "verify ui" in title_l:
-            new_keys = list(dict.fromkeys([*screen_canonical, *valid_existing]))
+        if (
+            ttype_l in {"ui verification", "screen verification"}
+            or "verify ui" in title_l
+            or "verify consolidated ui" in title_l
+        ):
+            # UI cases verify the target screen only — never drag in other-screen keys left from a bad remap.
+            new_keys = list(screen_canonical)
         elif valid_existing:
             new_keys = list(dict.fromkeys(valid_existing))
         elif s_locs:

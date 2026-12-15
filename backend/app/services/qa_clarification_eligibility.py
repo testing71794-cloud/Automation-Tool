@@ -45,8 +45,21 @@ def clarification_eligible_for_gap(
         entry = (ctx.get("entry") or {}).get("screen_id")
         target = gap.get("key", "").rsplit(":", 1)[-1]
         if entry is not None and str(target).isdigit():
+            tid = int(target)
             reach = set(gap.get("reachable_screen_ids") or [])
-            if int(target) not in reach and case is not None:
+            if tid in reach:
+                return False, "target_now_reachable"
+            from app.services.navigation_completeness import (
+                EVIDENCE_MODE_HYBRID,
+                EVIDENCE_MODE_SOURCE,
+                is_chrome_screen,
+            )
+
+            mode = ctx.get("evidence_mode") or ""
+            target_sc = screens.get(tid)
+            if mode in {EVIDENCE_MODE_SOURCE, EVIDENCE_MODE_HYBRID} and is_chrome_screen(target_sc):
+                return False, "source_chrome_present_after_launch"
+            if tid not in reach and case is not None:
                 screen = screens.get(case.screen_id)
                 app = evaluate_case_platform_applicability(case, screen, platform=plat)
                 if app["status"] == "not_applicable":
@@ -55,11 +68,24 @@ def clarification_eligible_for_gap(
 
 
 def reconcile_internal_mapping_clarifications(db: Session, project_id: int) -> int:
-    """Dismiss open internal mapping questions when canonical data now resolves them."""
-    from app.services.navigation_completeness import LAUNCH_SCREEN_QUESTION_KEY
+    """Dismiss open internal mapping questions when canonical/source data now resolves them."""
+    from app.services.navigation_completeness import (
+        EVIDENCE_MODE_DESIGN,
+        EVIDENCE_MODE_HYBRID,
+        EVIDENCE_MODE_SOURCE,
+        LAUNCH_SCREEN_QUESTION_KEY,
+        UNREACHABLE_QUESTION_PREFIX,
+        build_nav_path_context,
+        detect_project_evidence_mode,
+        is_chrome_screen,
+        resolve_launch_path,
+    )
     from app.services.test_case_canonical import resolve_screen_id_for_case
 
     dismissed = 0
+    mode = detect_project_evidence_mode(db, project_id)
+    ctx = build_nav_path_context(db, project_id)
+    entry = ctx.get("entry") or {}
     rows = list(
         db.scalars(
             select(QAClarification).where(
@@ -69,15 +95,54 @@ def reconcile_internal_mapping_clarifications(db: Session, project_id: int) -> i
         ).all()
     )
     for q in rows:
-        if q.question_key == LAUNCH_SCREEN_QUESTION_KEY and q.status == "approved":
+        key = q.question_key or ""
+        if key == LAUNCH_SCREEN_QUESTION_KEY:
+            if q.status == "approved":
+                continue
+            if entry.get("screen_id") is not None and entry.get("source") != "unresolved":
+                sid = int(entry["screen_id"])
+                sc = ctx["screens"].get(sid)
+                q.status = "dismissed"
+                q.answer = (
+                    q.answer
+                    or (
+                        f"(Auto-reconciled: launch screen resolved from {entry.get('source')} → "
+                        f"{(sc.name if sc else sid)}.)"
+                    )
+                )
+                dismissed += 1
             continue
-        if not (q.question_key or "").startswith("nav-path:target-screen:"):
+        if key.startswith(UNREACHABLE_QUESTION_PREFIX):
+            if q.status == "approved":
+                continue
+            # Source/hybrid chrome screens become reachable after launch without a dedicated edge.
+            try:
+                target_sid = int(key.rsplit(":", 1)[-1])
+            except ValueError:
+                continue
+            sc = ctx["screens"].get(target_sid)
+            path = resolve_launch_path(ctx, target_sid) if entry.get("screen_id") is not None else None
+            if path is not None or (
+                mode in {EVIDENCE_MODE_SOURCE, EVIDENCE_MODE_HYBRID} and is_chrome_screen(sc)
+            ):
+                q.status = "dismissed"
+                q.answer = q.answer or (
+                    "(Auto-reconciled: target screen is reachable from source-derived launch / chrome presence.)"
+                )
+                dismissed += 1
             continue
-        case_id = (q.question_key or "").split(":")[-1]
+        if not key.startswith("nav-path:target-screen:"):
+            continue
+        case_id = key.split(":")[-1]
         tc = db.scalar(select(TestCase).where(TestCase.project_id == project_id, TestCase.case_id == case_id))
         if tc and resolve_screen_id_for_case(db, project_id, tc) is not None:
             q.status = "dismissed"
-            q.answer = q.answer or "(Auto-reconciled: canonical screen mapping resolved from approved Figma data.)"
+            src_label = (
+                "approved design/Figma data"
+                if mode == EVIDENCE_MODE_DESIGN
+                else "canonical/source screen mapping"
+            )
+            q.answer = q.answer or f"(Auto-reconciled: screen mapping resolved from {src_label}.)"
             dismissed += 1
     if dismissed:
         db.flush()

@@ -182,7 +182,7 @@ def test_1_to_7_45_extracted_7_eligible_38_excluded_and_clean_nav_path(db):
     assert seq["elements_blocked_for_automation"] == 0
 
     # 4-7: Script generation uses SoftAssertionCollector ONLY for 7 eligible elements,
-    # NAV_PATH has 0 intermediate verify_screen steps, and readiness is DESIGN_READY
+    # NAV_PATH has 0 intermediate verify_screen steps, and figma_extract clears Ready for Execution.
     db.commit()
     script = generate_script_for_case(db, tc_ui, platform="android")
     code = Path(script.file_path).read_text(encoding="utf-8")
@@ -205,7 +205,7 @@ def test_1_to_7_45_extracted_7_eligible_38_excluded_and_clean_nav_path(db):
     path_steps = build_path_steps(nav_ctx, resolve_launch_path(nav_ctx, s_form.id), s_form.id)
     assert [s["kind"] for s in path_steps] == ["clean_state_init", "launch", "auto", "tap", "sync_target"]
     assert not any(s.get("kind") == "verify_screen" for s in path_steps)
-    assert compute_script_readiness(db, script) == ScriptReadinessStatus.DESIGN_READY
+    assert compute_script_readiness(db, script) == ScriptReadinessStatus.READY_FOR_EXECUTION
 
 
 def test_8_dedicated_transition_test_retains_its_assertions(db):

@@ -28,7 +28,9 @@ from app.services.devices import (
 from app.services.worker_registry import list_workers
 
 
-def _probe_appium_fast(url: str, timeout: float = 2.0) -> dict[str, Any]:
+def _probe_appium_fast(
+    url: str, timeout: float = 2.0, *, expected_driver: str = "UiAutomator2"
+) -> dict[str, Any]:
     """Read-only GET /status probe with short timeout. Never creates an Appium session."""
     base = (url or "").rstrip("/")
     if not base:
@@ -37,7 +39,7 @@ def _probe_appium_fast(url: str, timeout: float = 2.0) -> dict[str, Any]:
             "reachable": False,
             "detail": "Appium URL not configured",
             "version": None,
-            "driver": "UiAutomator2",
+            "driver": expected_driver,
             "ready": False,
         }
     status_url = f"{base}/status"
@@ -45,7 +47,7 @@ def _probe_appium_fast(url: str, timeout: float = 2.0) -> dict[str, Any]:
         req = urllib.request.Request(status_url, headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="ignore")
-            parsed = _parse_appium_detail(raw, resp.status == 200)
+            parsed = _parse_appium_detail(raw, resp.status == 200, expected_driver=expected_driver)
             return {
                 "url": base,
                 "reachable": resp.status == 200 and parsed["ready"],
@@ -63,7 +65,7 @@ def _probe_appium_fast(url: str, timeout: float = 2.0) -> dict[str, Any]:
             "detail": f"Appium unreachable at {base} ({reason}). Start Appium server on port 4723.",
             "readable_status": f"Offline ({base})",
             "version": None,
-            "driver": "UiAutomator2",
+            "driver": expected_driver,
             "ready": False,
         }
     except Exception as exc:
@@ -73,19 +75,21 @@ def _probe_appium_fast(url: str, timeout: float = 2.0) -> dict[str, Any]:
             "detail": f"Appium probe failed for {base}: {exc}",
             "readable_status": f"Offline ({base})",
             "version": None,
-            "driver": "UiAutomator2",
+            "driver": expected_driver,
             "ready": False,
         }
 
 
-def _parse_appium_detail(raw_detail: str | None, reachable: bool) -> dict[str, Any]:
+def _parse_appium_detail(
+    raw_detail: str | None, reachable: bool, *, expected_driver: str = "UiAutomator2"
+) -> dict[str, Any]:
     """Turn raw Appium /status JSON or text into clean human-readable status & driver info."""
     text = (raw_detail or "").strip()
     if not text:
         return {
             "summary": "Reachable" if reachable else "Unreachable",
             "version": None,
-            "driver": "UiAutomator2",
+            "driver": expected_driver,
             "ready": reachable,
         }
 
@@ -106,7 +110,7 @@ def _parse_appium_detail(raw_detail: str | None, reachable: bool) -> dict[str, A
         ready = bool(val.get("ready", reachable))
         msg = str(val.get("message") or ("Appium server ready" if ready else "Appium server not ready"))
         drivers = val.get("drivers") or {}
-        driver_str = "UiAutomator2"
+        driver_str = expected_driver
         if isinstance(drivers, dict) and drivers:
             names = []
             for k, info in drivers.items():
@@ -126,7 +130,7 @@ def _parse_appium_detail(raw_detail: str | None, reachable: bool) -> dict[str, A
     return {
         "summary": clean,
         "version": None,
-        "driver": "UiAutomator2",
+        "driver": expected_driver,
         "ready": reachable,
     }
 
@@ -143,7 +147,7 @@ def _device_action_hint(status: str | None) -> str | None:
 
 
 _CONN_CACHE_LOCK = threading.Lock()
-_CONN_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+_CONN_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 
 
 def invalidate_connectivity_cache() -> None:
@@ -157,6 +161,9 @@ def get_unified_connectivity(
     platform: str = "android",
     appium_url: str | None = None,
     app_package: str | None = None,
+    device_udid: str | None = None,
+    bundle_id: str | None = None,
+    project_id: int | None = None,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Single authoritative connectivity snapshot shared by Dashboard, Workflow, Execution & Settings.
@@ -166,24 +173,43 @@ def get_unified_connectivity(
     Appium execution slot owns the device.
     """
     plat = (platform or "android").strip().lower()
-    resolved_appium = appium_url or (
-        settings.default_appium_url if plat == "android" else settings.ios_appium_url
+    ios_config: dict[str, Any] = {}
+    if plat == "ios":
+        from app.services.remote_ios import get_ios_execution_config, resolve_ios_appium_url
+
+        # Portal-wide Mac Appium by default; optional per-project override still resolved here.
+        ios_config = get_ios_execution_config(db, project_id) or {}
+        resolved_appium = resolve_ios_appium_url(
+            db,
+            project_id=project_id,
+            explicit_url=appium_url,
+        )
+    else:
+        resolved_appium = (appium_url or "").strip() or settings.default_appium_url
+    cache_key = (
+        plat,
+        resolved_appium.rstrip("/"),
+        (app_package or "").strip(),
+        project_id,
+        device_udid or "",
+        bundle_id or "",
     )
-    cache_key = (plat, resolved_appium.rstrip("/"), (app_package or "").strip())
     if not force_refresh:
         with _CONN_CACHE_LOCK:
             cached = _CONN_CACHE.get(cache_key)
             if cached and (time.monotonic() - cached[0]) < 1.5:
                 return cached[1]
 
-    adb_ok = adb_available()
+    adb_ok = adb_available() if plat == "android" else False
     from app.services.adb_transport import probe_android_device_health_with_recovery
     from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER, resolve_adb_binary
 
-    adb_info = resolve_adb_binary()
+    adb_info = resolve_adb_binary() if plat == "android" else {"adb_path": None, "has_conflict": False}
     adb_bin = adb_info.get("adb_path")
     adb_detail = "adb not found on PATH — install Android Platform Tools and add adb to PATH."
-    if adb_ok or adb_bin:
+    if plat != "android":
+        adb_detail = "Not applicable for iOS — XCUITest and WebDriverAgent run on the remote Mac host."
+    elif adb_ok or adb_bin:
         try:
             ver = _devices_run([adb_bin or "adb", "version"])
             first_line = (ver.stdout or "").splitlines()[0].strip() if ver.stdout else ""
@@ -196,6 +222,7 @@ def get_unified_connectivity(
     android_payload: list[dict[str, Any]] = []
     ios_payload: list[dict[str, Any]] = []
     ios_host_ready = False
+    configured_udid: str | None = None
     ios_message = "Switch platform to iOS to probe macOS Appium / Xcode host."
 
     if plat == "android":
@@ -247,34 +274,50 @@ def get_unified_connectivity(
         active_rows = android_payload
         active_appium = android_appium
     else:
-        ios_rows = list_ios_devices_via_host(appium_url=resolved_appium)
-        ios_host_ready = bool(ios_rows)
-        ios_payload = [
-            {
-                "udid": d.udid,
-                "name": d.name or d.udid,
-                "model": d.name or d.udid,
-                "platform": d.platform or "ios",
-                "os_version": d.os_version or "Unknown",
-                "status": d.status,
-                "is_emulator": False,
-                "app_installed": d.app_installed,
-                "execution_mode": "ios_host",
-                "action_hint": _device_action_hint(d.status),
-            }
-            for d in ios_rows
-            if d.status != "host_ready"
-        ]
-        ios_appium = _probe_appium_fast(resolved_appium, timeout=2.0)
-        android_appium = _probe_appium_fast(settings.default_appium_url, timeout=1.5)
-        if ios_host_ready and not ios_payload:
-            ios_message = "iOS Appium host reachable; connect an iOS device or simulator on macOS host."
-        elif ios_payload:
-            ios_message = f"{len(ios_payload)} iOS device(s) reported from host."
+        from app.services.remote_ios import ios_device_inventory
+
+        preferred_udid = device_udid or ios_config.get("preferred_device_udid") or ios_config.get("device_udid")
+        # Tailscale/LAN Mac hosts can be slower than local Appium; keep probe read-only.
+        ios_appium = _probe_appium_fast(resolved_appium, timeout=4.0, expected_driver="XCUITest")
+        ios_host_ready = bool(ios_appium.get("reachable"))
+        ios_payload = ios_device_inventory(
+            db,
+            appium_url=resolved_appium,
+            configured_udid=preferred_udid,
+            bundle_id=bundle_id,
+        )
+        for row in ios_payload:
+            row["action_hint"] = row.get("action_hint") or _device_action_hint(row.get("status"))
+        android_appium = {
+            "url": settings.default_appium_url.rstrip("/"),
+            "reachable": False,
+            "detail": "Not probed while iOS platform is selected",
+            "readable_status": "Not probed (iOS active)",
+            "version": None,
+            "driver": "UiAutomator2",
+            "ready": False,
+        }
+        connected_ios = [d for d in ios_payload if d.get("status") == "connected"]
+        if ios_host_ready and connected_ios:
+            ios_message = (
+                f"{len(connected_ios)} connected iPhone(s) reported from the Mac host — "
+                "select any in Execution; XCUITest/WDA session verifies the device."
+            )
+        elif ios_host_ready and ios_payload:
+            ios_message = (
+                "Remote Mac Appium is reachable; no live connected inventory yet. "
+                "Select a device when connected, or enable SSH inventory in Settings."
+            )
+        elif ios_host_ready:
+            ios_message = (
+                "Remote Mac Appium is reachable; connect a trusted iPhone to the Mac "
+                "(or enable SSH / worker inventory) then refresh devices."
+            )
         else:
-            ios_message = "iOS host unavailable from this portal machine (requires macOS Appium + Xcode)."
+            ios_message = "Remote Mac Appium host is unavailable. Check the portal-wide Appium URL and Mac Appium/Xcode service."
         active_rows = ios_payload
         active_appium = ios_appium
+        configured_udid = preferred_udid
 
     connected_devices = [d for d in active_rows if d["status"] == "connected"]
     unauthorized_devices = [d for d in active_rows if d["status"] == "unauthorized"]
@@ -300,7 +343,7 @@ def get_unified_connectivity(
     local_ready = (
         (adb_ok and appium_reachable and bool(connected_devices))
         if plat == "android"
-        else (ios_host_ready and appium_reachable and bool(connected_devices))
+        else (ios_host_ready and appium_reachable and (bool(connected_devices) or bool(configured_udid)))
     )
     workers_online = sum(1 for w in workers if w.get("status") in ("online", "busy"))
 
@@ -308,10 +351,22 @@ def get_unified_connectivity(
     diagnostics: list[str] = []
     if plat == "android" and not adb_ok:
         diagnostics.append("ADB executable not found on PATH. Install Android Platform Tools.")
-    if not appium_reachable:
+    if plat == "ios" and not connected_devices and not (device_udid or (ios_config or {}).get("preferred_device_udid") or (ios_config or {}).get("device_udid")):
         diagnostics.append(
-            f"Appium server is not reachable at {resolved_appium}. Start Appium (`appium --port 4723`)."
+            "No connected iPhone in inventory. Connect a trusted iPhone to the Mac Appium host, "
+            "then select it on Automation Execution (portal-wide Appium URL is set in Settings → Devices & Workers)."
         )
+    if not appium_reachable:
+        if plat == "ios":
+            diagnostics.append(
+                f"Remote Mac Appium is not reachable at {resolved_appium}. "
+                "Confirm the Mac is online on Tailscale/VPN, start Appium listening on that host "
+                "(preserve any path such as /wd/hub), and ensure the iPhone is trusted/connected to the Mac."
+            )
+        else:
+            diagnostics.append(
+                f"Appium server is not reachable at {resolved_appium}. Start Appium (`appium --port 4723`)."
+            )
     if unauthorized_devices:
         diagnostics.append(
             f"{len(unauthorized_devices)} device(s) unauthorized ({', '.join(d['udid'] for d in unauthorized_devices)}): accept the USB debugging prompt on the phone."
@@ -325,15 +380,19 @@ def get_unified_connectivity(
 
     summary_text = (
         f"Local USB execution ready ({len(physical_connected)} physical device(s) connected)"
-        if physical_connected and local_ready
+        if plat == "android" and physical_connected and local_ready
         else (
-            f"Device(s) connected ({len(connected_devices)}); "
-            + ("execution ready" if local_ready else "Appium/host not ready")
-            if connected_devices
+            (
+                f"Remote Mac Appium reachable; {len(connected_devices)} connected iPhone(s) — select any for the run."
+                if connected_devices
+                else "Remote Mac Appium reachable; select a connected iPhone when inventory reports one — verify XCUITest/WDA session."
+            )
+            if plat == "ios" and local_ready
             else (
-                diagnostics[0]
-                if diagnostics
-                else "Local execution supported — connect a USB device or register a remote worker"
+                f"Device(s) connected ({len(connected_devices)}); "
+                + ("execution ready" if local_ready else "Appium/host not ready")
+                if connected_devices
+                else (diagnostics[0] if diagnostics else "Local execution supported — connect a device or register a remote worker")
             )
         )
     )
@@ -346,6 +405,8 @@ def get_unified_connectivity(
         runtime_health_state = "ADB Unavailable"
     elif not appium_reachable:
         runtime_health_state = "Appium Unavailable"
+    elif plat == "ios" and local_ready and not connected_devices:
+        runtime_health_state = "Device Configured — Session Not Verified"
     elif unauthorized_devices and not connected_devices:
         runtime_health_state = "Unauthorized"
     elif not connected_devices:
@@ -371,7 +432,8 @@ def get_unified_connectivity(
         "preflight_ready": bool(local_ready and (plat != "android" or not primary_health or primary_health.get("ok", True))),
         "active_slots": active_slots,
         "adb": {
-            "available": bool(adb_ok or adb_bin),
+            "available": bool(adb_ok or adb_bin) if plat == "android" else False,
+            "not_applicable": plat == "ios",
             "path": adb_bin,
             "has_conflict": bool(adb_info.get("has_conflict")),
             "warning": adb_info.get("warning"),
@@ -387,6 +449,8 @@ def get_unified_connectivity(
             "connected_count": len([d for d in ios_payload if d["status"] == "connected"]),
             "devices": ios_payload,
             "message": ios_message,
+            "configured_device_udid": (ios_config or {}).get("device_udid") if plat == "ios" else None,
+            "session_verified": False,
         },
         "appium": {
             "android": android_appium,

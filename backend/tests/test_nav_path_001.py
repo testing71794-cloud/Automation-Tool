@@ -339,7 +339,7 @@ def test_approval_script_and_execution_gates() -> None:
         ast.parse(code)
         assert "run_navigation_path(driver, NAV_PATH)" in code and "tid:signup_later_btn" in code
         assert json.loads(s_ok.semantic_json)["nav_path"]["status"] == STATUS_COMPLETE
-        assert compute_script_readiness(db, s_ok) == ScriptReadinessStatus.DESIGN_READY  # Design-ready, never Runtime Verified without device
+        assert compute_script_readiness(db, s_ok) == ScriptReadinessStatus.READY_FOR_EXECUTION  # Ready without prior device run; Runtime Verified still requires pass
 
         s_blk = generate_script_for_case(db, cases["NP-SWIPE"])
         sem = json.loads(s_blk.semantic_json)

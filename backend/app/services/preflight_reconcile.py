@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 
 from app.config import settings
-from app.schemas import HealthCheckItem, PreflightResult
+from app.schemas import DeviceInfo, HealthCheckItem, PreflightResult
 
 _SEMVER_RE = re.compile(r"\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b")
 
@@ -36,6 +36,8 @@ _MANDATORY_CHECKS = {
     "UiAutomator2 driver",
     "Appium session slot",
     "iOS Appium host",
+    "iOS configured device",
+    "iOS selected device",
     "Locator readiness",
     "Selected tests",
 }
@@ -110,6 +112,7 @@ def reconcile_preflight_result(
     device_udid: str | None = None,
     app_package: str | None = None,
     app_activity: str | None = None,
+    configured_device_udid: str | None = None,
 ) -> PreflightResult:
     """Reconcile Appium/driver checks, ADB binary pinning, and deep device health without modifying devices.py."""
     from app.services.appium_session_manager import (
@@ -135,6 +138,31 @@ def reconcile_preflight_result(
     appium_reconciled_ok = False
 
     for chk in pf.checks:
+        if platform == "ios" and chk.name in {
+            "ADB",
+            "ADB bridge",
+            "Android device",
+            "Selected Android UDID",
+            "Device health & lockscreen",
+            "Application installed",
+            "UiAutomator2 driver",
+        }:
+            continue
+        if platform == "ios" and chk.name == "Appium":
+            updated_checks.append(
+                HealthCheckItem(
+                    name="Appium",
+                    ok=server_ok,
+                    detail=(
+                        f"Remote Appium {server_version} reachable at {url}"
+                        if server_ok and server_version
+                        else (f"Remote Appium reachable at {url}" if server_ok else f"Remote Appium unavailable at {url}")
+                    ),
+                    remediation=None if server_ok else "Check the configured remote Mac Appium URL and server status.",
+                )
+            )
+            appium_reconciled_ok = server_ok
+            continue
         if chk.name == "Appium" and not chk.ok:
             m = _SEMVER_RE.search(chk.detail or "")
             cli_ver = m.group(1) if m else None
@@ -190,6 +218,8 @@ def reconcile_preflight_result(
 
     # Android deep runtime health: ADB resolution, device responsiveness/lockscreen, and slot ownership
     reconciled_devices = list(pf.devices)
+    if platform == "ios":
+        reconciled_devices = [d for d in reconciled_devices if d.udid != "configured-host"]
     if platform == "android":
         from app.services.adb_transport import (
             ADB_COMMAND_LOCK,
@@ -314,6 +344,40 @@ def reconcile_preflight_result(
                     ok=slot_ok,
                     detail=slot_detail,
                     remediation=None if slot_ok else "Wait for the active run to finish or stop/clean the conflicting session first.",
+                )
+            )
+
+    if platform == "ios":
+        # Drop legacy "must match configured project UDID" check if present.
+        updated_checks = [c for c in updated_checks if c.name != "iOS configured device"]
+        target = (device_udid or "").strip()
+        preferred = (configured_device_udid or "").strip()
+        target_ok = bool(target)
+        hint = f" (preferred was {preferred})" if preferred and preferred != target else ""
+        updated_checks.append(
+            HealthCheckItem(
+                name="iOS selected device",
+                ok=target_ok,
+                detail=(
+                    f"Selected iPhone UDID: {target}{hint} (session verification still required)"
+                    if target_ok
+                    else "No iPhone selected — choose a connected device in Automation Execution"
+                ),
+                remediation=None if target_ok else "Select any connected iPhone from the Execution device list.",
+            )
+        )
+        if target_ok and not any(d.udid == target for d in reconciled_devices):
+            reconciled_devices.append(
+                DeviceInfo(
+                    platform="ios",
+                    udid=target,
+                    name="Selected iPhone (session verification pending)",
+                    status="selected",
+                    details={
+                        "device_state": "selected_not_verified",
+                        "session_verified": False,
+                        "preferred_udid": preferred or None,
+                    },
                 )
             )
 

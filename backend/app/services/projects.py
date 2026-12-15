@@ -211,47 +211,28 @@ def project_counts(db: Session, project_id: int) -> dict[str, int]:
         )
         or 0
     )
-    approved_cases = (
-        db.scalar(
-            select(func.count())
-            .select_from(TestCase)
-            .where(TestCase.project_id == project_id, TestCase.approval_status == "approved")
-        )
-        or 0
+    from app.services.universal_tc_rules import is_active_case
+
+    all_cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
+    active_cases = [tc for tc in all_cases if is_active_case(tc)]
+    active_ids = {tc.case_id for tc in active_cases}
+    superseded_cases = len(all_cases) - len(active_cases)
+    approved_cases = sum(1 for tc in active_cases if (tc.approval_status or "").strip().lower() == "approved")
+    all_script_rows = list(
+        db.scalars(select(GeneratedScript).where(GeneratedScript.project_id == project_id)).all()
     )
-    cases_with_scripts = (
-        db.scalar(
-            select(func.count(func.distinct(GeneratedScript.case_id))).where(
-                GeneratedScript.project_id == project_id
-            )
-        )
-        or 0
-    )
-    android_scripts = (
-        db.scalar(
-            select(func.count(func.distinct(GeneratedScript.case_id))).where(
-                GeneratedScript.project_id == project_id,
-                GeneratedScript.platform == "android",
-            )
-        )
-        or 0
-    )
-    ios_scripts = (
-        db.scalar(
-            select(func.count(func.distinct(GeneratedScript.case_id))).where(
-                GeneratedScript.project_id == project_id,
-                GeneratedScript.platform == "ios",
-            )
-        )
-        or 0
-    )
-    total_script_files = count(GeneratedScript)
+    active_script_rows = [s for s in all_script_rows if s.case_id in active_ids]
+    cases_with_scripts = len({s.case_id for s in active_script_rows})
+    android_scripts = len({s.case_id for s in active_script_rows if s.platform == "android"})
+    ios_scripts = len({s.case_id for s in active_script_rows if s.platform == "ios"})
+    total_script_files = len(active_script_rows)
 
     return {
         "screens": count(Screen),
         "elements": count(Element),
         "nav_flows": count(NavFlow),
-        "test_cases": count(TestCase),
+        "test_cases": len(active_cases),
+        "superseded_cases": int(superseded_cases),
         "approved_cases": int(approved_cases),
         "element_checks": count(ElementCheck),
         "requirements": count(RequirementMapping),

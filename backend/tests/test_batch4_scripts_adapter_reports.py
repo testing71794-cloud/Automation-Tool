@@ -204,7 +204,9 @@ def test_semantic_script_generation_and_blocked_detection(monkeypatch) -> None:
         helpers = module["run_navigation_path"].__globals__
         driver = Mock(capabilities={"platformName": "Android", "appPackage": "com.example.test"})
         visible_element = Mock()
+        driver.find_elements = Mock(return_value=[])
         monkeypatch.setitem(helpers, "wait_visible", Mock(return_value=visible_element))
+        monkeypatch.setitem(helpers, "wait_gone", Mock(return_value=True))
         monkeypatch.setenv("MAP_PRE_SESSION_CLEAN_STATE", "1")
         # Use a real driver attribute so the generated helper can verify reset-state consumption.
         driver._map_pre_clean_consumed = False

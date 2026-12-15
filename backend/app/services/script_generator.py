@@ -660,6 +660,19 @@ def _element_checks_for_case(db: Session, project_id: int, case_id: str) -> list
 
 
 def _script_kind(test_case: TestCase) -> str:
+    try:
+        payload = json.loads(test_case.test_data or "{}")
+        metadata = payload.get("metadata") if isinstance(payload, dict) else {}
+        scenario_type = str((metadata or {}).get("scenario_type") or "").strip().lower()
+    except (TypeError, json.JSONDecodeError):
+        scenario_type = ""
+    scenario_kinds = {
+        "negative": "negative", "error_handling": "negative", "boundary": "boundary",
+        "edge": "boundary", "permission": "permission", "recovery": "recovery",
+        "hardware": "hardware",
+    }
+    if scenario_type in scenario_kinds:
+        return scenario_kinds[scenario_type]
     t = (test_case.test_type or "").lower()
     if test_case.is_e2e_flow or "end-to-end" in t:
         return "e2e"
@@ -1028,6 +1041,7 @@ def _compile_semantic_script(
     editable_approval: dict[str, Any] | None = None,
     flow_src_by_id: dict[int, int] | None = None,
     approved_validation_rows: list[QAClarification] | None = None,
+    screen_id_by_code: dict[str, int] | None = None,
     platform: str = "android",
 ) -> tuple[str, dict[str, Any]]:
     """Compile a test case into real executable Appium Python code + structured semantic audit."""
@@ -1142,15 +1156,22 @@ def _compile_semantic_script(
                 ]
                 if verified_anchors:
                     st["anchors"] = verified_anchors[:3]
-                elif st.get("kind") == "verify_screen":
-                    blocked_reasons.append(f"NAV-PATH-001: no Figma anchor locator to verify '{st.get('screen_name')}'")
+                # Intermediate navigation screens are synchronized by approved actions and
+                # minimum waits. Missing optional anchors do not block the case objective.
             if st.get("requires_test_data"):
                 blocked_reasons.append(f"NAV-PATH-001: path step needs QA-provided test data ({st.get('condition')})")
             if st.get("kind") == "condition_prerequisite":
                 cond_lbl = st.get("condition") or st.get("trigger_name") or "uncontrolled condition"
-                blocked_reasons.append(
-                    f"NAV-PATH-001: Uncontrolled prerequisite condition '{cond_lbl}' requires approved fixture or fault injection"
-                )
+                fixture_ref = str(st.get("fixture_ref") or "").strip()
+                if fixture_ref:
+                    blocked_reasons.append(
+                        f"NAV-PATH-001: Controlled failure fixture '{fixture_ref}' required for '{cond_lbl}' "
+                        f"(approved QA); unavailable — retain as blocked missing fixture"
+                    )
+                else:
+                    blocked_reasons.append(
+                        f"NAV-PATH-001: Uncontrolled prerequisite condition '{cond_lbl}' requires approved fixture or fault injection"
+                    )
             if st.get("kind") == "tap" and not st.get("figma_locator_found"):
                 trig_label = st.get("trigger_name") or st.get("locator_key") or "navigation control"
                 trig_type = str(st.get("trigger_type") or "")
@@ -1645,6 +1666,10 @@ def _compile_semantic_script(
         if not isinstance(asrt, dict):
             continue
         askind = str(asrt.get("kind") or "").strip().lower()
+        if askind == "keyboard_visible":
+            body_lines.append("    assert_keyboard_shown(driver)")
+            assertion_count += 1
+            continue
         if askind == "visual_check":
             vkey = str(asrt.get("locator_key") or asrt.get("element_key") or "").strip()
             vloc = _resolve_locator(by_key, vkey)
@@ -1657,22 +1682,47 @@ def _compile_semantic_script(
                 # Non-locator decorative/visual Figma layer: document without blocking automated assertions
                 body_lines.append(f"    # Visual-only Figma check (no Automation ID): {vkey or 'element'}")
             continue
+        if askind == "handle_os_permission_popup":
+            body_lines.append(
+                f"    handle_os_permission_dialog_if_present(driver, timeout_s=4.0, label={str(asrt.get('before_screen') or 'post_submit')!r})"
+            )
+            assertion_count += 1
+            continue
         if askind == "screen_visible":
             screen_code = asrt.get("screen_code")
-            destination_id = transition_destinations.get(screen_code)
+            code_map = screen_id_by_code or {}
+            base_code = str(screen_code or "").split("__")[0]
+            destination_id = (
+                transition_destinations.get(screen_code)
+                or code_map.get(str(screen_code or ""))
+                or (code_map.get(base_code) if base_code else None)
+            )
             if destination_id is None and assertion_count > 0:
                 # Target screen identity is already verified by run_navigation_path + element assertions
                 continue
-            anchors = _anchors_for_screen_locs(
-                screen_locs_map.get(destination_id, []) if destination_id is not None else (own_screen_locs or locators)
+            dest_locs = screen_locs_map.get(destination_id, []) if destination_id is not None else (own_screen_locs or locators)
+            anchors = _anchors_for_screen_locs(dest_locs)
+            is_home_dest = (
+                bool(asrt.get("handle_os_permissions"))
+                or bool((structured.get("metadata") or {}).get("permission_handling_required"))
+                or str(screen_code or "").upper().startswith("CR_01")
+                or any(str(getattr(l, "value", "") or getattr(l, "element_key", "")).startswith("home_") for l in dest_locs)
             )
             if anchors:
+                if is_home_dest and destination_id is not None and destination_id != case.screen_id:
+                    body_lines.append(
+                        f"    handle_os_permission_dialog_if_present(driver, timeout_s=4.0, label={str(screen_code or case.case_id)!r})"
+                    )
                 body_lines.append(
                     f"    assert_screen_loaded(driver, {anchors!r}, label={str(asrt.get('screen_code') or case.scenario or case.case_id)!r})"
                 )
                 assertion_count += 1
             else:
-                missing_locators.append(str(asrt.get("screen_code") or "screen_anchor"))
+                # Screen codes are not Automation IDs. Arrival is covered by NAV-PATH sync_target
+                # when anchors are absent; do not invent Pending Dev ID from the screen_code token.
+                unsupported_steps.append(
+                    f"optional informational: no approved screen-anchor locators for {screen_code or 'target screen'}"
+                )
             continue
         if askind in {"no_unintended_navigation", "stays_on_screen", "no_crash_or_unexpected_nav"}:
             anchors = [(l.strategy, l.value, l.element_key) for l in (own_screen_locs or locators)[:3]]
@@ -1945,6 +1995,25 @@ def _compile_semantic_script(
                 f"    assert_visible(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
             )
             assertion_count += 1
+        elif askind == "focused":
+            body_lines.append(
+                f"    assert_focused(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
+            )
+            assertion_count += 1
+        elif askind == "password_masked":
+            body_lines.append(
+                f"    assert_password_masked(driver, {loc.strategy!r}, {loc.value!r}, expected={bool(asrt.get('expected'))!r}, label={loc.element_key!r})"
+            )
+            assertion_count += 1
+        elif askind in {"visible_and_disabled", "disabled", "disabled_control"}:
+            if askind == "visible_and_disabled":
+                body_lines.append(
+                    f"    assert_visible(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
+                )
+            body_lines.append(
+                f"    assert_disabled(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
+            )
+            assertion_count += 1
         elif askind == "visible_and_enabled":
             body_lines.append(
                 f"    assert_visible(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
@@ -2067,8 +2136,24 @@ def _compile_semantic_script(
 
     if not locators and action_count == 0 and assertion_count == 0 and not nav_path:
         blocked_reasons.append("No repository locators available for this case")
-    if unsupported_steps:
-        blocked_reasons.append(f"{len(unsupported_steps)} unsupported/manual step(s): {unsupported_steps[0]}")
+    # Optional notes must not block independently supported executable assertions.
+    blocking_unsupported = [
+        step for step in unsupported_steps
+        if not re.search(r"\boptional\b|\bvisual-only\b|\binformational\b", str(step), re.I)
+    ]
+    if blocking_unsupported:
+        blocked_reasons.append(f"{len(blocking_unsupported)} unsupported/manual step(s): {blocking_unsupported[0]}")
+    if missing_locators:
+        # Native keyboard visibility is driver-level and must never require a fabricated locator key.
+        # Optional/runtime/status-chrome keys are informational (UI-LOC-001) — never hard blockers.
+        from app.services.automation_eligibility import _key_is_non_mandatory_locator_gap
+
+        missing_locators = [
+            m for m in missing_locators
+            if "keyboard_visible" not in str(m).casefold()
+            and "native keyboard" not in str(m).casefold()
+            and not _key_is_non_mandatory_locator_gap(m)
+        ]
     if missing_locators:
         blocked_reasons.append(f"Required Automation ID missing or unresolved: {', '.join(missing_locators)}")
 
@@ -2088,7 +2173,12 @@ def _compile_semantic_script(
         blocked_reasons.append(
             "No automated UI verification coverage is available (0 applicable elements with valid Figma or approved developer-provided locators)"
         )
-    elif kind in {"functional", "negative", "boundary"} and assertion_count == 0 and not real_blockers:
+    elif (
+        kind in {"functional", "negative", "boundary"}
+        and assertion_count == 0
+        and not real_blockers
+        and not nav_path
+    ):
         blocked_reasons.append(
             "No executable functional/outcome assertions could be compiled from steps (missing approved oracle or assertion locator)"
         )
@@ -2104,9 +2194,12 @@ def _compile_semantic_script(
         "    SoftAssertionCollector,\n"
         "    assert_disabled,\n"
         "    assert_enabled,\n"
+        "    assert_focused,\n"
         "    assert_input_placeholder,\n"
+        "    assert_keyboard_shown,\n"
         "    assert_no_unintended_navigation,\n"
         "    assert_not_visible,\n"
+        "    assert_password_masked,\n"
         "    assert_screen_loaded,\n"
         "    assert_text_contains,\n"
         "    assert_text_equals,\n"
@@ -2114,6 +2207,7 @@ def _compile_semantic_script(
         "    assert_visible,\n"
         "    configure_android_locator_settings,\n"
         "    enter_text,\n"
+        "    handle_os_permission_dialog_if_present,\n"
         "    hide_keyboard,\n"
         "    launch_app,\n"
         "    press_back,\n"
@@ -2564,6 +2658,7 @@ def generate_script_for_case(
         screen_locs_by_id = cache["screen_locs_by_id"]
         flow_src_by_id = cache["flow_src_by_id"]
         approved_validation_rows = cache["approved_validation_rows"]
+        screen_id_by_code = cache.get("screen_id_by_code") or {}
         screen_elements = list(cache["elements_by_screen"].get(case.screen_id) or []) if case.screen_id is not None else []
         editable_cache = cache.setdefault("editable_cache", {})
         if case.screen_id not in editable_cache:
@@ -2599,6 +2694,12 @@ def generate_script_for_case(
             Element.screen_removed.is_not(True),
         ).order_by(Element.id)))
         editable_approval = _approved_editable_fields(db, case, platform)
+        screen_id_by_code: dict[str, int] = {}
+        for sc in db.scalars(select(Screen).where(Screen.project_id == project.id)).all():
+            if sc.screen_code:
+                screen_id_by_code[sc.screen_code] = sc.id
+                base = sc.screen_code.split("__")[0]
+                screen_id_by_code.setdefault(base, sc.id)
 
     content, semantic = _compile_semantic_script(
         case,
@@ -2613,6 +2714,7 @@ def generate_script_for_case(
         screen_elements=screen_elements,
         flow_src_by_id=flow_src_by_id,
         approved_validation_rows=approved_validation_rows,
+        screen_id_by_code=screen_id_by_code,
         platform=platform,
     )
     valid, message = _validate_syntax(content)
@@ -2632,6 +2734,11 @@ def generate_script_for_case(
     for dup in existing_rows[1:]:
         db.delete(dup)
     content_hash = _hash_text(content)
+    semantic = dict(semantic or {})
+    semantic["outdated"] = False
+    semantic["case_content_sig"] = _hash_text(
+        f"{case.title or ''}|{case.steps or ''}|{case.expected_result or ''}|{case.test_data or ''}"
+    )
     semantic_str = json.dumps(semantic, ensure_ascii=False)
     if existing:
         existing.script_kind = kind
@@ -2686,6 +2793,238 @@ def is_case_manual_only(case: TestCase) -> bool:
     return False
 
 
+def _case_content_sig(case: TestCase) -> str:
+    return _hash_text(
+        f"{case.title or ''}|{case.steps or ''}|{case.expected_result or ''}|{case.test_data or ''}"
+    )
+
+
+def mark_scripts_outdated(
+    db: Session,
+    project_id: int,
+    case_ids: list[str] | set[str],
+    *,
+    reason: str = "outdated:case_revised",
+) -> int:
+    """Flag existing GeneratedScript rows outdated without deleting historical script files."""
+    cids = {str(c).strip() for c in case_ids if str(c).strip()}
+    if not cids:
+        return 0
+    rows = list(
+        db.scalars(
+            select(GeneratedScript).where(
+                GeneratedScript.project_id == project_id,
+                GeneratedScript.case_id.in_(cids),
+            )
+        ).all()
+    )
+    marked = 0
+    for sc in rows:
+        sem = _script_metadata(sc)
+        if sem.get("outdated") is True and (sc.syntax_message or "").startswith("outdated:"):
+            continue
+        sem["outdated"] = True
+        sem["outdated_reason"] = reason
+        sc.semantic_json = json.dumps(sem, ensure_ascii=False)
+        sc.syntax_message = reason
+        marked += 1
+    if marked:
+        db.flush()
+    return marked
+
+
+def reconcile_project_scripts_and_manifests(
+    db: Session,
+    project_id: int,
+    *,
+    platforms: tuple[str, ...] = ("android", "ios"),
+    register_disk_active: bool = True,
+) -> dict[str, Any]:
+    """Reconcile GeneratedScript DB rows, TestCase.has_script flags, and platform case_manifest.json.
+
+    - Strictly separates Android and iOS.
+    - Never activates superseded cases and never deletes historical `.py` artifacts on disk.
+    - Marks modified/superseded scripts outdated without wiping revision history.
+    """
+    from datetime import datetime, timezone
+
+    from app.services.portal_platform import evaluate_case_platform_applicability
+    from app.services.universal_tc_rules import RULE_ID, is_active_case
+
+    project = db.get(Project, project_id)
+    if project is None:
+        raise LookupError(f"Project {project_id} not found")
+
+    all_cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
+    screens_by_id = {
+        s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
+    }
+    active_cases = [c for c in all_cases if is_active_case(c)]
+    active_by_cid = {c.case_id: c for c in active_cases}
+    superseded_by_cid = {c.case_id: c for c in all_cases if c.case_id not in active_by_cid}
+
+    registered_by_plat: dict[str, int] = {p: 0 for p in platforms}
+    outdated_by_plat: dict[str, list[str]] = {p: [] for p in platforms}
+    superseded_flagged = 0
+    manifests_written: dict[str, str] = {}
+
+    for plat in platforms:
+        pnorm = str(plat or "android").strip().lower()
+        existing_rows = list(
+            db.scalars(
+                select(GeneratedScript).where(
+                    GeneratedScript.project_id == project_id,
+                    GeneratedScript.platform == pnorm,
+                )
+            ).all()
+        )
+        by_cid: dict[str, GeneratedScript] = {}
+        for row in existing_rows:
+            if row.case_id not in by_cid:
+                by_cid[row.case_id] = row
+
+        platform_root = project_platform_dir(project, pnorm)
+        tests_dir = platform_root / "tests"
+        unlinked_historical: list[str] = []
+
+        if tests_dir.is_dir():
+            known_filenames = {f"test_{_safe_name(cid)}.py": cid for cid in active_by_cid}
+            for pyf in sorted(tests_dir.glob("test_*.py")):
+                cid = known_filenames.get(pyf.name)
+                if not cid:
+                    unlinked_historical.append(pyf.name)
+                    continue
+                tc = active_by_cid[cid]
+                sc_obj = screens_by_id.get(tc.screen_id) if tc.screen_id is not None else None
+                plat_eval = evaluate_case_platform_applicability(tc, sc_obj, platform=pnorm)
+                if plat_eval.get("status") == "not_applicable":
+                    continue
+                if cid not in by_cid and register_disk_active:
+                    if is_case_manual_only(tc) or (tc.approval_status or "").strip().lower() != "approved":
+                        continue
+                    content = pyf.read_text(encoding="utf-8", errors="replace")
+                    valid, msg = _validate_syntax(content)
+                    mtime = datetime.fromtimestamp(pyf.stat().st_mtime, tz=timezone.utc)
+                    tc_upd = tc.updated_at
+                    if tc_upd is not None and tc_upd.tzinfo is None:
+                        tc_upd = tc_upd.replace(tzinfo=timezone.utc)
+                    stale_disk = bool(tc_upd and tc_upd > mtime)
+                    sem = {
+                        "reconciled_from_disk": True,
+                        "outdated": stale_disk,
+                        **({"outdated_reason": "outdated:case_revised_after_disk_script"} if stale_disk else {}),
+                    }
+                    new_row = GeneratedScript(
+                        project_id=project_id,
+                        case_id=cid,
+                        platform=pnorm,
+                        script_kind=_script_kind(tc),
+                        file_path=str(pyf),
+                        content_hash=_hash_text(content),
+                        syntax_valid=valid,
+                        syntax_message="outdated:case_revised_after_disk_script" if stale_disk else msg,
+                        semantic_json=json.dumps(sem, ensure_ascii=False),
+                    )
+                    db.add(new_row)
+                    by_cid[cid] = new_row
+                    registered_by_plat[pnorm] = registered_by_plat.get(pnorm, 0) + 1
+
+        # Evaluate outdated / superseded scripts in DB for this platform
+        for cid, srow in by_cid.items():
+            if cid in superseded_by_cid:
+                sem = _script_metadata(srow)
+                if not sem.get("stale_superseded"):
+                    sem["stale_superseded"] = True
+                    sem["outdated"] = True
+                    sem["superseded_by_rule"] = RULE_ID
+                    srow.semantic_json = json.dumps(sem, ensure_ascii=False)
+                    srow.syntax_message = f"stale_superseded:{RULE_ID}"
+                    superseded_flagged += 1
+                continue
+            tc = active_by_cid.get(cid)
+            if tc is None:
+                continue
+            sem = _script_metadata(srow)
+            sig_cur = _case_content_sig(tc)
+            sig_prev = sem.get("case_content_sig")
+            sig_mismatch = bool(sig_prev and sig_prev != sig_cur)
+            stale_ts = is_script_stale(tc, srow)
+            if sig_mismatch or stale_ts or sem.get("outdated") is True or (srow.syntax_message or "").startswith("outdated:"):
+                outdated_by_plat.setdefault(pnorm, []).append(cid)
+                if sem.get("outdated") is not True:
+                    sem["outdated"] = True
+                    sem.setdefault("outdated_reason", "outdated:case_revised")
+                    srow.semantic_json = json.dumps(sem, ensure_ascii=False)
+                    if not (srow.syntax_message or "").startswith("outdated:"):
+                        srow.syntax_message = "outdated:case_revised"
+
+        # Reconcile platform case_manifest.json cleanly when tests_dir or scripts exist for this platform
+        manifest_path = platform_root / "case_manifest.json"
+        if by_cid or manifest_path.is_file():
+            if manifest_path.is_file():
+                try:
+                    _archive_script_revision(manifest_path, manifest_path.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    pass
+            manifest_entries: list[dict[str, Any]] = []
+            for tc in sorted(active_cases, key=lambda c: (c.sequence_index is None, c.sequence_index or 10**9, c.case_id)):
+                sc_obj = screens_by_id.get(tc.screen_id) if tc.screen_id is not None else None
+                plat_eval = evaluate_case_platform_applicability(tc, sc_obj, platform=pnorm)
+                if plat_eval.get("status") == "not_applicable":
+                    continue
+                srow = by_cid.get(tc.case_id)
+                is_out = tc.case_id in outdated_by_plat.get(pnorm, [])
+                manifest_entries.append({
+                    "case_id": tc.case_id,
+                    "screen": sc_obj.screen_code if sc_obj else tc.figma_reference,
+                    "type": tc.test_type,
+                    "title": tc.title,
+                    "platform": pnorm,
+                    "lifecycle": "active",
+                    "approval_status": tc.approval_status,
+                    "automation_readiness": tc.automation_readiness,
+                    "script_registered": srow is not None,
+                    "script_file": Path(srow.file_path).name if srow and srow.file_path else None,
+                    "outdated": is_out,
+                    "status": "outdated_needs_regen" if is_out else ("script_ready" if srow else "pending_script"),
+                })
+            manifest_payload = {
+                "project_id": project_id,
+                "platform": pnorm,
+                "reconciled_at": datetime.now(timezone.utc).isoformat(),
+                "active_case_count": len(manifest_entries),
+                "outdated_case_ids": sorted(set(outdated_by_plat.get(pnorm, []))),
+                "superseded_case_ids": sorted(superseded_by_cid.keys()),
+                "historical_unlinked_files_preserved": unlinked_historical,
+                "cases": manifest_entries,
+            }
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            manifest_path.write_text(json.dumps(manifest_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            manifests_written[pnorm] = str(manifest_path)
+
+    db.flush()
+    cleanup = cleanup_stale_and_duplicate_scripts(db, project_id)
+    # Re-enforce has_script = False for superseded cases without disturbing historical script files
+    superseded_has_script_cleared = 0
+    for tc in all_cases:
+        if tc.case_id in superseded_by_cid and tc.has_script:
+            tc.has_script = False
+            superseded_has_script_cleared += 1
+    if superseded_has_script_cleared:
+        db.commit()
+    return {
+        "project_id": project_id,
+        "active_cases": len(active_cases),
+        "superseded_cases": len(superseded_by_cid),
+        "registered_from_disk": registered_by_plat,
+        "outdated_by_platform": outdated_by_plat,
+        "superseded_scripts_flagged": superseded_flagged,
+        "superseded_has_script_cleared": superseded_has_script_cleared,
+        "manifests_written": manifests_written,
+        "cleanup": cleanup,
+    }
+
+
 def is_script_stale(case: TestCase, script: GeneratedScript | None) -> bool:
     """True when a script is missing, its file was removed, or the test case changed after generation."""
     if script is None:
@@ -2700,10 +3039,12 @@ def is_script_stale(case: TestCase, script: GeneratedScript | None) -> bool:
 
 
 def cleanup_stale_and_duplicate_scripts(db: Session, project_id: int) -> dict[str, int]:
-    """Remove orphaned/duplicate script rows and reconcile TestCase.has_script for a project."""
-    valid_case_ids = set(
-        db.scalars(select(TestCase.case_id).where(TestCase.project_id == project_id)).all()
-    )
+    """Remove orphaned/duplicate script rows and reconcile TestCase.has_script (active cases only)."""
+    from app.services.universal_tc_rules import is_active_case
+
+    all_tcs = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
+    valid_case_ids = {tc.case_id for tc in all_tcs}
+    active_valid_ids = {tc.case_id for tc in all_tcs if is_active_case(tc)}
     rows = list(
         db.scalars(
             select(GeneratedScript)
@@ -2726,10 +3067,11 @@ def cleanup_stale_and_duplicate_scripts(db: Session, project_id: int) -> dict[st
             removed_duplicates += 1
             continue
         seen.add(key)
-        active_case_ids.add(row.case_id)
+        if row.case_id in active_valid_ids:
+            active_case_ids.add(row.case_id)
 
     synced_flags = 0
-    for tc in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all():
+    for tc in all_tcs:
         should_have = tc.case_id in active_case_ids
         if bool(tc.has_script) != should_have:
             tc.has_script = should_have
@@ -2762,8 +3104,11 @@ def generate_scripts(
         query = query.where(TestCase.module == module)
     elif not bulk_all:
         return []
-    cases = list(
-        db.scalars(
+    from app.services.universal_tc_rules import is_active_case
+
+    cases = [
+        c
+        for c in db.scalars(
             query.order_by(
                 TestCase.sequence_index.is_(None),
                 TestCase.sequence_index,
@@ -2772,9 +3117,15 @@ def generate_scripts(
                 TestCase.case_id,
             )
         ).all()
-    )
+        if is_active_case(c)
+    ]
     if exclude_manual:
         cases = [c for c in cases if not is_case_manual_only(c)]
+    from app.services.automation_eligibility import evaluate_platform_locator_eligibility
+    cases = [
+        c for c in cases
+        if evaluate_platform_locator_eligibility(db, c, platform=platform).get("status") == "Automatable"
+    ]
     if not cases:
         return []
     from app.models import NavFlow
@@ -2817,6 +3168,11 @@ def generate_scripts(
     ).all():
         if el.screen_id is not None:
             elements_by_screen.setdefault(el.screen_id, []).append(el)
+    screen_id_by_code: dict[str, int] = {}
+    for sc in db.scalars(select(Screen).where(Screen.project_id == project_id)).all():
+        if sc.screen_code:
+            screen_id_by_code[sc.screen_code] = sc.id
+            screen_id_by_code.setdefault(sc.screen_code.split("__")[0], sc.id)
     batch_cache = {
         "project": db.get(Project, project_id),
         "existing_by_case": existing_by_case,
@@ -2824,6 +3180,7 @@ def generate_scripts(
         "nav_ctx": build_nav_path_context(db, project_id, platform=platform),
         "seq_ctx": build_sequence_context(db, project_id, platform=platform),
         "screen_locs_by_id": screen_locs_by_id,
+        "screen_id_by_code": screen_id_by_code,
         "flow_src_by_id": {
             f.id: f.from_screen_id
             for f in db.scalars(select(NavFlow).where(NavFlow.project_id == project_id)).all()
@@ -2842,6 +3199,94 @@ def generate_scripts(
         )
         for case in cases
     ]
+
+
+def write_project_platform_manifests(
+    db: Session, project_id: int, platforms: tuple[str, ...] = ("android", "ios")
+) -> dict[str, str]:
+    """Refresh platform manifests from current active cases and registered scripts without cleanup/deletion."""
+    from datetime import datetime, timezone
+    from app.services.portal_platform import evaluate_case_platform_applicability
+    from app.services.universal_tc_rules import is_active_case
+
+    project = db.get(Project, project_id)
+    if project is None:
+        raise LookupError(f"Project {project_id} not found")
+    all_cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
+    active = [case for case in all_cases if is_active_case(case)]
+    screens = {screen.id: screen for screen in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()}
+    outputs: dict[str, str] = {}
+    for platform in platforms:
+        plat = str(platform).strip().lower()
+        root = project_platform_dir(project, plat)
+        path = root / "case_manifest.json"
+        prior: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                prior = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                prior = {}
+        scripts = {
+            row.case_id: row for row in db.scalars(
+                select(GeneratedScript).where(GeneratedScript.project_id == project_id, GeneratedScript.platform == plat)
+            ).all()
+        }
+        entries = []
+        for case in sorted(active, key=lambda c: (c.sequence_index is None, c.sequence_index or 10**9, c.case_id)):
+            screen = screens.get(case.screen_id) if case.screen_id else None
+            if evaluate_case_platform_applicability(case, screen, platform=plat).get("status") == "not_applicable":
+                continue
+            from app.services.automation_eligibility import evaluate_platform_locator_eligibility
+            locator_state = evaluate_platform_locator_eligibility(db, case, platform=plat, screen=screen)
+            script = scripts.get(case.case_id)
+            outdated = False
+            script_blockers: list[str] = []
+            if script:
+                semantic = _script_metadata(script)
+                outdated = is_script_stale(case, script) or bool(semantic.get("outdated"))
+                script_blockers = [str(x) for x in (semantic.get("blocked_reasons") or []) if str(x).strip()]
+            entries.append({
+                "case_id": case.case_id,
+                "screen": screen.screen_code if screen else case.figma_reference,
+                "type": case.test_type,
+                "title": case.title,
+                "platform": plat,
+                "lifecycle": "active",
+                "approval_status": case.approval_status,
+                "automation_readiness": case.automation_readiness,
+                "automation_eligibility": locator_state.get("status"),
+                "automation_reason": locator_state.get("reason"),
+                "missing_locator_targets": locator_state.get("missing_locator_targets") or [],
+                "required_locator_count": locator_state.get("required_locator_count", 0),
+                "available_locator_count": locator_state.get("available_locator_count", 0),
+                "script_registered": script is not None,
+                "script_file": Path(script.file_path).name if script and script.file_path else None,
+                "script_blockers": script_blockers,
+                "outdated": outdated,
+                "status": (
+                    "draft_not_approved" if (case.approval_status or "").strip().lower() != "approved"
+                    else ("pending_locators" if locator_state.get("status") == "Pending Locators"
+                    else ("manual_only" if locator_state.get("status") == "Manual Only"
+                          else ("pending_automation_recipe" if locator_state.get("status") == "Pending Automation Recipe"
+                                else ("outdated_needs_regen" if outdated
+                                      else ("blocked_execution" if script_blockers
+                                            else ("script_ready" if script else "pending_script"))))))
+                ),
+            })
+        payload = {
+            "project_id": project_id,
+            "platform": plat,
+            "reconciled_at": datetime.now(timezone.utc).isoformat(),
+            "active_case_count": len(entries),
+            "outdated_case_ids": [entry["case_id"] for entry in entries if entry["outdated"]],
+            "superseded_case_ids": sorted({c.case_id for c in all_cases if not is_active_case(c)}),
+            "historical_unlinked_files_preserved": prior.get("historical_unlinked_files_preserved", []),
+            "cases": entries,
+        }
+        root.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        outputs[plat] = str(path)
+    return outputs
 
 
 def read_script_content(script: GeneratedScript) -> str:

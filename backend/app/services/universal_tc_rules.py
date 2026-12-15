@@ -18,17 +18,14 @@ from app.models import Element, Locator, NavFlow, RequirementMapping, Screen, Te
 RULE_ID = "TC-GEN-UNIV-001"
 RULE_KEY = "kb:permanent-rule:universal-test-case-generation-standard"
 
-# Final Universal Standard — ONLY 4 approved generation categories:
-#   1. UI Verification
-#   2. Positive / Negative (Functional)
-#   3. Field Validation
-#   4. Transition
+# Canonical case labels remain stable; scenario_type carries the independent risk family.
 APPROVED_TEST_TYPES: tuple[str, ...] = (
     "UI Verification",
     "Positive",
     "Negative",
     "Field Validation",
     "Transition",
+    "Functional",
 )
 
 SCENARIO_TYPES: tuple[str, ...] = (
@@ -37,22 +34,36 @@ SCENARIO_TYPES: tuple[str, ...] = (
     "negative",
     "field_validation",
     "transition",
+    "functional",
+    "business_logic",
+    "boundary",
+    "edge",
+    "state_based",
+    "multi_step",
+    "error_handling",
+    "recovery",
+    "permission",
+    "lifecycle",
+    "interruption",
+    "session_persistence",
+    "data_persistence",
+    "network",
+    "integration",
+    "compatibility",
+    "hardware",
 )
 
 DISALLOWED_LEGACY_TEST_TYPES: frozenset[str] = frozenset(
     {
         "additional",
-        "permission",
-        "connectivity",
-        "interruption",
-        "recovery",
-        "persistence",
-        "hardware",
-        "integration",
-        "edge",
-        "boundary",
+        "accessibility",
+        "performance",
+        "security",
+        "usability",
     }
 )
+
+EXCLUDED_SCENARIO_TYPES: frozenset[str] = frozenset({"accessibility", "performance", "security", "usability"})
 
 # Public automation feasibility labels (Section 4)
 FEASIBILITY_AUTOMATABLE = "Automatable"
@@ -303,13 +314,13 @@ def classify_automation_feasibility(
     if hardware_dependent or visual_only or external_or_manual_only:
         label = FEASIBILITY_MANUAL
     elif total_locator_targets == 0:
-        label = FEASIBILITY_MANUAL
+        # Capability is independent of current locator inventory. A valid Appium
+        # objective stays automatable and is marked Pending Locators elsewhere.
+        label = FEASIBILITY_AUTOMATABLE if has_nav_path else FEASIBILITY_PARTIAL
     elif loc_avail == "available" and has_nav_path:
         label = FEASIBILITY_AUTOMATABLE
-    elif loc_avail in {"available", "partial"}:
+    elif loc_avail in {"available", "partial", "missing"}:
         label = FEASIBILITY_PARTIAL
-    else:
-        label = FEASIBILITY_MANUAL
 
     manual_validity = "valid" if has_nav_path else "needs_clarification"
     runtime_readiness = (
@@ -337,6 +348,17 @@ _SCREEN_FORM_ENTRY_RE = re.compile(r"\b(entering|form\s+field|sign\s*up\s+with|l
 _SCREEN_SUCCESS_RE = re.compile(r"\b(logged\s*in|authenticated|success|confirmation|order\s+confirmed|home\s*-\s*logged)\b", re.IGNORECASE)
 
 
+def is_superseded_case(tc: TestCase) -> bool:
+    """True when a TestCase row was superseded (retained for history only)."""
+    if (tc.automation_readiness or "").strip().lower().startswith("superseded|"):
+        return True
+    td = _loads(tc.test_data, {})
+    meta = td.get("metadata") if isinstance(td, dict) and isinstance(td.get("metadata"), dict) else {}
+    if str(meta.get("superseded_by_rule") or "") == RULE_ID:
+        return True
+    return bool(meta.get("superseded") or meta.get("superseded_at") or meta.get("is_historical"))
+
+
 def is_active_case(tc: TestCase) -> bool:
     """Single canonical active-case predicate (TC-GEN-UNIV-002 Section 6).
 
@@ -345,13 +367,7 @@ def is_active_case(tc: TestCase) -> bool:
     """
     if (tc.approval_status or "").strip().lower() == "rejected":
         return False
-    if (tc.automation_readiness or "").strip().lower().startswith("superseded|"):
-        return False
-    td = _loads(tc.test_data, {})
-    meta = td.get("metadata") if isinstance(td, dict) and isinstance(td.get("metadata"), dict) else {}
-    if str(meta.get("superseded_by_rule") or "") == RULE_ID:
-        return False
-    return True
+    return not is_superseded_case(tc)
 
 
 def case_lifecycle_status(tc: TestCase) -> str:

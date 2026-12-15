@@ -304,6 +304,10 @@ export function ExecutionPage() {
       setBundleId(cfg.bundle_id || '')
       setAppConfigSources(cfg.sources || {})
       if (cfg.appium_url) setAppiumUrl(cfg.appium_url)
+      // iOS: preferred UDID is only a hint — prefer live connected inventory in refreshConnectivity.
+      if (plat === 'ios' && cfg.device_udid) {
+        setSelectedDeviceUdids((prev) => (prev.length > 0 ? prev : [cfg.device_udid as string]))
+      }
       if (cfg.app_build_path && !opts?.buildPath) setAppPath(cfg.app_build_path)
       return cfg
     } catch {
@@ -314,13 +318,13 @@ export function ExecutionPage() {
   const refreshConnectivity = async (
     plat = platform,
     pkgOverride?: string,
-    opts?: { silent?: boolean; force?: boolean },
+    opts?: { silent?: boolean; force?: boolean; appiumUrl?: string | null; deviceUdid?: string | null },
   ) => {
     if (!opts?.silent && !connectivity) setConnectivityState('loading')
     try {
       const snap = await api.deviceConnectivity({
         platform: plat,
-        appium_url: appiumUrl,
+        appium_url: opts?.appiumUrl || appiumUrl,
         app_package: plat === 'android' ? (pkgOverride ?? appPackage) || undefined : undefined,
         force: opts?.force,
       })
@@ -332,13 +336,26 @@ export function ExecutionPage() {
       setDevices(unifiedDevices)
       // Preserve explicit user device selection across transient USB drops — never silently switch devices
       setSelectedDeviceUdids((prev) => {
-        if (prev.length > 0) return prev
         const connected = unifiedDevices.filter((d: any) => d.status === 'connected')
+        // If the previous selection is still connected, keep it; otherwise prefer any connected iPhone.
+        if (prev.length > 0) {
+          const stillConnected = prev.filter((udid) => connected.some((d: any) => d.udid === udid))
+          if (stillConnected.length > 0) return stillConnected
+          if (plat === 'ios' && connected.length > 0) return [connected[0].udid]
+          return prev
+        }
         const preferred =
           connected.find((d: any) => !String(d.udid).startsWith('emulator-') && d.app_installed === true) ||
           connected.find((d: any) => d.app_installed === true) ||
           connected[0]
-        return preferred ? [preferred.udid] : []
+        const hintUdid = plat === 'ios' ? opts?.deviceUdid : undefined
+        const hintedConnected = hintUdid
+          ? connected.find((d: any) => d.udid === hintUdid)
+          : null
+        if (hintedConnected) return [hintedConnected.udid]
+        if (preferred) return [preferred.udid]
+        // Do not auto-select offline "configured/preferred" stubs — user picks a connected device.
+        return []
       })
       // Invalidate stale preflight / ADB failure banners once fresh connectivity passes cleanly
       const snapReady = Boolean((snap as any)?.preflight_ready) && String((snap as any)?.runtime_health_state || '') === 'Ready'
@@ -368,9 +385,13 @@ export function ExecutionPage() {
     }
   }
 
-  const refreshDevices = async (plat = platform, pkgOverride?: string) => {
+  const refreshDevices = async (
+    plat = platform,
+    pkgOverride?: string,
+    opts?: { appiumUrl?: string | null; deviceUdid?: string | null },
+  ) => {
     setError(null)
-    await refreshConnectivity(plat, pkgOverride, { force: true })
+    await refreshConnectivity(plat, pkgOverride, { force: true, ...opts })
   }
 
   const buildExecutionPayload = (extras: Record<string, unknown> = {}) => ({
@@ -460,6 +481,10 @@ export function ExecutionPage() {
         1,
       )
       setSmokeResult(res)
+      if (res.ok && platform === 'ios' && res.bundle_id) {
+        setBundleId(String(res.bundle_id))
+        setAppConfigSources((prev) => ({ ...prev, bundle_id: 'project_config' }))
+      }
       if (!res.ok) setError(res.detail || 'Real-device smoke session probe failed.')
       else setMessage(res.detail || 'Real-device session smoke check passed.')
     } catch (e: unknown) {
@@ -552,7 +577,10 @@ export function ExecutionPage() {
       const cfgPromise = loadAppConfig(platform)
       cfgPromise.then((cfg) => {
         if (!cancelled) {
-          refreshDevices(platform, cfg?.app_package || undefined).catch((e) =>
+          refreshDevices(platform, cfg?.app_package || undefined, {
+            appiumUrl: cfg?.appium_url,
+            deviceUdid: cfg?.device_udid,
+          }).catch((e) =>
             setError(String(e.message || e)),
           )
         }
@@ -874,6 +902,7 @@ export function ExecutionPage() {
   }
 
   const adbOk = Boolean((connectivity?.adb as { available?: boolean } | undefined)?.available)
+  const adbNotApplicable = platform === 'ios' || Boolean((connectivity?.adb as { not_applicable?: boolean } | undefined)?.not_applicable)
   const appiumOk = Boolean(
     platform === 'android'
       ? (connectivity?.appium as { android?: { reachable?: boolean } } | undefined)?.android?.reachable
@@ -913,6 +942,12 @@ export function ExecutionPage() {
       ? Number(unifiedCounts.connected)
       : devices.filter((d) => d.status === 'connected').length
   const totalDeviceCount = unifiedCounts?.total != null ? Number(unifiedCounts.total) : devices.length
+  const selectedConfiguredIosDevice = platform === 'ios' && Boolean(
+    selectedDeviceUdids[0] && devices.some((d) => d.udid === selectedDeviceUdids[0] && d.status === 'configured'),
+  )
+  const iosSessionVerified = platform === 'ios' && Boolean(
+    smokeResult?.ok && smokeResult?.platform === 'ios' && smokeResult?.device_udid === selectedDeviceUdids[0],
+  )
   const execModeSummary = String(
     (connectivity as any)?.execution_mode?.summary || 'Local USB & multi-device execution supported',
   )
@@ -933,6 +968,8 @@ export function ExecutionPage() {
             ? 'Appium Unavailable'
             : smokeResult && smokeResult.ok === false
               ? 'Session Initialization Failed'
+              : iosSessionVerified
+                ? 'XCUITest Session Verified'
               : (connectivity as any)?.runtime_health_state || (connectedCount > 0 && appiumOk ? 'Ready' : 'Device Disconnected'),
   )
   const mandatoryPreflightBlocked =
@@ -950,12 +987,22 @@ export function ExecutionPage() {
           ? 'ADB executable not found on PATH.'
           : connectivityState === 'ready' && !appiumOk
             ? `Appium server is offline at ${appiumUrl}. Start Appium first.`
-            : connectivityState === 'ready' && connectedCount === 0
+            : platform === 'ios' && connectivityState === 'ready' && !selectedDeviceUdids[0]
+              ? 'Select a connected iPhone in the device list, then click Verify Appium Session (XCUITest/WDA).'
+              : platform === 'ios' && connectivityState === 'ready' && !iosSessionVerified
+              ? (
+                  smokeResult && smokeResult.ok === false
+                    ? `iOS session verification failed: ${smokeResult.detail || smokeResult.error || 'XCUITest/WDA smoke probe failed'}. Fix Appium/WDA on the Mac host, then Verify again.`
+                    : 'Select the iPhone checkbox, then click Verify Appium Session to open a real XCUITest/WDA session before Start Execution.'
+                )
+              : connectivityState === 'ready' && connectedCount === 0 && !(platform === 'ios' && iosSessionVerified)
               ? 'No connected devices detected. Connect a USB device with USB debugging enabled.'
               : mandatoryPreflightBlocked
                 ? String(selectedDevHealth?.detail || connectivityDiagnostics[0] || 'Mandatory runtime health check failed.')
                 : eligibleCount === 0
                   ? '0 execution-eligible cases. Resolve blocked scripts or generate missing scripts first.'
+                  : selectedDeviceUdids.length === 0
+                    ? 'Select at least one connected device before starting execution.'
                   : null
 
   const progressCurrent = detail?.progress?.completed ?? detail?.progress?.current ?? 0
@@ -981,7 +1028,18 @@ export function ExecutionPage() {
               <button
                 type="button"
                 disabled={isRunActive}
-                onClick={() => setPlatform('android')}
+                onClick={() => {
+                  setSmokeResult(null)
+                  setSelectedDeviceUdids([])
+                  setPreflightByDevice(null)
+                  setRun(null)
+                  setDetail(null)
+                  setLogs([])
+                  setBatchRuns([])
+                  setError(null)
+                  setMessage(null)
+                  setPlatform('android')
+                }}
                 className={cn(
                   'rounded-md px-3 py-1.5 font-semibold transition',
                   platform === 'android' ? 'bg-navy-900 text-white dark:bg-accent' : 'text-muted hover:text-navy-950',
@@ -992,7 +1050,18 @@ export function ExecutionPage() {
               <button
                 type="button"
                 disabled={isRunActive}
-                onClick={() => setPlatform('ios')}
+                onClick={() => {
+                  setSmokeResult(null)
+                  setSelectedDeviceUdids([])
+                  setPreflightByDevice(null)
+                  setRun(null)
+                  setDetail(null)
+                  setLogs([])
+                  setBatchRuns([])
+                  setError(null)
+                  setMessage(null)
+                  setPlatform('ios')
+                }}
                 className={cn(
                   'rounded-md px-3 py-1.5 font-semibold transition',
                   platform === 'ios' ? 'bg-navy-900 text-white dark:bg-accent' : 'text-muted hover:text-navy-950',
@@ -1030,11 +1099,13 @@ export function ExecutionPage() {
       {/* Connectivity KPI Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard
-          label="ADB Bridge"
+          label={adbNotApplicable ? 'ADB Bridge (Android only)' : 'ADB Bridge'}
           value={
             connectivityState === 'error'
               ? 'Error'
-              : connectivity
+              : adbNotApplicable
+                ? 'Not Applicable'
+                : connectivity
                 ? adbOk
                   ? 'Available'
                   : 'Missing'
@@ -1043,9 +1114,9 @@ export function ExecutionPage() {
           hint={
             connectivityState === 'error'
               ? connectivityError || 'Probe failed'
-              : String((connectivity?.adb as { detail?: string } | undefined)?.detail || 'Read-only ADB probe')
+              : String((connectivity?.adb as { detail?: string } | undefined)?.detail || (adbNotApplicable ? 'iOS uses XCUITest/WDA on the remote Mac.' : 'Read-only ADB probe'))
           }
-          tone={connectivityState === 'error' ? 'fail' : connectivity ? (adbOk ? 'pass' : 'fail') : 'default'}
+          tone={adbNotApplicable ? 'default' : connectivityState === 'error' ? 'fail' : connectivity ? (adbOk ? 'pass' : 'fail') : 'default'}
           icon={<Terminal className="h-4 w-4" />}
         />
         <KpiCard
@@ -1064,7 +1135,7 @@ export function ExecutionPage() {
           icon={<Wifi className="h-4 w-4" />}
         />
         <KpiCard
-          label="Connected Devices"
+          label={platform === 'ios' ? 'Connected / Configured iPhones' : 'Connected Devices'}
           value={`${connectedCount}/${totalDeviceCount}`}
           hint={lastCheckedAt ? `${execModeSummary}` : execModeSummary}
           tone={connectedCount > 0 ? 'pass' : 'default'}
@@ -1119,7 +1190,7 @@ export function ExecutionPage() {
             <Button
               size="sm"
               variant="secondary"
-              disabled={isRunActive || smokeBusy || !appiumOk || connectedCount === 0}
+              disabled={isRunActive || smokeBusy || !appiumOk || (platform === 'android' ? connectedCount === 0 : !selectedDeviceUdids[0])}
               onClick={runRuntimeSmokeCheck}
               title="Run a non-destructive real Appium session smoke probe on the selected device"
             >
@@ -1141,14 +1212,20 @@ export function ExecutionPage() {
             <div className="text-[11px] text-muted truncate">{(connectivity as any)?.driver_info?.version ? `Server v${(connectivity as any).driver_info.version}` : 'Auto-discovered'}</div>
           </div>
           <div className="rounded-lg border border-border bg-surface p-2.5 space-y-0.5">
-            <div className="text-[11px] text-muted">Device & USB Auth</div>
-            <div className="font-semibold">{selectedPrimaryDevice ? (selectedPrimaryDevice.status === 'connected' ? 'Online & Authorized' : selectedPrimaryDevice.status) : 'None'}</div>
+                <div className="text-[11px] text-muted">{platform === 'ios' ? 'iPhone Target' : 'Device & USB Auth'}</div>
+            <div className="font-semibold">
+              {platform === 'ios'
+                ? (iosSessionVerified ? 'Session Verified' : selectedConfiguredIosDevice ? 'Configured — unverified' : selectedPrimaryDevice?.status || 'None')
+                : selectedPrimaryDevice ? (selectedPrimaryDevice.status === 'connected' ? 'Online & Authorized' : selectedPrimaryDevice.status) : 'None'}
+            </div>
             <div className="text-[11px] text-muted font-mono truncate">{selectedPrimaryDevice?.udid || '—'}</div>
           </div>
           <div className="rounded-lg border border-border bg-surface p-2.5 space-y-0.5">
-            <div className="text-[11px] text-muted">Screen & ADB Shell</div>
+            <div className="text-[11px] text-muted">{platform === 'ios' ? 'XCUITest / WDA' : 'Screen & ADB Shell'}</div>
             <div className="font-semibold">
-              {selectedDevHealth?.checks?.responsive === false
+              {platform === 'ios'
+                ? (iosSessionVerified ? 'Responsive — session verified' : 'Pending session verification')
+                : selectedDevHealth?.checks?.responsive === false
                 ? 'Unresponsive'
                 : selectedDevHealth?.checks?.screen_locked === true
                   ? 'Locked'
@@ -1157,13 +1234,23 @@ export function ExecutionPage() {
                     : selectedDevHealth?.state || (connectedCount > 0 ? 'Checking' : '—')}
             </div>
             <div className="text-[11px] text-muted truncate" title={selectedDevHealth?.detail || ''}>
-              {selectedDevHealth?.checks?.adb_conflict ? 'Dual ADB pinned' : (selectedDevHealth?.checks?.awake === false ? 'Asleep' : 'ADB transport OK')}
+              {platform === 'ios'
+                ? (smokeResult?.detail || 'WDA runs on the remote Mac host')
+                : selectedDevHealth?.checks?.adb_conflict ? 'Dual ADB pinned' : (selectedDevHealth?.checks?.awake === false ? 'Asleep' : 'ADB transport OK')}
             </div>
           </div>
           <div className="rounded-lg border border-border bg-surface p-2.5 space-y-0.5">
             <div className="text-[11px] text-muted">Application Availability</div>
             <div className="font-semibold">
-              {selectedPrimaryDevice?.app_installed === true ? 'Installed' : selectedPrimaryDevice?.app_installed === false ? 'Missing' : 'Unchecked'}
+              {platform === 'ios' && iosSessionVerified
+                ? 'Launched in verified session'
+                : selectedPrimaryDevice?.app_installed === true
+                  ? 'Installed'
+                  : selectedPrimaryDevice?.app_installed === false
+                    ? 'Missing'
+                    : platform === 'ios'
+                      ? 'Unknown until Verify'
+                      : 'Unchecked'}
             </div>
             <div className="text-[11px] text-muted font-mono truncate" title={appPackage || bundleId || ''}>
               {appPackage || bundleId || 'Configure package'}
@@ -1574,8 +1661,10 @@ export function ExecutionPage() {
         {/* Multi-Device Selector */}
         <SectionCard
           className="xl:col-span-4"
-          title={`Detected Devices (${devices.length})`}
-          subtitle="Select one or multiple connected devices for simultaneous execution"
+          title={`${platform === 'ios' ? 'Connected iOS Devices' : 'Detected Android Devices'} (${devices.length})`}
+          subtitle={platform === 'ios'
+            ? 'Portal-wide Mac Appium host. Select any connected iPhone for this run — XCUITest/WDA session verifies the device.'
+            : 'Select one or multiple connected Android devices for simultaneous execution'}
           actions={
             devices.length > 0 && (
               <div className="flex items-center gap-1.5 text-[11px]">
@@ -1585,7 +1674,7 @@ export function ExecutionPage() {
                   onClick={selectAllConnectedDevices}
                   className="font-semibold text-accent hover:underline"
                 >
-                  Select All
+                  Select All Connected
                 </button>
                 {selectedDeviceUdids.length > 0 && (
                   <button
@@ -1604,8 +1693,10 @@ export function ExecutionPage() {
           {devices.length === 0 ? (
             <EmptyState
               icon={<Smartphone className="h-7 w-7" />}
-              title="No devices connected"
-              description="Connect one or more physical Android devices via USB debugging or configure an iOS Appium host, then click Refresh Devices."
+              title={platform === 'ios' ? 'No iOS devices in inventory' : 'No Android devices connected'}
+              description={platform === 'ios'
+                ? 'Set the portal-wide Mac Appium URL in Settings → Devices & Workers, connect a trusted iPhone to the Mac, then Refresh Devices. Optional SSH user enables UDID inventory.'
+                : 'Connect one or more physical Android devices via USB debugging, then click Refresh Devices.'}
             />
           ) : (
             <div className="space-y-2.5">
@@ -1640,7 +1731,14 @@ export function ExecutionPage() {
                     <div className="flex items-center justify-between text-[11px] text-muted pt-1">
                       <span>OS {d.os_version || 'n/a'}</span>
                       <span className={d.app_installed === true ? 'text-pass font-semibold' : 'text-muted'}>
-                        App installed: {d.app_installed === true ? 'Yes' : d.app_installed === false ? 'No' : 'Unknown'}
+                        App installed:{' '}
+                        {d.app_installed === true
+                          ? 'Yes'
+                          : d.app_installed === false
+                            ? 'No'
+                            : platform === 'ios'
+                              ? 'Unknown until Verify'
+                              : 'Unknown'}
                       </span>
                     </div>
                     {d.action_hint && (

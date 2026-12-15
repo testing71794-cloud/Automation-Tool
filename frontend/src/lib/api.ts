@@ -155,12 +155,14 @@ export type TestCase = {
   steps?: string | null
   expected_result?: string | null
   test_type?: string | null
+  scenario_type?: string | null
   priority?: string | null
   android_status: string
   ios_status: string
   has_script: boolean
   automation_tag?: string | null
   automation_readiness?: string | null
+  platform_automation?: Record<string, { status: string; reason?: string | null; eligible?: boolean }>
   approval_status?: string | null
   approved_by?: string | null
   approved_at?: string | null
@@ -171,6 +173,8 @@ export type TestCase = {
   figma_flow_name?: string | null
   is_manual_only?: boolean
   has_platform_script?: boolean
+  script_outdated?: boolean
+  is_superseded?: boolean
   blocking_reasons?: string[]
   sequence_index?: number | null
   sequence_source?: string | null
@@ -289,6 +293,7 @@ export type TestCaseGenerationPreview = {
   existing_cases_requiring_review?: number
   duplicate_candidates_excluded?: number
   blocked_by_requirements_or_qa?: number
+  locator_excluded_ui_screens?: number
   obsolete_for_review?: number
   source_fingerprint_current?: string
   source_fingerprint_stored?: string | null
@@ -302,6 +307,7 @@ export type TestCaseGenerateResult = {
   existing_active_case_count?: number
   generation_preview?: TestCaseGenerationPreview
   candidates: TestCaseGenerateCandidate[]
+  scenario_qa_clarifications?: Array<Record<string, unknown>>
   candidate_count: number
   inserted: number
   skipped_existing: number
@@ -1085,8 +1091,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export type TestCasesSummary = {
   total: number
   active_total?: number
+  superseded_total?: number
   historical_total?: number
+  all_rows_total?: number
   approved: number
+  superseded_approved?: number
   draft: number
   draft_platform_applicable?: number
   not_applicable_on_platform?: number
@@ -1094,10 +1103,16 @@ export type TestCasesSummary = {
   platform?: string
   rejected: number
   with_scripts: number
+  with_scripts_platform?: number
   android_scripts: number
   ios_scripts: number
   total_script_files: number
+  outdated_scripts?: number
   automatable_approved: number
+  manual_only?: number
+  by_category?: Record<string, number>
+  by_scenario_type?: Record<string, number>
+  approval_summary?: { counts?: { blocked_by_qa?: number }; [key: string]: any }
   modules_count: number
   figma_flows: string[]
 }
@@ -1129,6 +1144,43 @@ export const api = {
       body: JSON.stringify(body),
     }),
   workers: () => request<{ total: number; items: WorkerSummary[] }>('/api/workers'),
+  iosExecutionConfig: (projectId?: number) =>
+    request<{
+      project_id: number
+      scope: string
+      url_scope?: string
+      appium_url: string
+      device_udid: string
+      preferred_device_udid?: string
+      ssh_user?: string
+      global_appium_url?: string
+      project_appium_url?: string
+    }>(`/api/execution/ios-config${projectId ? `?project_id=${projectId}` : ''}`),
+  saveIosExecutionConfig: (
+    projectId: number,
+    body: {
+      appium_url: string
+      device_udid?: string
+      preferred_device_udid?: string
+      ssh_user?: string
+      project_override?: boolean
+    },
+  ) =>
+    request<{
+      project_id: number
+      scope: string
+      url_scope?: string
+      appium_url: string
+      device_udid: string
+      preferred_device_udid?: string
+      ssh_user?: string
+      global_appium_url?: string
+      project_appium_url?: string
+    }>(`/api/execution/ios-config?project_id=${projectId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }),
   projectMemberships: (projectId: number) =>
     request<ProjectMembership[]>(`/api/auth/projects/${projectId}/memberships`),
   addProjectMembership: (projectId: number, body: { user_email: string; role_slug: string }) =>
@@ -1259,7 +1311,7 @@ export const api = {
   figmaHierarchy: () => request<FigmaHierarchyResponse>('/api/figma/hierarchy'),
   deploymentGates: () => request<DeploymentGatesResponse>('/api/deployment/gates'),
   acceptanceChecklist: () => request<AcceptanceChecklist>('/api/acceptance/checklist'),
-  testCases: (params: Record<string, string | number | boolean | undefined>) => {
+  testCases: (params: Record<string, string | number | boolean | undefined>, signal?: AbortSignal) => {
     const q = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== null && v !== '') q.set(k, String(v))
@@ -1275,7 +1327,7 @@ export const api = {
       summary?: TestCasesSummary
     }>(
       `/api/test-cases?${q}`,
-      { cache: 'no-store' },
+      { cache: 'no-store', signal },
     )
   },
   caseSequence: (caseId: string) =>
@@ -1383,6 +1435,8 @@ export const api = {
       ready_for_approval_case_ids: string[]
       draft_ready_for_approval_case_ids?: string[]
       draft_ready_for_approval_count?: number
+      platform_applicable_draft_count?: number
+      not_applicable_on_platform_count?: number
       blocked_by_qa_case_ids: string[]
     }>(withProject(`/api/test-cases/approval-summary?platform=${platform}`)),
   reconcileTestCaseRules: (body?: { platform?: string; case_ids?: string[] }) =>
@@ -1564,7 +1618,7 @@ export const api = {
     request('/api/locators/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
   generateScripts: (body: any) =>
     request<any[]>('/api/scripts/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
-  scriptsSummary: (params: { platform?: string } = {}) => {
+  scriptsSummary: (params: { platform?: string; signal?: AbortSignal } = {}) => {
     const q = new URLSearchParams()
     if (params.platform) q.set('platform', params.platform)
     const qs = q.toString()
@@ -1592,13 +1646,15 @@ export const api = {
         draft: number
         by_status: Record<string, number>
       }
-    }>(`/api/scripts/summary${qs ? `?${qs}` : ''}`, { cache: 'no-store' })
+    }>(`/api/scripts/summary${qs ? `?${qs}` : ''}`, { cache: 'no-store', signal: params.signal })
   },
-  scripts: (params: Record<string, string | undefined> = {}) => {
+  scripts: (params: { platform?: string; case_id?: string; module?: string; signal?: AbortSignal } = {}) => {
     const q = new URLSearchParams()
-    Object.entries(params).forEach(([k, v]) => v && q.set(k, v))
-    return request<any[]>(`/api/scripts?${q}`, { cache: 'no-store' })
+    Object.entries(params).forEach(([k, v]) => typeof v === 'string' && v && q.set(k, v))
+    return request<any[]>(`/api/scripts?${q}`, { cache: 'no-store', signal: params.signal })
   },
+  script: (id: number, signal?: AbortSignal) =>
+    request<any>(`/api/scripts/${id}`, { cache: 'no-store', signal }),
   updateScript: (id: number, content: string) =>
     request(`/api/scripts/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ content }) }),
   scriptValidation: (params: { platform?: string; ids?: number[]; simulate?: boolean } = {}) => {
@@ -1692,6 +1748,7 @@ export const api = {
       app_package?: string | null
       app_activity?: string | null
       bundle_id?: string | null
+      device_udid?: string | null
       app_build_path?: string | null
       appium_url?: string | null
       sources: Record<string, string | null>

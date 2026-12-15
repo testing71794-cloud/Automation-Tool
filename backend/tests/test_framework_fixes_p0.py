@@ -241,10 +241,10 @@ def test_platform_independence_and_platform_mismatch_skipping():
         s_and_iosonly = generate_script_for_case(db, tc_ios, platform="android")
         s_ios_iosonly = generate_script_for_case(db, tc_ios, platform="ios")
 
-        assert compute_script_readiness(db, s_and_cross) == ScriptReadinessStatus.DESIGN_READY
-        assert compute_script_readiness(db, s_ios_cross) == ScriptReadinessStatus.DESIGN_READY
+        assert compute_script_readiness(db, s_and_cross) == ScriptReadinessStatus.READY_FOR_EXECUTION
+        assert compute_script_readiness(db, s_ios_cross) == ScriptReadinessStatus.READY_FOR_EXECUTION
         assert compute_script_readiness(db, s_and_iosonly) == ScriptReadinessStatus.NOT_APPLICABLE
-        assert compute_script_readiness(db, s_ios_iosonly) == ScriptReadinessStatus.DESIGN_READY
+        assert compute_script_readiness(db, s_ios_iosonly) == ScriptReadinessStatus.READY_FOR_EXECUTION
 
         plan_and = validate_script_run_plan(db, proj.id, platform="android", case_ids=["AUTO-PLAT-001", "AUTO-PLAT-002"])
         assert [x["case_id"] for x in plan_and["executable"]] == ["AUTO-PLAT-001"]
@@ -654,7 +654,7 @@ def test_controlled_vs_uncontrolled_prerequisites():
 
         s_ctrl = generate_script_for_case(db, tc_ctrl, platform="android")
         s_unctrl = generate_script_for_case(db, tc_unctrl, platform="android")
-        assert compute_script_readiness(db, s_ctrl) == ScriptReadinessStatus.DESIGN_READY
+        assert compute_script_readiness(db, s_ctrl) == ScriptReadinessStatus.READY_FOR_EXECUTION
         assert compute_script_readiness(db, s_unctrl) == ScriptReadinessStatus.BLOCKED
         assert "Other log in failure" in Path(s_unctrl.file_path).read_text(encoding="utf-8")
 
@@ -751,6 +751,7 @@ def test_android_and_remote_ios_routing_and_reporting_classification(tmp_path: P
         assert summary["Navigation Failed"] == 1
         assert summary["Product Assertion Failed"] == 1
         assert summary["Skipped (Platform Mismatch)"] == 1
+        assert summary["Overall Run Rate % (this run)"] == 40.0
         # Product pass rate excludes navigation_failure -> 2 / (2 + 1) = 66.67% (NOT 2/4 = 50%)
         assert summary["Product Pass Rate % (completed valid checks)"] == 66.67
 

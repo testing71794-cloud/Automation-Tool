@@ -212,7 +212,13 @@ def _lifecycle_stage(loc: Locator) -> str:
     """Distinguish proposed, implemented (Figma/dev), and runtime-verified locators honestly."""
     if loc.verification_status == "verified" and loc.last_verified_at is not None:
         return "runtime_verified"
-    if loc.source in {"figma_extracted", "figma_sync", "figma_export", "developer_provided"} or loc.verification_status in {
+    if loc.source in {
+        "figma_extracted",
+        "figma_sync",
+        "figma_export",
+        "developer_provided",
+        "source_code",
+    } or loc.verification_status in {
         "figma_extracted",
         "developer_provided",
     }:

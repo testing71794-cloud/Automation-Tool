@@ -145,7 +145,8 @@ def _classify_run_metrics(execution: Execution, ordered: list[ExecutionResult]) 
         if valid_product_total
         else None
     )
-    executed = passed + failed + blocked + skipped + infra
+    # Platform-inapplicable cases are reported separately and are not pass/fail attempts.
+    executed = passed + failed + blocked + (skipped - skipped_platform) + infra
     overall_rate = round((passed / executed) * 100, 2) if executed else None
     return {
         "passed": passed,

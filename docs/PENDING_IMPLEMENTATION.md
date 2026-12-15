@@ -1,4 +1,66 @@
+## Project 7 — post readiness/iOS parity fix — 2026-12-15
+
+- Live **Verify Appium Session** on a selected connected iPhone (Mac Appium + WDA signing) to enable Start Execution — inventory alone is insufficient.
+- Genuine residual: `AUTO-UI-0095` usable Automation ID for `onboarding_link_terms`; `0356`/`0357` Privacy Policy recipe/oracle; optional iOS locators for Design Ready `0025`/`0377`.
+- Do **not** re-run full eligibility on every module switch (expensive ~2.5 s); rely on cached readiness + targeted invalidation after locator/QA/DFD/script changes.
+- Triage unrelated `test_keyboard_obstruction_field_only_vs_submission_semantics` if still failing.
+
+## Project 7 — post script-quality dual-platform sync — 2026-12-15
+
+- Superseded by readiness fix above for Ready/Pending Dev ID/iOS script counts.
+- Still needed historically noted: controlled failure fixtures; ON_02G recipes; live XCUITest verify.
+
+## Project 7 — post QA-1768–1817 resolve — 2026-12-15
+
+- Open product QAs for this batch: **none** (all nine closed).
+- Still needed for automation: provision `FIXTURE_CONTROLLED_BACKEND_FAILURE` (12 cases); approve Figma/developer ON_02G locators + recipes for `0356`/`0357`; provision unregistered-email fixture (QA-1813 answered “none available”).
+- Optional: soft-refresh Execution so Blocked tile matches live readiness (0 Blocked).
+
+## Portal-wide remote iOS — live follow-up — 2026-12-15
+
+- Save portal-wide Appium URL in Settings → Devices & Workers (seeded from any existing project URL on first read). Optionally set Mac SSH user (e.g. `pratima`) with key-based SSH so inventory lists connected UDIDs.
+- On Mac: keep Appium on `0.0.0.0:4723` `/wd/hub`; trust/connect the iPhone to use (e.g. Xr `00008020-…`). Execution: select that connected device — do not require the old Project 7 offline UDID.
+- Session-verified status still needs a successful XCUITest/WDA smoke/run; inventory alone is not session proof.
+
+## Project 7 — 24 blocked remediation follow-up — 2026-12-15
+
+- **Provision** approved controlled backend failure fixture `FIXTURE_CONTROLLED_BACKEND_FAILURE` per QA-1764/1765 for **12** Android cases (`0066`–`0074`, `0370`–`0375`).
+- **ON_02G**: approve Figma/developer locators for in-app Privacy Policy webview (`0356`) and clarify persistence evidence screen for back-navigation (`0357`).
+- Former open product QAs **1768–1817 resolved** — see latest section above and `docs/PROJECT7_QA_1768_1831_AUDIT.md`.
+- iOS: still **0** approved locator rows — no iOS scripts until mappings supplied. Android readiness live: **76 Design Ready / 46 Pending Dev ID / 0 Blocked / 4 N/A** (fixture/ON_02G residuals remain in semantic_json).
+
+## Project 7 QA-1768–1831 follow-up — 2026-12-15 (historical)
+
+- Obtain approved iOS locator mappings before generating iOS scripts. Do not reactivate 69 superseded cases.
+
+
 # Pending implementation
+
+## Latest source audit — 2026-12-15
+
+- Restore reachable local services and verify the Test Cases and Scripts pages/buttons in the browser; last check returned `ERR_CONNECTION_REFUSED` on Vite `127.0.0.1:5173`.
+- Resolve Android readiness blockers by case: missing executable recipes (9), controlled failure fixtures (6), required locators (6), unsupported/missing focus/keyboard assertions (3), unsupported password-mask assertions (2), plus the remaining path prerequisite. Exact 26 IDs are listed in the latest source-audit section of `docs/HANDOVER.md`.
+- Obtain approved iOS Automation IDs for the 123 applicable cases. Current Project 7 has zero approved iOS locator rows, so no iOS scripts are eligible.
+- Current counts supersede older snapshots below: 202 records = 133 active (123 approved, 10 draft) + 69 superseded. Six Figma-evidence-backed drafts AUTO-UI-0397, AUTO-UI-0400–0404 were added. Android 66 approved eligible / 126 active script rows / 56 Design Ready / 46 Pending Developer ID / 20 Blocked / 4 N/A; overall active eligibility is 52 Pending Locators and 11 Pending Automation Recipe. iOS 0 eligible / 0 scripts / 129 Pending Locators / 4 N/A. Preserve historical state.
+
+## Current continuation — Universal generation/platform automation — 2026-12-15
+
+- Project 7 remains 195 rows: 126 active (122 approved, 4 draft) and 69 superseded historical. No case or DB writes were made in this continuation; integrity and FK checks pass. Do not reactivate historical rows.
+- Current active categories: UI 31, navigation/transition 32, positive 3, field validation 24, negative 6, integration 1, data persistence 1, business logic 10, state-based 8, functional 1, error handling 4, permission 1, recovery 4.
+- Android: 53 eligible scripts, 43 pending locators, 26 manual only, 4 N/A; 100 historical/current registry rows retained. iOS: 96 pending locators, 26 manual only, 4 N/A; 0 eligible scripts/locators.
+- Android offline collection and static validation succeeded; UI build and targeted backend tests pass. No physical device run.
+- **Next:** restore reachable local processes on ports 5173 and 8000, then verify the actual portal operations (Generate Selected, Review, Improve, Fix Coverage). Obtain approved iOS mappings before creating iOS scripts.
+
+The preceding task-1238 status below is retained as historical evidence; its host-health statements do not describe the current continuation.
+
+## Current Project 7 task-1238 handoff — 2026-12-15
+
+- QA-1757..QA-1766 are approved and reflected in the updated cases; QA-1756 remains dismissed with history. Project 7 has 195 TestCase records: 126 active and 69 superseded historical. Do not reactivate the 69 historical rows.
+- Vite `/api` proxy and backend health are 200 after restarting the existing `.venv` Uvicorn service. Root cause was a stopped/unreachable backend target (`ETIMEDOUT`), with no backend traceback for page load.
+- Regression fix: superseded cases are excluded from `automation_eligible=true`, including `lifecycle=all` queries. Targeted pytest and diff checks pass.
+- Android manifest has 122 active platform-applicable cases and 100 registered scripts with existing files. 26 active cases remain Manual Only; controlled-fixture cases remain blocked. iOS project scripts/locators remain unavailable.
+- Authenticated Preview and Generate All had live 200 responses before this resume; current host health/page checks return 200. Computer Use stopped on Escape, so live UI clicks for Generate Selected, Review, Improve and Fix Coverage are still pending. API mutations without the portal auth session return 401.
+- AI semantic calls remain gated by available provider credits/workspace permissions. No broader suite run or iOS generation was performed.
 
 Verbatim requirement (do not treat this file as authorization to run device tests or live Figma calls):
 
@@ -69,3 +131,15 @@ Updated **2026-12-06** after Master Agent safe takeover & Phase 1–3 completion
 - ~~`tests/test_device_capture.py` FK failure~~ fixed 2026-12-07 (fixture now creates the parent test case and calls `link_approved_capture`).
 - Developer locator document (2026-12-07): QA must approve the 9 direction answers (QA-0194 launch first; 176, 187–191, 193 onboarding; 277 conflict) and answer QA-0300..0316. Developer must confirm 19 multi-token shorthand identifiers (QA-0313) and give IDs for 3 device-visible elements (QA-0314..0316). 23 doc screens (More menu, settings, printer setup/settings/firmware, AI tool flows) have no Figma JSON frame — their developer IDs cannot be attached until those frames are imported. Developer IDs are not device-verified: installed build 1.0.4 exposes no app resource-ids; a QA build with `Semantics.identifier` enabled is required. Still-open direction-type questions: QA-0001..0004 (animation prototypes, AI drafts), splash durations QA-0177/0183..0186/0192, QA-0278 (signup failure — needs real form submission), QA-0279 (video frames — open), QA-0280 (printer connection prompt — needs a printer).
 - Demo DFD v1 is extracted and compared (13 match / 2 dfd_only / 0 conflicts) but still `draft`: QA must approve it before DFD-based auto-resolution applies.
+
+## LEAVLY Source-Only Onboarding Audit — 2026-12-15
+
+- Staged the supplied archive unchanged at `data/source_imports/leavly/8fbd1c0f6d75635b/`; SHA-256 `8fbd1c0f6d75635bb871fc611a2b439651c2a546db6732a438737a568c7679e2`. CRC/path checks clean. Full per-file SHA/CRC inventory and source traceability are in `artifact_manifest.json`; analysis is in `onboarding_dry_run.md`; rollback steps in `ROLLBACK.md`.
+- LEAVLY already exists as active empty Project 8. No DB entities were imported. Pre-import backup `data/backups/portal_pre_leavly_20261215T093733Z.db` is integrity `ok`; backup and current DB rows compare equal, FK violations 0. Project 7 was not modified by this audit; 6,991 existing artifact hashes matched.
+- An earlier audit snapshot says 402 elements / 143 nav flows, while backup/current DB say 443 / 147; source/time of this discrepancy is unknown. No restore/reconciliation was attempted.
+- Source-derived candidate families and provisional Android/iOS IDs are recorded, but 0 cases/scripts are committed. Current Screen schema requires a Figma node; locator policy does not approve code-sourced IDs. Complete onboarding awaits explicit approval for additive Source Code evidence mode. Existing Figma-first policy remains unchanged. No code, policy, or DB schema was modified. Native tests/builds/device runs were not rerun.
+## Cursor handoff — Project 7 QA-1768–QA-1831 — 2026-12-15
+
+- Finish the partial audit in `docs/PROJECT7_QA_1768_1831_AUDIT.md`; leave the nine evidence gaps open until QA supplies product decisions. Do not rerun the one-time helper or regenerate the suite.
+- Fix/verify the two confirmed framework defects and investigate the three policy/API-contract test mismatches listed in the audit report. Re-run focused tests, integrity/idempotency, project isolation, performance and current Android/iOS script coverage.
+- Verify Project 8's concurrent audit trail before further DB operations. Current P7 counts and backup are in the report; refresh all live counts before completion.

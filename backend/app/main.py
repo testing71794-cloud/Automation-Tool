@@ -13,6 +13,7 @@ from app.api.auth_routes import router as auth_router
 from app.api.device_capture_routes import router as device_capture_router
 from app.api.dfd_routes import router as dfd_router
 from app.api.reference_doc_routes import router as reference_docs_router
+from app.api.source_onboarding_routes import router as source_onboarding_router
 from app.api.routes import router
 from app.api.worker_routes import router as workers_router
 from app.config import ensure_directories, settings
@@ -63,6 +64,7 @@ def create_app() -> FastAPI:
     app.include_router(reference_docs_router, prefix=settings.api_prefix)
     app.include_router(device_capture_router, prefix=settings.api_prefix)
     app.include_router(ai_router, prefix=settings.api_prefix)
+    app.include_router(source_onboarding_router, prefix=settings.api_prefix)
 
     from app.database import SessionLocal
     from app.services.ai.jobs import recover_interrupted_jobs

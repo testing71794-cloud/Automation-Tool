@@ -23,7 +23,6 @@ from app.services.figma_api_parse import (
     normalize_figma_node_id,
 )
 from app.services.figma_client import resolve_figma_token
-from app.services.figma_locator_sync import sync_locators_strict_from_figma
 from app.services.figma_rate_limit import FigmaHttpClient
 
 
@@ -240,7 +239,12 @@ def refresh_screen_from_figma(
     )
     db.commit()
 
-    sync_res = sync_locators_strict_from_figma(db, project_id, platform=platform)
+    from app.services.figma_locator_sync import sync_figma_locators_for_platforms
+
+    # Refresh both platform locator rows from the same Figma evidence (strategy differs by platform).
+    multi = sync_figma_locators_for_platforms(db, project_id, platforms=("android", "ios"))
+    sync_res = (multi.get("by_platform") or {}).get((platform or "android").strip().lower(), multi)
+    sync_res = {**sync_res, "multi_platform": {"platforms": multi.get("platforms"), "added_count": multi.get("added_count")}}
     invalidate_dashboard_cache(project_id)
 
     return {

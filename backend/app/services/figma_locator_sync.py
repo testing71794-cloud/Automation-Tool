@@ -406,7 +406,10 @@ def sync_locators_strict_from_figma(
         if row.source == "device_captured":
             continue
         if row.source not in FIGMA_PROVENANCE_SOURCES:
-            # Flag non-Figma-provenance rows explicitly (Appium must not own production locators)
+            # Preserve developer-provided provenance (LOC-PRIORITY-001). Only flag device/other
+            # non-Figma rows — never demote usable developer IDs during a Figma sync pass.
+            if row.source == "developer_provided":
+                continue
             if row.provenance_status != "non_figma_unverified":
                 row.provenance_status = "non_figma_unverified"
             continue
@@ -481,6 +484,45 @@ def sync_locators_strict_from_figma(
             f"Strict Figma sync complete: +{len(added)} added, {len(modified)} modified, "
             f"{len(removed)} removed, {len(marked_stale)} marked stale, "
             f"{len(duplicate_same_screen)} same-screen duplicate(s)."
+        ),
+    }
+
+
+def sync_figma_locators_for_platforms(
+    db: Session,
+    project_id: int,
+    *,
+    platforms: tuple[str, ...] | list[str] = ("android", "ios"),
+) -> dict[str, Any]:
+    """Sync the same Figma element Automation IDs into each platform with platform-appropriate strategies.
+
+    Figma values are preserved exactly; Android typically uses ``ID`` (Flutter Semantics) while iOS
+    uses ``ACCESSIBILITY_ID``. Does not invent identifiers, copy developer-only rows, or fabricate
+    device-captured mappings. Each platform remains independently eligible for automation.
+    """
+    plats = tuple(
+        dict.fromkeys(
+            p.strip().lower()
+            for p in (platforms or ("android", "ios"))
+            if str(p).strip().lower() in {"android", "ios"}
+        )
+    ) or ("android", "ios")
+    by_platform: dict[str, Any] = {}
+    for plat in plats:
+        by_platform[plat] = sync_locators_strict_from_figma(db, project_id, platform=plat)
+    return {
+        "project_id": project_id,
+        "platforms": list(plats),
+        "by_platform": by_platform,
+        "added_count": sum(int(r.get("added_count") or 0) for r in by_platform.values()),
+        "modified_count": sum(int(r.get("modified_count") or 0) for r in by_platform.values()),
+        "removed_count": sum(int(r.get("removed_count") or 0) for r in by_platform.values()),
+        "marked_stale_count": sum(int(r.get("marked_stale_count") or 0) for r in by_platform.values()),
+        "missing_figma_id_count": sum(int(r.get("missing_figma_id_count") or 0) for r in by_platform.values()),
+        "message": (
+            "Strict Figma multi-platform sync complete for "
+            + ", ".join(plats)
+            + f": +{sum(int(r.get('added_count') or 0) for r in by_platform.values())} added across platforms."
         ),
     }
 
@@ -777,21 +819,25 @@ def validate_script_figma_provenance(db: Session, script: GeneratedScript) -> li
     unapproved fallback XPath selectors, and stale/duplicate/unresolved mappings.
     """
     issues: list[str] = []
-    tc = db.scalar(
-        select(TestCase).where(
-            TestCase.project_id == script.project_id,
-            TestCase.case_id == script.case_id,
-        )
-    )
-    case_locs = list(
-        db.scalars(
-            select(Locator).where(
-                Locator.project_id == script.project_id,
-                Locator.case_id == script.case_id,
-                Locator.platform == script.platform,
-            )
-        ).all()
-    )
+    cache_key = (int(script.project_id), str(script.platform or "android"))
+    cache = db.info.setdefault("_figma_script_provenance_cache", {})
+    cached = cache.get(cache_key)
+    if cached is None:
+        tc_map = {
+            row.case_id: row for row in db.scalars(
+                select(TestCase).where(TestCase.project_id == script.project_id)
+            ).all()
+        }
+        locs_by_case: dict[str, list[Locator]] = {}
+        for loc in db.scalars(select(Locator).where(
+            Locator.project_id == script.project_id, Locator.platform == script.platform
+        )).all():
+            if loc.case_id:
+                locs_by_case.setdefault(loc.case_id, []).append(loc)
+        cached = {"test_cases": tc_map, "locators_by_case": locs_by_case}
+        cache[cache_key] = cached
+    tc = cached["test_cases"].get(script.case_id)
+    case_locs = cached["locators_by_case"].get(script.case_id, [])
 
     from app.services.developer_locators import (
         PROV_SUPERSEDED_BY_FIGMA,

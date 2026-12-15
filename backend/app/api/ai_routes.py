@@ -1,6 +1,7 @@
 """AI Configuration (admin) + contextual AI actions, module suggestions and async AI jobs."""
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -16,6 +17,7 @@ from app.services.ai.errors import AiError
 from app.services.ai.providers import CursorProvider
 from app.services.dashboard_cache import invalidate_dashboard_cache
 
+logger = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(enforce_route_auth)])
 
 
@@ -206,6 +208,14 @@ def _run_ai_action(m: Any, action: str, payload: dict[str, Any], project: Projec
         raise HTTPException(404, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 — return actionable sanitized detail instead of opaque HTTP 500
+        from app.services.ai.guard import scrub_text
+
+        logger.exception("AI action '%s' failed for project %s", action, getattr(project, "id", None))
+        detail = scrub_text(str(exc), 300) or type(exc).__name__
+        raise HTTPException(500, f"AI action '{action}' failed ({type(exc).__name__}): {detail}") from exc
     return res
 
 

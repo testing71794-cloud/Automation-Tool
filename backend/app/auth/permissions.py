@@ -207,6 +207,8 @@ ROUTE_AUTH_RULES: list[tuple[str, Pattern[str], str | None]] = [
     ("GET", re.compile(r"^/devices/[^/]+/packages$"), "execution:read"),
     ("POST", re.compile(r"^/execution/preflight$"), "execution:read"),
     ("GET", re.compile(r"^/execution/app-config$"), "execution:read"),
+    ("GET", re.compile(r"^/execution/ios-config$"), "execution:read"),
+    ("PUT", re.compile(r"^/execution/ios-config$"), "execution:start"),
     ("POST", re.compile(r"^/execution/prepare$"), "execution:start"),
     ("POST", re.compile(r"^/execution/start$"), "execution:start"),
     ("POST", re.compile(r"^/execution/scripts/start$"), "execution:start"),

@@ -1,11 +1,13 @@
 """NAV-PATH-001 — deterministic navigation completeness validation and correction (zero AI).
 
 Every test case must be self-contained: clean-state init → app launch → every intermediate screen
-(verified before the next action) → Figma-located navigation actions → target screen → case actions.
+(verified before the next action) → actionable navigation → target screen → case actions.
 
-Launch-to-target paths are resolved only from confirmed navigation edges (Figma, QA-approved,
-Approved Knowledge Base Rule same-screen edges). Missing or ambiguous navigation is never assumed:
-the case is reported ``blocked_by_qa`` with QA clarification references.
+Launch-to-target paths are resolved only from confirmed navigation edges (Figma, approved DFD,
+source-code evidence, QA-approved, Approved Knowledge Base Rule same-screen edges). Missing or
+ambiguous navigation is never assumed: the case is reported ``blocked_by_qa`` with QA clarification
+references. Evidence mode is project-scoped (design / source / hybrid); Figma-only wording and
+gates apply only when design evidence is the project's navigation source of truth.
 """
 from __future__ import annotations
 
@@ -19,7 +21,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Element, GeneratedScript, Locator, NavFlow, QAClarification, Screen, TestCase
+from app.models import Element, GeneratedScript, Locator, NavFlow, Project, QAClarification, Screen, TestCase
 from app.services.developer_locators import SOURCE as DEVELOPER_SOURCE, is_usable_developer_locator
 from app.services.figma_locator_sync import FIGMA_PROVENANCE_SOURCES
 from app.services.knowledge import (
@@ -29,6 +31,15 @@ from app.services.knowledge import (
     RESOLUTION_SOURCE_KB_RULE,
     ensure_nav_path_kb_rule,
 )
+
+EVIDENCE_MODE_DESIGN = "design"
+EVIDENCE_MODE_SOURCE = "source"
+EVIDENCE_MODE_HYBRID = "hybrid"
+_SOURCE_NODE_PREFIXES = ("src:", "source:")
+_SOURCE_EDGE_EVIDENCE = frozenset({"source_code", "source_extracted", "source_extracted_edge"})
+_LAUNCH_TRIGGER_RE = re.compile(r"^\s*(launch|app\s*launch|cold\s*start|start)\s*$", re.I)
+# Shell/chrome surfaces (tab bars, global alerts) are present after launch; not separate destinations.
+CHROME_SCREEN_CODES = frozenset({"navigation", "global_status", "operation_status"})
 STATUS_COMPLETE = "complete"
 STATUS_INCOMPLETE = "incomplete"
 STATUS_BLOCKED = "blocked_by_qa"
@@ -68,6 +79,9 @@ _EVIDENCE_RANK = {
     "qa_clarification": 0,
     "clarified": 0,
     "approved_dfd": 0,
+    "source_code": 0,
+    "source_extracted": 0,
+    "source_extracted_edge": 0,
     "visual_navigation_route": 1,
     "documentation_connector": 1,
     "documentation_map_row": 2,
@@ -78,6 +92,76 @@ _BAD_LOCATOR_STATUSES = {"stale", "duplicate", "missing", "invalid", "superseded
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def is_chrome_screen(screen: Screen | None) -> bool:
+    """True for shell chrome (tabs/global alerts) that appear after launch without a dedicated route."""
+    if screen is None:
+        return False
+    code = (screen.screen_code or "").strip().lower()
+    if code in CHROME_SCREEN_CODES:
+        return True
+    node = (screen.figma_node_id or "").strip().lower()
+    return any(node.endswith(f":{c}") or f":{c}:" in node for c in CHROME_SCREEN_CODES)
+
+
+def detect_project_evidence_mode(db: Session, project_id: int, screens: dict[int, Screen] | None = None) -> str:
+    """Classify project navigation evidence: design (Figma), source (src:* nodes), or hybrid."""
+    project = db.get(Project, project_id)
+    has_figma = bool(project and (project.figma_file_key or project.figma_file_url))
+    rows = screens or {
+        s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
+    }
+    source_nodes = 0
+    for sc in rows.values():
+        node = (sc.figma_node_id or "").strip().lower()
+        if node.startswith(_SOURCE_NODE_PREFIXES):
+            source_nodes += 1
+    has_source = source_nodes > 0
+    if has_figma and has_source:
+        return EVIDENCE_MODE_HYBRID
+    if has_source and not has_figma:
+        return EVIDENCE_MODE_SOURCE
+    return EVIDENCE_MODE_DESIGN
+
+
+def _normalize_edge_trigger(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize string/source triggers into the dict shape expected by _edge_action."""
+    raw = payload.get("trigger")
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        label = raw.strip()
+        if _LAUNCH_TRIGGER_RE.match(label):
+            return {"type": "AFTER_TIMEOUT", "name": label, "label": label, "source_trigger": label}
+        return {"type": "ON_CLICK", "name": label, "label": label, "source_trigger": label}
+    return {}
+
+
+def _source_launch_destination(ctx: dict[str, Any], flow_rows: dict[int, NavFlow]) -> int | None:
+    """Unique Home/launch destination from source-code launch edges (never invents a screen)."""
+    screens = ctx["screens"]
+    dests: set[int] = set()
+    for f in flow_rows.values():
+        payload = _loads(f.steps_json, {})
+        evidence = str(payload.get("evidence") or payload.get("kind") or "").strip().lower()
+        if evidence not in _SOURCE_EDGE_EVIDENCE and not str(f.flow_key or "").startswith("source.nav."):
+            continue
+        if f.to_screen_id not in screens:
+            continue
+        trig = payload.get("trigger")
+        trig_txt = ""
+        if isinstance(trig, str):
+            trig_txt = trig.strip()
+        elif isinstance(trig, dict):
+            trig_txt = str(trig.get("name") or trig.get("label") or trig.get("source_trigger") or "").strip()
+        from_sc = screens.get(f.from_screen_id) if f.from_screen_id in screens else None
+        from_code = (from_sc.screen_code or "").lower() if from_sc else ""
+        if _LAUNCH_TRIGGER_RE.match(trig_txt) or (
+            from_code in {"app_entry", "launch", "splash"} and trig_txt.lower() in {"", "launch", "start"}
+        ):
+            dests.add(int(f.to_screen_id))
+    return dests.pop() if len(dests) == 1 else None
 
 
 def _loads(raw: str | None, default: Any) -> Any:
@@ -301,13 +385,18 @@ def build_nav_path_context(db: Session, project_id: int, *, platform: str = "and
                 continue
             if dp in ("android", "ios") and dp != target_plat:
                 continue
-        trigger = payload.get("trigger") if isinstance(payload.get("trigger"), dict) else {}
+        trigger = _normalize_edge_trigger(payload)
+        # Keep a dict trigger on the payload copy so downstream action resolution is consistent.
+        if trigger and not isinstance(payload.get("trigger"), dict):
+            payload = {**payload, "trigger": trigger}
         edge = {
             "id": f.id,
             "flow_key": f.flow_key,
             "from_screen_id": src,
             "to_screen_id": dst,
-            "evidence": payload.get("evidence"),
+            "evidence": payload.get("evidence") or (
+                "source_code" if str(f.flow_key or "").startswith("source.nav.") else None
+            ),
             "trigger_locator": trigger.get("locatorId"),
             "payload": payload,
         }
@@ -368,6 +457,7 @@ def build_nav_path_context(db: Session, project_id: int, *, platform: str = "and
         "open_nav_by_screen": open_nav_by_screen,
         "clarifs_by_key": by_key,
         "dfd_start_screen_id": _approved_dfd_start_screen(db, project_id, screens),
+        "evidence_mode": detect_project_evidence_mode(db, project_id, screens),
     }
     ctx["entry"] = resolve_entry_screen(ctx, flow_rows)
     return ctx
@@ -398,7 +488,7 @@ def _candidate_entry_screens(ctx: dict[str, Any]) -> list[int]:
 
 
 def resolve_entry_screen(ctx: dict[str, Any], flow_rows: dict[int, NavFlow]) -> dict[str, Any]:
-    """Launch screen: Figma flow starting point → approved DFD start edge → QA-approved answer → unresolved (ask QA)."""
+    """Launch screen: Figma start → approved DFD start → source launch edge → QA-approved → unresolved."""
     screens = ctx["screens"]
     for f in sorted(flow_rows.values(), key=lambda r: r.id):
         payload = _loads(f.steps_json, {})
@@ -406,6 +496,12 @@ def resolve_entry_screen(ctx: dict[str, Any], flow_rows: dict[int, NavFlow]) -> 
             return {"screen_id": f.from_screen_id, "source": "figma_flow_starting_point", "clarification_id": None}
     if ctx.get("dfd_start_screen_id") in screens:
         return {"screen_id": ctx["dfd_start_screen_id"], "source": "approved_dfd_start", "clarification_id": None}
+    # Source-only / hybrid: unique source-code launch edge destination (e.g. Home after local init).
+    mode = ctx.get("evidence_mode") or EVIDENCE_MODE_DESIGN
+    if mode in {EVIDENCE_MODE_SOURCE, EVIDENCE_MODE_HYBRID}:
+        source_dest = _source_launch_destination(ctx, flow_rows)
+        if source_dest is not None:
+            return {"screen_id": source_dest, "source": "source_code_launch", "clarification_id": None}
     q = ctx["clarifs_by_key"].get(LAUNCH_SCREEN_QUESTION_KEY)
     if q is not None and q.status == "approved":
         meta = _loads(q.answer_meta_json, {})
@@ -440,6 +536,12 @@ def _reachable(ctx: dict[str, Any], start: int) -> list[int]:
             if e["to_screen_id"] not in seen:
                 seen.append(e["to_screen_id"])
                 queue.append(e["to_screen_id"])
+    # Source/hybrid chrome (tabs / global alerts) is present after launch without a route edge.
+    mode = ctx.get("evidence_mode") or EVIDENCE_MODE_DESIGN
+    if mode in {EVIDENCE_MODE_SOURCE, EVIDENCE_MODE_HYBRID}:
+        for sid, sc in (ctx.get("screens") or {}).items():
+            if sid not in seen and is_chrome_screen(sc):
+                seen.append(sid)
     return seen
 
 
@@ -483,6 +585,11 @@ def resolve_launch_path(ctx: dict[str, Any], target_screen_id: int) -> list[dict
                 best_cost[dst] = ncost
                 prev[dst] = e
                 heapq.heappush(heap, (ncost, dst))
+    # Source/hybrid: shell chrome (tabs/global alerts) is present after launch with no dedicated route.
+    mode = ctx.get("evidence_mode") or EVIDENCE_MODE_DESIGN
+    target_sc = ctx["screens"].get(target_screen_id)
+    if mode in {EVIDENCE_MODE_SOURCE, EVIDENCE_MODE_HYBRID} and is_chrome_screen(target_sc):
+        return []
     return None
 
 
@@ -662,6 +769,9 @@ def _resolve_semantic_prerequisite(
 
     # Uncontrolled server/toast/system failures cannot be deterministically triggered via input values alone.
     if re.search(r"\bother\b.*\b(?:fail|failure|error)\b", low):
+        # Approved QA may name a controlled backend-failure fixture without provisioning it.
+        # Attach the fixture ref when evidence exists; readiness stays blocked until it is available.
+        fixture_ref = "FIXTURE_CONTROLLED_BACKEND_FAILURE"
         return {
             "kind": "condition_prerequisite",
             "locator_key": None,
@@ -672,6 +782,7 @@ def _resolve_semantic_prerequisite(
             "trigger_name": lbl,
             "semantic_role": "validation_outcome",
             "condition": lbl,
+            "fixture_ref": fixture_ref,
             "requires_fault_injection_or_fixture": True,
             "manual_only": True,
         }
@@ -762,11 +873,17 @@ def _resolve_semantic_prerequisite(
 
 
 def _edge_action(ctx: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any] | None:
-    """Executable/manual action for an edge strictly from Figma/QA evidence; None when unknown."""
+    """Executable/manual action for an edge from Figma/DFD/source/QA evidence; None when unknown."""
     payload = edge.get("payload") or {}
-    trigger = payload.get("trigger") if isinstance(payload.get("trigger"), dict) else {}
+    trigger = _normalize_edge_trigger(payload) if not isinstance(payload.get("trigger"), dict) else payload.get("trigger") or {}
+    evidence = str(edge.get("evidence") or payload.get("evidence") or "").strip().lower()
     ttype = str(trigger.get("type") or "").upper()
     direction = _swipe_direction_from_trigger(trigger, payload)
+    # Source-code launch / automatic transition after local initialization.
+    if evidence in _SOURCE_EDGE_EVIDENCE and (
+        ttype == "AFTER_TIMEOUT" or _LAUNCH_TRIGGER_RE.match(str(trigger.get("name") or trigger.get("label") or ""))
+    ):
+        return {"kind": "auto", "timeout_ms": trigger.get("timeout"), "locator_source": "source_code_launch"}
     if ttype == "AFTER_TIMEOUT" or payload.get("dfd_action") == "auto":
         return {"kind": "auto", "timeout_ms": trigger.get("timeout")}
     if direction and edge.get("evidence") == "approved_dfd" and payload.get("dfd_action") in ("swipe", "swipe_or_tap"):
@@ -919,6 +1036,24 @@ def _edge_action(ctx: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any] | 
                 "value": None,
                 "figma_locator_found": False,
                 "locator_source": "approved_dfd_action",
+                "trigger_name": lbl,
+                "manual_only": True,
+            }
+    # Source-code edges with named actions (tabs, sell, buy, send, etc.).
+    if evidence in _SOURCE_EDGE_EVIDENCE:
+        lbl = _clean_prototype_trigger_label(trigger.get("label") or trigger.get("name") or trigger.get("source_trigger"))
+        if lbl:
+            matched = _developer_tap_for_trigger_name(ctx, edge.get("from_screen_id"), {"name": lbl, "label": lbl})
+            if matched is not None:
+                matched["locator_source"] = matched.get("locator_source") or "source_code"
+                return matched
+            return {
+                "kind": "tap",
+                "locator_key": None,
+                "strategy": None,
+                "value": None,
+                "figma_locator_found": False,
+                "locator_source": "source_code_action",
                 "trigger_name": lbl,
                 "manual_only": True,
             }
@@ -1245,6 +1380,13 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
             }
         )
     if path or target_screen_id == entry:
+        t_meta_target = _transient_screen_meta(ctx, target_screen_id)
+        steps.append(_sync_target(target_screen_id, is_transient=t_meta_target["is_transient"]))
+    elif is_chrome_screen(screens.get(target_screen_id)):
+        # Source/hybrid chrome: launch lands on entry; tab bar / global alert is already present.
+        if entry is not None and entry != target_screen_id:
+            t_meta_entry = _transient_screen_meta(ctx, entry)
+            steps.append(_sync_target(entry, is_transient=t_meta_entry["is_transient"]))
         t_meta_target = _transient_screen_meta(ctx, target_screen_id)
         steps.append(_sync_target(target_screen_id, is_transient=t_meta_target["is_transient"]))
     steps_cache[cache_key] = steps
@@ -1635,12 +1777,20 @@ def _record_status(case: TestCase, validation: dict[str, Any]) -> bool:
         "nav_path_missing": validation["missing"],
         "nav_path_blocking_clarification_ids": validation["blocking_clarification_ids"],
     }
-    if all(meta.get(k) == v for k, v in new.items()):
-        return False
+    changed = not all(meta.get(k) == v for k, v in new.items())
     meta.update(new)
+    # Drop stale launch-path clarif flags once evidence-mode NAV resolves the case.
+    if validation["status"] == STATUS_COMPLETE:
+        if td.get("clarification_required"):
+            td["clarification_required"] = None
+            meta["clarification_required"] = False
+            changed = True
+        if validation.get("expected_path_steps") is not None:
+            td["navigation_path"] = validation["expected_path_steps"]
+            changed = True
+    if not changed:
+        return False
     td["metadata"] = meta
-    if validation["status"] == STATUS_COMPLETE and validation["expected_path_steps"]:
-        td["navigation_path"] = validation["expected_path_steps"]
     case.test_data = _dumps(td)
     return True
 
@@ -1733,8 +1883,13 @@ def _ensure_gap_clarification(
         return existing
     screens = ctx["screens"]
     kind = gap["gap"]
+    mode = ctx.get("evidence_mode") or EVIDENCE_MODE_DESIGN
     options: list[dict[str, Any]] = []
-    evidence: dict[str, Any] = {"rule": NAV_PATH_RULE_ID, "kb_rule_key": NAV_PATH_RULE_KEY}
+    evidence: dict[str, Any] = {
+        "rule": NAV_PATH_RULE_ID,
+        "kb_rule_key": NAV_PATH_RULE_KEY,
+        "evidence_mode": mode,
+    }
     screen_id = None
     if kind == "launch_screen":
         cands = _candidate_entry_screens(ctx)
@@ -1743,36 +1898,62 @@ def _ensure_gap_clarification(
             for s in cands
         ]
         evidence["candidate_screen_ids"] = cands
-        evidence["note"] = "Figma export has no flowStartingPoints/prototypeStartNodeID; candidates are not approvals."
-        question = (
-            "Which screen is displayed first after a clean app launch (Splash/first screen)? "
-            "Figma does not declare a prototype flow starting point."
-        )
+        if mode == EVIDENCE_MODE_SOURCE:
+            evidence["note"] = (
+                "Source-only project: no Figma flowStartingPoints; candidates come from source navigation graph."
+            )
+            question = (
+                "Which screen is displayed first after a clean app launch (after local initialization)? "
+                "No design prototype start node is available for this source-based project."
+            )
+        else:
+            evidence["note"] = (
+                "Figma export has no flowStartingPoints/prototypeStartNodeID; candidates are not approvals."
+            )
+            question = (
+                "Which screen is displayed first after a clean app launch (Splash/first screen)? "
+                "Figma does not declare a prototype flow starting point."
+            )
         reason = f"{NAV_PATH_RULE_ID}: every case must start from the confirmed launch screen."
     elif kind == "edge_action":
         screen_id = gap["from_screen_id"]
         evidence.update({"nav_path_flow_id": gap["flow_id"], "to_screen_id": gap["to_screen_id"]})
         options = action_options(ctx, [screen_id])
+        action_hint = (
+            "approved locator tap, source trigger, or swipe direction"
+            if mode != EVIDENCE_MODE_DESIGN
+            else "Figma locator tap or swipe direction"
+        )
         question = (
-            f"On '{screens[gap['from_screen_id']].name}', what exact action (Figma locator tap or swipe direction) "
+            f"On '{screens[gap['from_screen_id']].name}', what exact action ({action_hint}) "
             f"navigates to '{screens[gap['to_screen_id']].name}'?"
         )
-        reason = f"{NAV_PATH_RULE_ID}: navigation edge has no Figma trigger locator or documented gesture."
+        reason = (
+            f"{NAV_PATH_RULE_ID}: navigation edge has no confirmed trigger locator or documented gesture."
+        )
     elif kind == "unreachable_target":
         screen_id = int(key.rsplit(":", 1)[-1])
         reach = [s for s in (gap.get("reachable_screen_ids") or []) if s != screen_id]
         evidence["reachable_screen_ids"] = reach
         options = action_options(ctx, reach)
+        action_word = "confirmed navigation action" if mode != EVIDENCE_MODE_DESIGN else "Figma action"
         question = (
             f"How is '{screens[screen_id].name}' reached from app launch? Pick the screen it is opened from and the "
-            "Figma action (add any required test data, e.g. 'with invalid credentials', in the answer)."
+            f"{action_word} (add any required test data, e.g. 'with invalid credentials', in the answer)."
         )
         reason = f"{NAV_PATH_RULE_ID}: no confirmed navigation path reaches this screen from launch."
     else:
         if case is None:
             return None
-        question = f"Which Figma screen does test case '{case.case_id}' target?"
-        reason = f"{NAV_PATH_RULE_ID}: test case has no Figma screen mapping."
+        if mode == EVIDENCE_MODE_SOURCE:
+            question = f"Which source-derived screen does test case '{case.case_id}' target?"
+            reason = f"{NAV_PATH_RULE_ID}: test case has no source screen mapping."
+        elif mode == EVIDENCE_MODE_HYBRID:
+            question = f"Which project screen (design or source-derived) does test case '{case.case_id}' target?"
+            reason = f"{NAV_PATH_RULE_ID}: test case has no screen mapping."
+        else:
+            question = f"Which Figma screen does test case '{case.case_id}' target?"
+            reason = f"{NAV_PATH_RULE_ID}: test case has no Figma screen mapping."
     row = QAClarification(
         project_id=ctx["project_id"],
         question_key=key,
@@ -1810,6 +1991,95 @@ def ensure_launch_screen_clarification(db: Session, ctx: dict[str, Any]) -> QACl
     return row
 
 
+def map_source_checklist_case_screens(db: Session, project_id: int) -> dict[str, Any]:
+    """Fill missing TestCase.screen_id from source screen codes using case id/title evidence only."""
+    mode = detect_project_evidence_mode(db, project_id)
+    if mode == EVIDENCE_MODE_DESIGN:
+        return {"mapped": 0, "skipped_mode": mode}
+    by_code = {
+        (s.screen_code or "").lower(): s
+        for s in db.scalars(select(Screen).where(Screen.project_id == project_id, Screen.removed_at.is_(None))).all()
+        if s.screen_code
+    }
+    # Deterministic keyword → source screen_code (sheets vs primary screens distinguished).
+    rules: list[tuple[re.Pattern[str], str]] = [
+        (re.compile(r"purchase|buy\s+seed|buy\s+8h|confirm\s+purchase", re.I), "purchase_review"),
+        (re.compile(r"transfer\s+review|review\s+transfer", re.I), "transfer_review"),
+        (re.compile(r"sell|listing\s+creation|oversell|hours\s+at\s+\$|publish|enter\s+\d|0\.01|15\.5|invalid\s+entry|very\s+large\s+number", re.I), "sell"),
+        (re.compile(r"send\s+(\$|\d)|donate|wallet|payments|money/pto|pto\s+input", re.I), "wallet"),
+        (re.compile(r"cancel\s+preview|marketplace|browse|search|filter|my\s+listings|anonymous\s+listing", re.I), "marketplace"),
+        (re.compile(r"activity|receipt", re.I), "activity"),
+        (re.compile(r"settings|more\s+tab|reset|profile|appearance|light/dark|employee", re.I), "settings"),
+        (re.compile(r"status|alert|error\s+feedback", re.I), "global_status"),
+        (re.compile(r"launch|home|dashboard|install|appium\s+inspector|compare\s+(ui|screens)|rotation|accessibility|font\s+scal", re.I), "dashboard"),
+    ]
+    navigation = by_code.get("navigation")
+    mapped = 0
+    restored_chrome = 0
+    modules_fixed = 0
+    details: list[dict[str, str]] = []
+    cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
+    screens_by_id = {
+        s.id: s
+        for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()
+    }
+    for tc in cases:
+        blob = f"{tc.case_id} {tc.title or ''} {tc.scenario or ''} {tc.steps or ''}"
+        # Only Navigation chrome UI / transition cases — not marketplace cases that mention a tab id.
+        title = tc.title or ""
+        td_raw = tc.test_data or ""
+        if navigation is not None and (
+            re.search(r"Verify consolidated UI elements on Navigation\b", title, re.I)
+            or re.search(r"Navigate to Navigation from app launch", title, re.I)
+            or (
+                re.search(r"[\"']category[\"']\s*:\s*[\"']ui[\"']", td_raw, re.I)
+                and re.search(r"expected_screens[^\]]*\"navigation\"", td_raw, re.I)
+                and re.search(r"navigation_main_tab_", td_raw, re.I)
+                and not re.search(
+                    r"expected_screens[^\]]*\"(?:marketplace|dashboard|sell|wallet|settings|activity)\"",
+                    td_raw,
+                    re.I,
+                )
+            )
+        ):
+            if tc.screen_id != navigation.id:
+                tc.screen_id = navigation.id
+                restored_chrome += 1
+                reason = (
+                    "restore_chrome_transition"
+                    if re.search(r"Navigate to Navigation", title, re.I)
+                    else "restore_chrome_tabs"
+                )
+                details.append({"case_id": tc.case_id, "screen_code": "navigation", "reason": reason})
+        elif tc.screen_id is None:
+            target_code = None
+            for rx, code in rules:
+                if rx.search(blob):
+                    target_code = code
+                    break
+            if target_code:
+                sc = by_code.get(target_code)
+                if sc is not None:
+                    tc.screen_id = sc.id
+                    mapped += 1
+                    details.append({"case_id": tc.case_id, "screen_code": target_code})
+        # Fill unclassified modules from the mapped screen / LEAVLY default.
+        if (tc.module or "").strip() in {"", "Unclassified"}:
+            sc = screens_by_id.get(tc.screen_id) if tc.screen_id else None
+            tc.module = (sc.module_name or sc.name or sc.screen_code or "LEAVLY") if sc else "LEAVLY"
+            modules_fixed += 1
+            details.append({"case_id": tc.case_id, "module": tc.module, "reason": "module_from_screen"})
+    if mapped or restored_chrome or modules_fixed:
+        db.flush()
+    return {
+        "mapped": mapped,
+        "restored_chrome": restored_chrome,
+        "modules_fixed": modules_fixed,
+        "evidence_mode": mode,
+        "details": details,
+    }
+
+
 def apply_nav_path_rule(
     db: Session,
     project_id: int,
@@ -1823,6 +2093,7 @@ def apply_nav_path_rule(
 ) -> dict[str, Any]:
     """Audit (and optionally correct) all cases of ONE project against NAV-PATH-001."""
     ensure_nav_path_kb_rule(db, commit=False)
+    source_map = map_source_checklist_case_screens(db, project_id) if correct else {"mapped": 0}
     ctx = build_nav_path_context(db, project_id, platform=platform)
     stmt = select(TestCase).where(TestCase.project_id == project_id)
     if case_ids:
@@ -1844,8 +2115,10 @@ def apply_nav_path_rule(
     )
     from app.services.test_case_canonical import reconcile_case_canonical_mapping
 
+    # Reconcile after source screen mapping + evidence-mode launch resolution.
     reconcile_internal_mapping_clarifications(db, project_id)
     reconcile_orphan_case_clarifications(db, project_id)
+    ctx = build_nav_path_context(db, project_id, platform=platform)  # refresh after reconcile
 
     for tc in cases:
         if correct:
@@ -1901,12 +2174,22 @@ def apply_nav_path_rule(
             if act.get("kind") == "swipe":
                 ans_text = f"Swipe {act.get('direction')} ({act.get('trigger_name') or 'navigation gesture'})"
             elif act.get("kind") == "auto":
-                ans_text = "Automatic transition (Approved DFD)" if edge.get("evidence") == "approved_dfd" else "Automatic transition (Figma after-timeout)"
+                if edge.get("evidence") == "approved_dfd":
+                    ans_text = "Automatic transition (Approved DFD)"
+                elif str(edge.get("evidence") or "").startswith("source"):
+                    ans_text = "Automatic transition (source-code launch/init)"
+                else:
+                    ans_text = "Automatic transition (Figma after-timeout)"
             elif act.get("kind") == "input":
                 ans_text = f"Input / state action '{act.get('trigger_name') or 'form action'}' (Approved DFD)"
             else:
                 ans_text = f"Tap '{act.get('locator_key') or act.get('trigger_name')}'"
-            src_label = "Approved DFD" if edge.get("evidence") == "approved_dfd" else "Figma"
+            if edge.get("evidence") == "approved_dfd":
+                src_label = "Approved DFD"
+            elif str(edge.get("evidence") or "").startswith("source"):
+                src_label = "Source Code"
+            else:
+                src_label = "Figma"
             meta = _loads(qrow.answer_meta_json, {})
             meta.update(
                 {
@@ -1924,9 +2207,9 @@ def apply_nav_path_rule(
             hist.append(
                 {
                     "ts": _utcnow().isoformat(),
-                    "action": "auto_resolved_figma",
+                    "action": "auto_resolved_nav_evidence",
                     "actor": actor,
-                    "detail": f"Resolved from Figma prototype evidence: {ans_text}",
+                    "detail": f"Resolved from {src_label} evidence: {ans_text}",
                 }
             )
             qrow.history_json = _dumps(hist)
@@ -1981,6 +2264,8 @@ def apply_nav_path_rule(
         "rule": NAV_PATH_RULE_ID,
         "kb_rule_key": NAV_PATH_RULE_KEY,
         "error_nav_kb_rule_key": PERMANENT_NAV_ERROR_RULE_KEY,
+        "evidence_mode": ctx.get("evidence_mode"),
+        "source_screen_mapping": source_map,
         "entry": ctx["entry"],
         "total_cases": len(cases),
         "before": before,

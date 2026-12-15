@@ -113,29 +113,45 @@ def _dismiss(
     db: Session,
     row: QAClarification,
     *,
-    answer: str,
-    source: str,
-    evidence: dict[str, Any],
     actor: str,
-    classification: str,
+    answer: str | None = None,
+    reason: str | None = None,
+    source: str | None = None,
+    evidence: dict[str, Any] | None = None,
+    classification: str | None = None,
 ) -> None:
+    """Dismiss a clarification (evidence-backed auto-resolve or automatic audit).
+
+    Supports both call styles used in this module:
+    - answer/source/classification (Figma/DFD auto-resolve)
+    - reason=… (automatic audit dismissals)
+    """
     from app.services.qa_clarifications import _append_history
 
+    now = _utcnow()
+    ev = evidence or {}
+    text = (answer if answer is not None else reason) or ""
+    src = source or ("Automatic Audit" if reason is not None else SOURCE_FIGMA)
     meta = _loads(row.answer_meta_json, {})
     meta.update(
         {
-            "resolution_source": source,
+            "resolution_source": src,
             "auto_resolved": True,
-            "classification": classification,
-            "resolution_evidence": {**evidence, "classification": classification},
+            "auto_dismissed": True,
+            "resolution_evidence": {**ev, **({"classification": classification} if classification else {})},
         }
     )
-    row.answer = answer
+    if classification:
+        meta["classification"] = classification
+    if reason is not None:
+        meta["dismiss_reason"] = reason
+    row.answer = text
     row.answer_meta_json = _dumps(meta)
     row.status = "dismissed"
     row.approved_by = actor
-    row.approved_at = _utcnow()
-    _append_history(row, "auto_dismissed", actor, f"{source} ({classification}): {answer[:180]}")
+    row.approved_at = now
+    detail = f"{src}" + (f" ({classification})" if classification else "") + f": {text[:180]}"
+    _append_history(row, "auto_dismissed", actor, detail)
     db.flush()
 
 
@@ -423,34 +439,6 @@ _SYSTEM_KEYBOARD_RE = re.compile(
     r"\b(?:system[\s_-]*keyboard|ios[\s_-]*keyboard|android[\s_-]*keyboard|keyboard[\s_-]*(?:key|return|shift|backspace|spacebar|done|next|emoji|dictation))\b",
     re.IGNORECASE,
 )
-
-
-def _dismiss(
-    db: Session,  # noqa: ARG001
-    row: QAClarification,
-    *,
-    reason: str,
-    actor: str,
-    evidence: dict[str, Any] | None = None,
-) -> None:
-    now = _utcnow()
-    meta = _loads(row.answer_meta_json, {})
-    meta.update(
-        {
-            "resolution_source": "Automatic Audit",
-            "auto_dismissed": True,
-            "dismiss_reason": reason,
-            "resolution_evidence": evidence or {},
-        }
-    )
-    row.answer = reason
-    row.answer_meta_json = _dumps(meta)
-    row.status = "dismissed"
-    row.approved_by = actor
-    row.approved_at = now
-    hist = _loads(row.history_json, [])
-    hist.append({"at": now.isoformat(), "action": "auto_dismissed", "actor": actor, "detail": reason[:200]})
-    row.history_json = _dumps(hist)
 
 
 def _resolve_mapping(db: Session, row: QAClarification, screens: dict[int, Screen], actor: str) -> str | None:

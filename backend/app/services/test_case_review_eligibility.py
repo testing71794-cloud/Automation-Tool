@@ -35,6 +35,7 @@ REVIEW_BLOCKED_QA = "blocked_by_qa"
 REVIEW_TECHNICAL = "technical_blocker"
 REVIEW_NOT_APPLICABLE = "not_applicable"
 REVIEW_EXCLUDED_UI = "excluded_automated_coverage"
+REVIEW_SUPERSEDED = "superseded"
 
 
 def _loads(raw: str | None) -> dict[str, Any]:
@@ -76,7 +77,22 @@ def evaluate_test_case_review(
     ctx: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Single-case review envelope for API + Test Case Details dialog."""
+    from app.services.universal_tc_rules import is_active_case
+
     plat = (platform or "android").strip().lower()
+    if not is_active_case(case):
+        return {
+            "case_id": case.case_id,
+            "review_status": REVIEW_SUPERSEDED,
+            "platform": plat,
+            "can_approve": False,
+            "can_resolve_qa": False,
+            "can_revalidate": False,
+            "rule_ids": ["TC-GEN-UNIV-001"],
+            "reasons": ["Superseded historical test case — excluded from active approval & execution."],
+            "blocking_clarification_ids": [],
+            "qa_clarifications": [],
+        }
     approval = (case.approval_status or "draft").strip().lower()
     if approval == "approved":
         return {
@@ -219,11 +235,15 @@ def approval_eligibility_summary(
     platform: str = "android",
     case_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Counts for bulk approval UI (SQLite-backed)."""
+    """Counts for bulk approval UI (SQLite-backed; strictly separates active vs superseded)."""
+    from app.services.universal_tc_rules import is_active_case
+
     stmt = select(TestCase).where(TestCase.project_id == project_id)
     if case_ids:
         stmt = stmt.where(TestCase.case_id.in_(case_ids))
-    rows = list(db.scalars(stmt).all())
+    all_rows = list(db.scalars(stmt).all())
+    rows = [tc for tc in all_rows if is_active_case(tc)]
+    superseded_count = len(all_rows) - len(rows)
     ctx = build_sequence_context(db, project_id, platform=platform)
     counts = {
         REVIEW_APPROVED: 0,
@@ -233,6 +253,7 @@ def approval_eligibility_summary(
         REVIEW_TECHNICAL: 0,
         REVIEW_NOT_APPLICABLE: 0,
         REVIEW_EXCLUDED_UI: 0,
+        REVIEW_SUPERSEDED: superseded_count,
     }
     ready_ids: list[str] = []
     draft_ready_ids: list[str] = []
@@ -255,6 +276,8 @@ def approval_eligibility_summary(
     return {
         "platform": platform,
         "total": len(rows),
+        "active_total": len(rows),
+        "superseded_total": superseded_count,
         "counts": counts,
         "ready_for_approval_case_ids": ready_ids,
         "draft_ready_for_approval_case_ids": draft_ready_ids,

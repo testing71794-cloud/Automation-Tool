@@ -253,6 +253,8 @@ def _test_data_for_insert(candidate: dict[str, Any]) -> str:
     structured = {
         "automation_feasible": candidate.get("automation_feasible"),
         "required_locator_keys": candidate.get("required_locator_keys") or [],
+        "required_element_ids": candidate.get("required_element_ids") or (candidate.get("metadata") or {}).get("required_element_ids") or [],
+        "manual_checks": candidate.get("manual_checks") or (candidate.get("metadata") or {}).get("manual_checks") or [],
         "flow_id": candidate.get("flow_id"),
         "flow_sequence": candidate.get("flow_sequence"),
         "category": candidate.get("category"),
@@ -303,13 +305,21 @@ def parse_structured_test_data(case: TestCase) -> dict[str, Any] | None:
     return None
 
 
-def _automation_tag_for(feasible: str | None, blocked: str | None) -> str:
+def _automation_tag_for(
+    feasible: str | None,
+    blocked: str | None,
+    readiness: str | None = None,
+) -> str:
+    """Keep locator gaps pending; reserve Manual Only for an actual capability limit."""
+    rd = (readiness or "").strip().lower()
+    if any(marker in rd for marker in ("needs_locators", "manual_missing_locators", "pending_locators")):
+        return "Pending Locators"
     if blocked:
-        return "Manual"
+        return "Manual Only"
     label = (feasible or "").strip().lower()
-    if label.startswith("no") or label == "manual only":
-        return "Manual"
-    return "Generated"
+    if label == "manual only":
+        return "Manual Only"
+    return "Automatable"
 
 
 def _screen_module(screen: Screen) -> str:
@@ -723,6 +733,8 @@ def build_navigation_candidate(
     flow_sequence: int | None,
     verified_keys: set[str],
 ) -> dict[str, Any] | None:
+    from app.services.ui_verification_rules import resolve_expected_control_state
+
     ctx = _shared_screen_context(
         screen=screen,
         elements=elements,
@@ -802,7 +814,10 @@ def build_functional_candidate(
     verified_keys: set[str],
     flows: list[NavFlow],
     screen_by_id: dict[int, Screen],
+    approved_qa_rows: list[Any] | None = None,
 ) -> dict[str, Any] | None:
+    from app.services.ui_verification_rules import resolve_expected_control_state
+
     ctx = _shared_screen_context(
         screen=screen,
         elements=elements,
@@ -980,6 +995,7 @@ def build_ui_candidate(
     verified_keys: set[str],
     flows: list[NavFlow],
     screen_by_id: dict[int, Screen],
+    approved_qa_rows: list[Any] | None = None,
 ) -> dict[str, Any] | None:
     """TC-GEN-UNIV-001 Section 2: Exactly one consolidated UI verification case per screen/state/platform variant.
 
@@ -1010,6 +1026,8 @@ def build_ui_candidate(
             )
     if not included:
         return None
+    from app.services.ui_verification_rules import resolve_expected_control_state
+
     ctx = _shared_screen_context(
         screen=screen,
         elements=elements,
@@ -1056,9 +1074,23 @@ def build_ui_candidate(
             "soft_assertion": True,
         }
         if loc_val and et in {"button", "toggle", "checkbox", "link", "tab", "dropdown"}:
-            exec_lines.append(f"[SoftAssert/Appium] Verify '{label}' ({et}, id='{loc_val}') is visible and enabled")
-            expected.append(f"'{label}' is visible and enabled")
-            base_assertion.update({"kind": "visible_and_enabled", "method": "appium"})
+            ctrl_state = resolve_expected_control_state(
+                None,
+                screen.project_id,
+                screen,
+                locator_key=key,
+                automation_id=loc_val,
+                label=label,
+                approved_qa_rows=approved_qa_rows,
+            )
+            if ctrl_state == "disabled":
+                exec_lines.append(f"[SoftAssert/Appium] Verify '{label}' ({et}, id='{loc_val}') is visible and disabled")
+                expected.append(f"'{label}' is visible and disabled")
+                base_assertion.update({"kind": "visible_and_disabled", "method": "appium"})
+            else:
+                exec_lines.append(f"[SoftAssert/Appium] Verify '{label}' ({et}, id='{loc_val}') is visible and enabled")
+                expected.append(f"'{label}' is visible and enabled")
+                base_assertion.update({"kind": "visible_and_enabled", "method": "appium"})
         elif loc_val and et == "input":
             exec_lines.append(f"[SoftAssert/Appium] Verify input '{label}' (id='{loc_val}') is visible, enabled, and shows expected placeholder/state")
             expected.append(f"Input '{label}' is visible, enabled, and matches design state")
@@ -1072,9 +1104,8 @@ def build_ui_candidate(
             expected.append(f"'{label}' is visible")
             base_assertion.update({"kind": "visible", "method": "appium"})
         else:
-            # RULE 1 & RULE 2: do not emit steps, expected results, or manual checks for
-            # ordinary UI elements without a valid Figma or approved developer-provided locator.
-            # Track separately as informational coverage metadata only.
+            # Locator absence affects automation eligibility, never case generation.
+            # Keep a concrete, Figma-traceable manual check without creating a selector.
             excluded_no_locator.append({
                 "element_id": el.id,
                 "element_name": label,
@@ -1082,16 +1113,26 @@ def build_ui_candidate(
                 "figma_node_id": node_ref,
                 "reason": "no_valid_locator",
             })
+            if copy:
+                check = f"Manually verify '{label}' displays the exact approved copy '{copy}'"
+                result = f"'{label}' displays exact approved copy '{copy}'"
+            elif et == "input":
+                check = f"Manually verify input '{label}' is present, editable, and matches its Figma design"
+                result = f"Input '{label}' is present, editable, and matches Figma node '{node_ref or 'unavailable'}'"
+            else:
+                check = f"Manually compare '{label}' ({et}) with its Figma design on '{target}'"
+                result = f"'{label}' ({et}) is present and matches the approved Figma design at node '{node_ref or 'unavailable'}'"
+            exec_lines.append(f"[Manual] {check}")
+            expected.append(result)
+            manual_checks.append(check)
             continue
         assertions.append(base_assertion)
 
-    if available_loc_count == 0:
-        # UI-LOC-001: no verification locator → no automated UI verification case.
-        return None
     locator_keys = _real_figma_locator_keys(included)
+    required_element_ids = [int(el.id) for el in included if el.id is not None]
     feasibility, dims = classify_automation_feasibility(
         has_nav_path=has_nav,
-        total_locator_targets=available_loc_count,
+        total_locator_targets=len(included),
         available_locators=available_loc_count,
         hardware_dependent=bool(ctx["blocked_reason"]),
     )
@@ -1116,18 +1157,18 @@ def build_ui_candidate(
         "navigation_steps_structured": nav_struct,
         "execution_steps": exec_lines,
         "expected_results": expected,
-        "final_expected_outcome": f"All mandatory UI assertions on '{target}' pass; any single mandatory failure fails the case while all remaining elements are still evaluated.",
+        "final_expected_outcome": f"Every meaningful UI element on '{target}' is verified by an approved locator or the listed manual check; any mandatory mismatch fails the case.",
         "expected_screens": [screen.screen_code],
         "actions": [],
         "assertions": assertions,
         "required_locator_keys": locator_keys,
+        "required_element_ids": required_element_ids,
         "locator_refs": _locator_refs_for_elements(included, verified_keys),
         "android": platform in {"android", "both"},
         "ios": platform in {"ios", "both"},
         "automation_readiness": (
-            "draft|hardware_blocked"
-            if ctx["blocked_reason"]
-            else ("draft|locators_available" if available_loc_count else "draft|manual_missing_locators")
+            "draft|hardware_blocked" if ctx["blocked_reason"]
+            else ("draft|pending_locators" if excluded_no_locator else "draft|locators_available")
         ),
         "blocked_reason": ctx["blocked_reason"],
         "clarification_required": clarify,
@@ -1147,7 +1188,10 @@ def build_ui_candidate(
             "excluded_elements_without_locator": excluded_no_locator,
             "excluded_without_locator_count": len(excluded_no_locator),
             "missing_locator_count": len(excluded_no_locator),
-            "coverage_status": "locators_available" if available_loc_count else "no_automated_ui_coverage",
+            "required_element_ids": required_element_ids,
+            "manual_checks": manual_checks,
+            "manual_element_count": len(manual_checks),
+            "coverage_status": "pending_locators" if excluded_no_locator else "locators_available",
             "automation_feasibility": feasibility,
             **dims,
         },
@@ -1231,6 +1275,8 @@ def build_positive_functional_candidate(
     if not resolved_inputs:
         return None
 
+    from app.services.ui_verification_rules import resolve_expected_control_state
+
     ctx = _shared_screen_context(
         screen=screen, elements=elements, flow=flow, flow_sequence=flow_sequence, verified_keys=verified_keys
     )
@@ -1240,18 +1286,40 @@ def build_positive_functional_candidate(
     has_nav = bool(nav_lines)
     nav_lines = [*_NAV_PATH_START_STEPS, *nav_lines[1:]] if nav_lines else _fallback_nav_lines(screen)
 
-    # Prefer a non-error outgoing transition as the documented success destination
-    dest_screen: Screen | None = None
+    # Prefer a non-back, non-error outgoing transition (including sibling states of the same logical form)
+    target_form_key = canonical_logical_form_key(screen)
+    sibling_form_ids = {screen.id}
+    for sid_s, sc_s in screen_by_id.items():
+        if canonical_logical_form_key(sc_s) == target_form_key:
+            sibling_form_ids.add(int(sid_s))
+    dest_candidates: list[tuple[int, Screen]] = []
     for f in flows:
-        if f.from_screen_id != screen.id or not f.to_screen_id:
+        if f.from_screen_id not in sibling_form_ids or not f.to_screen_id:
             continue
         dst = screen_by_id.get(int(f.to_screen_id))
-        if not dst or dst.id == screen.id:
+        if not dst or dst.id == screen.id or dst.id in sibling_form_ids:
             continue
         if re.search(r"\b(invalid|error|wrong|fail|incorrect)\b", f"{dst.name or ''} {dst.screen_code or ''}", re.IGNORECASE):
             continue
-        dest_screen = dst
-        break
+        st = _loads(f.steps_json) or {}
+        if isinstance(st, dict) and st.get("superseded_by"):
+            continue
+        trig = st.get("trigger") if isinstance(st, dict) and isinstance(st.get("trigger"), dict) else {}
+        act_str = f"{st.get('dfd_action') or ''} {trig.get('type') or ''} {trig.get('label') or ''} {st.get('dfd_label') or ''}".lower()
+        if any(skip_tok in act_str for skip_tok in ("back", "forgot", "already have", "don't have", "show password", "hide password", "privacy")):
+            continue
+        rank = 0
+        if f.from_screen_id == screen.id:
+            rank += 1
+        if any(win_tok in act_str for win_tok in ("succeeds", "success", "submit", "sign up", "log in", "send recovery")):
+            rank -= 3
+        if str(dst.screen_code or "").upper().startswith("CR_"):
+            rank -= 2
+        if isinstance(st, dict) and (st.get("dfd_confirmed") or str(st.get("status") or "").lower() == "approved"):
+            rank -= 1
+        dest_candidates.append((rank, dst))
+    dest_candidates.sort(key=lambda item: (item[0], item[1].id))
+    dest_screen: Screen | None = dest_candidates[0][1] if dest_candidates else None
 
     submit_lkey = (submit_el.element_key or submit_loc or _locator_key_for(submit_el)).strip()
     actions: list[dict[str, Any]] = []
@@ -1376,6 +1444,8 @@ def build_independent_scenario_candidates(
     if state_info["state"] != "editable_form":
         return []
 
+    from app.services.ui_verification_rules import resolve_expected_control_state
+
     ctx = _shared_screen_context(
         screen=screen,
         elements=elements,
@@ -1480,6 +1550,7 @@ def build_independent_scenario_candidates(
                 "expected_screens": [screen.screen_code],
                 "actions": [
                     {"kind": "input", "locator_key": lkey, "element_id": el.id, "automation_id": loc_val, "data": pos_data},
+                    *_submit_action(),
                 ],
                 "assertions": [
                     {"kind": "input_accepted", "locator_key": lkey, "automation_id": loc_val, "partition": pos_part},
@@ -1626,7 +1697,7 @@ def build_independent_scenario_candidates(
                     "execution_steps": [
                         f"Confirm screen '{target}' is displayed",
                         f"Enter boundary value/length={bval.get('length_or_value')} ({b_part}) into '{label}'" + (f" (id='{loc_val}')" if loc_val else ""),
-                        *([submit_step] if is_reject else []),
+                        submit_step,
                     ],
                     "expected_results": [
                         (
@@ -1639,7 +1710,7 @@ def build_independent_scenario_candidates(
                     "expected_screens": [screen.screen_code],
                     "actions": [
                         {"kind": "input", "locator_key": lkey, "element_id": el.id, "automation_id": loc_val, "data": bval},
-                        *(_submit_action() if is_reject else []),
+                        *_submit_action(),
                     ],
                     "assertions": (
                         [
@@ -2011,6 +2082,13 @@ def generate_candidates(
         "ui": build_ui_candidate,
         "additional": build_additional_candidate,
     }
+    builder_categories = [category for category in active_categories if category in builders]
+    if any(category in {"positive", "negative", "boundary", "edge", "error_handling"} for category in active_categories):
+        if "functional" not in builder_categories:
+            builder_categories.append("functional")
+    if any(category in {"transition", "alternate_path", "state_transition"} for category in active_categories):
+        if "navigation" not in builder_categories:
+            builder_categories.append("navigation")
 
     next_seq = _next_auto_seq(existing_ids)
     proposed_ids = set(existing_ids)
@@ -2026,6 +2104,15 @@ def generate_candidates(
     skipped_locator_excluded = 0
     from app.services.test_case_sequence import build_sequence_context, element_coverage_breakdown
 
+    from app.models import QAClarification
+    approved_qa_rows = list(
+        db.scalars(
+            select(QAClarification).where(
+                QAClarification.project_id == project_id,
+                QAClarification.status == "approved",
+            )
+        ).all()
+    )
     seq_ctx_android = build_sequence_context(db, project_id, platform="android") if "ui" in active_categories else None
     seq_ctx_ios = build_sequence_context(db, project_id, platform="ios") if "ui" in active_categories else None
 
@@ -2035,8 +2122,10 @@ def generate_candidates(
 
         elements = elements_by_screen.get(screen.id, [])
         if not elements:
+            # Element/locator inventory is needed by the generic UI/input builders,
+            # but approved requirements, DFD, QA, and navigation evidence can still
+            # define valid manual functional scenarios for this screen.
             skipped_empty += 1
-            continue
 
         actionable = [el for el in elements if _is_actionable(el)]
         target = _screen_label(screen)
@@ -2044,7 +2133,7 @@ def generate_candidates(
         flow, sequence = _pick_flow_for_screen(screen, flows, screen_by_id)
         verified = _verified_locator_keys(db, project_id, screen.id)
 
-        for cat in active_categories:
+        for cat in builder_categories:
             if limit is not None and len(candidates) >= limit:
                 break
             # Always gap-fill by screen+category so Convert does not no-op on title collisions
@@ -2055,28 +2144,19 @@ def generate_candidates(
                 existing_titles=titles_by_screen.get(screen.id, set()),
                 existing_categories=existing_categories,
             )
-            if category_covered:
+            if category_covered and cat != "functional":
                 # TC-GEN-UNIV-001: NEVER create a second active UI case with "— gap coverage"
                 # or re-insert an already-covered screen category.
                 skipped_gap += 1
                 continue
-            if cat == "ui" and (seq_ctx_android is not None or seq_ctx_ios is not None):
-                scr_plat = detect_screen_platform(screen)
-                if scr_plat == "ios":
-                    eligible_cnt = len(element_coverage_breakdown(seq_ctx_ios, screen.id).get("eligible") or [])
-                elif scr_plat == "android":
-                    eligible_cnt = len(element_coverage_breakdown(seq_ctx_android, screen.id).get("eligible") or [])
-                else:
-                    eligible_cnt = max(
-                        len(element_coverage_breakdown(seq_ctx_android, screen.id).get("eligible") or []),
-                        len(element_coverage_breakdown(seq_ctx_ios, screen.id).get("eligible") or []),
-                    )
-                if eligible_cnt == 0:
-                    skipped_locator_excluded += 1
-                    continue
+            # UI-LOC-001: locator coverage is an automation/readiness concern,
+            # never a test-case generation gate. build_ui_candidate emits manual
+            # checks for meaningful elements that do not yet have approved IDs.
             # TC-GEN-UNIV-001 Section 0: NEVER suppress functional/scenario generation
             # merely because another test case already exists for the same screen!
 
+            if not elements:
+                continue
             builder = builders[cat]
             while True:
                 case_id = f"{CASE_PREFIX}-{next_seq:04d}"
@@ -2092,6 +2172,7 @@ def generate_candidates(
                 verified_keys=verified,
                 flows=flows,
                 screen_by_id=screen_by_id,
+                **({"approved_qa_rows": approved_qa_rows} if cat == "ui" else {}),
             )
             if not draft:
                 if cat == "ui":
@@ -2129,7 +2210,11 @@ def generate_candidates(
                 return cid_local
 
     # Emit ONE genuine Positive business-operation case per clean logical form screen.
-    if "functional" in active_categories:
+    from app.services.requirement_scenario_resolver import SCENARIO_FAMILIES
+    requested_scenario_families = set(SCENARIO_FAMILIES) if "functional" in active_categories else (
+        set(active_categories).intersection(SCENARIO_FAMILIES)
+    )
+    if "functional" in active_categories or "positive" in active_categories:
         seen_pos_forms: set[tuple[str, str]] = set()
         for screen in sorted(screens, key=lambda s: (0 if is_clean_base_form_screen(s) else 1, _screen_priority_rank(s))):
             if limit is not None and len(candidates) >= limit:
@@ -2226,7 +2311,11 @@ def generate_candidates(
     from app.services.requirement_scenario_resolver import build_requirement_driven_non_input_candidates
     from app.services.test_coverage_inventory import _requirements_for_screen
 
-    if "functional" in active_categories:
+    scenario_qa_clarifications: list[dict[str, Any]] = []
+    seen_scenario_inventory_ids: set[str] = set()
+    scenario_definitions: dict[str, str] = {}
+
+    if requested_scenario_families:
         for screen in screens:
             if limit is not None and len(candidates) >= limit:
                 break
@@ -2240,6 +2329,8 @@ def generate_candidates(
             blocked_r = _hardware_blocked(screen, actionable, flow)
             existing_screen_titles = titles_by_screen.get(screen.id, set())
             for req_cand in build_requirement_driven_non_input_candidates(
+                db=db,
+                project_id=project_id,
                 screen=screen,
                 elements=elements,
                 requirements=reqs,
@@ -2254,6 +2345,10 @@ def generate_candidates(
                 flow_id=flow.flow_key if flow else None,
                 flow_sequence=sequence,
                 next_id_fn=_alloc_case_id,
+                seen_scenario_ids=seen_scenario_inventory_ids,
+                scenario_definitions=scenario_definitions,
+                clarifications=scenario_qa_clarifications,
+                requested_families=requested_scenario_families,
             ):
                 if limit is not None and len(candidates) >= limit:
                     break
@@ -2265,6 +2360,21 @@ def generate_candidates(
                     continue
                 proposed_titles.add(title_key)
                 candidates.append(req_cand)
+
+    # Category-only requests retain only the requested logical family after the shared
+    # functional/navigation builders expand their established candidates.
+    if "functional" not in active_categories and "navigation" not in active_categories:
+        requested_types = set(active_categories)
+        if "ui" in requested_types:
+            requested_types.add("ui_verification")
+        candidates = [
+            candidate for candidate in candidates
+            if (
+                str((candidate.get("metadata") or {}).get("scenario_type") or candidate.get("category") or "")
+                .strip().lower().replace("-", "_").replace(" ", "_") in requested_types
+                or str(candidate.get("category") or "").strip().lower().replace("-", "_").replace(" ", "_") in requested_types
+            )
+        ]
 
     _apply_nav_path_templates(db, project_id, candidates)
     from app.services.generation_evidence import enforce_candidate_evidence
@@ -2289,6 +2399,15 @@ def generate_candidates(
         deduped.append(cand)
     candidates = deduped
 
+    if requested_scenario_families:
+        # Evidence-absent scenario families remain visible as coverage gaps. Only ask
+        # contextual questions when an approved source documents behavior but omits a
+        # required trigger or outcome; never request generic family-wide JSON.
+        pass
+    scenario_qa_clarifications = list({
+        str(item.get("question_key")): item for item in scenario_qa_clarifications if item.get("question_key")
+    }.values())
+
     coverage_report = build_coverage_report(inventory, candidates, duplicate_titles=duplicate_titles)
     active_existing = sum(
         1 for r in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all() if is_active_case(r)
@@ -2298,6 +2417,7 @@ def generate_candidates(
         "existing_active_case_count": active_existing,
         "candidates": candidates,
         "candidate_count": len(candidates),
+        "scenario_qa_clarifications": scenario_qa_clarifications,
         "skipped_existing_title": skipped_title,
         "skipped_existing_screen": skipped_screen,
         "skipped_decorative_only": skipped_decorative,
@@ -2383,8 +2503,8 @@ def insert_candidates(
             expected_result=_expected_text(cand),
             test_type=cand.get("test_type") or "Screen Verification",
             priority=cand.get("priority") or "Medium",
-            automation_tag=_automation_tag_for(
-                cand.get("automation_feasible"), cand.get("blocked_reason")
+            automation_tag=cand.get("automation_tag_override") or _automation_tag_for(
+                cand.get("automation_feasible"), cand.get("blocked_reason"), cand.get("automation_readiness")
             ),
             dfd_reference=cand.get("flow_id"),
             figma_reference=cand.get("screen_code"),
@@ -2514,6 +2634,11 @@ def generate_test_cases(
 
     insert_info = insert_candidates(db, project_id, built["candidates"])
     result.update(insert_info)
+    from app.services.requirement_scenario_resolver import persist_scenario_clarifications
+
+    result["qa_clarifications_created"] = persist_scenario_clarifications(
+        db, project_id, built.get("scenario_qa_clarifications") or []
+    )
     built_after = {**built, "candidate_count": 0, "candidates": []}
     result["generation_preview"] = build_generation_preview(db, project_id, built_after)
     # Re-count after insert for confirmation.
@@ -2717,7 +2842,13 @@ def approve_test_cases(
             # TC-GEN-UNIV-002 Section 8: block Positive/Negative/Field Validation cases with
             # weak visibility-only or enabled-only assertions from passing approval.
             ttype_norm = (row.test_type or "").strip().lower()
-            if ttype_norm in {"positive", "negative", "field validation", "boundary", "edge"}:
+            scenario_meta = meta if isinstance(meta, dict) else {}
+            requires_behavioral_oracle = ttype_norm in {"positive", "negative", "field validation", "boundary", "edge"}
+            requires_behavioral_oracle = requires_behavioral_oracle or (
+                ttype_norm == "functional"
+                and scenario_meta.get("automation_feasibility") == FEASIBILITY_AUTOMATABLE
+            )
+            if requires_behavioral_oracle:
                 asrts = data.get("assertions") or []
                 kinds = {str(a.get("kind") or "").lower() for a in asrts if isinstance(a, dict)}
                 if asrts and kinds.issubset({"visible", "screen_visible", "enabled"}):

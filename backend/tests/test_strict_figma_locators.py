@@ -23,6 +23,7 @@ from app.services.figma_api_parse import normalize_figma_rest_file
 from app.services.figma_locator_sync import (
     list_figma_vs_app_differences,
     record_runtime_verification_result,
+    sync_figma_locators_for_platforms,
     sync_locators_strict_from_figma,
     validate_script_figma_provenance,
 )
@@ -240,6 +241,61 @@ def test_strict_sync_duplicates_change_detection_runtime_mismatch_and_provenance
         assert diffs_other["total_differences"] == 0
 
 
+def test_strict_figma_sync_mirrors_exact_values_to_ios_with_accessibility_strategy():
+    """Same Figma Automation ID must create Android + iOS rows (strategy differs; value exact)."""
+    db = SessionLocal()
+    try:
+        proj = create_project(db, name="MultiPlat Figma Sync", figma_file_key="mp_sync_key")
+        screen = Screen(
+            project_id=proj.id,
+            name="Login",
+            figma_node_id="1:1",
+            screen_code="ON_LOGIN",
+        )
+        db.add(screen)
+        db.flush()
+        el = Element(
+            project_id=proj.id,
+            screen_id=screen.id,
+            element_key="auth_login_btn_submit",
+            figma_component_node="1:2",
+            name="auth_login_btn_submit",
+            type="button",
+        )
+        db.add(el)
+        db.commit()
+
+        res = sync_figma_locators_for_platforms(db, proj.id, platforms=("android", "ios"))
+        assert res["platforms"] == ["android", "ios"]
+        assert res["added_count"] >= 2
+
+        android = (
+            db.query(Locator)
+            .filter(
+                Locator.project_id == proj.id,
+                Locator.platform == "android",
+                Locator.value == "auth_login_btn_submit",
+            )
+            .one()
+        )
+        ios = (
+            db.query(Locator)
+            .filter(
+                Locator.project_id == proj.id,
+                Locator.platform == "ios",
+                Locator.value == "auth_login_btn_submit",
+            )
+            .one()
+        )
+        assert android.strategy == "ID"
+        assert ios.strategy == "ACCESSIBILITY_ID"
+        assert android.value == ios.value == "auth_login_btn_submit"
+        assert android.source == ios.source == "figma_extract"
+        assert android.verification_status == ios.verification_status == "figma_extracted"
+    finally:
+        db.close()
+
+
 def test_strict_figma_locator_api_endpoints_and_schema_v11():
     assert SCHEMA_VERSION >= 11
     ddl = "\n".join(compile_postgresql_ddl())
@@ -253,3 +309,4 @@ def test_strict_figma_locator_api_endpoints_and_schema_v11():
         r_diff = client.get("/api/locators/differences?platform=android")
         assert r_diff.status_code == 200, r_diff.text
         assert "total_differences" in r_diff.json()
+

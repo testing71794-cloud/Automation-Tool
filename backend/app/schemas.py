@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class ProjectOut(BaseModel):
@@ -75,12 +75,14 @@ class TestCaseOut(BaseModel):
     test_data: str | None = None
     expected_result: str | None = None
     test_type: str | None = None
+    scenario_type: str | None = None
     priority: str | None = None
     automation_tag: str | None = None
     dfd_reference: str | None = None
     figma_reference: str | None = None
     scope: str | None = None
     automation_readiness: str | None = None
+    platform_automation: dict[str, Any] | None = None
     source_trace: str | None = None
     serial_no: int | None = None
     dfd_order: int | None = None
@@ -221,6 +223,7 @@ class TestCaseGenerateResult(BaseModel):
     existing_active_case_count: int = 0
     generation_preview: TestCaseGenerationPreview | dict[str, Any] = Field(default_factory=dict)
     candidates: list[TestCaseGenerateCandidate] = Field(default_factory=list)
+    scenario_qa_clarifications: list[dict[str, Any]] = Field(default_factory=list)
     candidate_count: int = 0
     inserted: int = 0
     skipped_existing: int = 0
@@ -416,6 +419,7 @@ class ScriptGenerateRequest(BaseModel):
     case_ids: list[str] = Field(default_factory=list)
     module: str | None = None
     platform: str = "android"
+    platforms: list[str] = Field(default_factory=list)
     bulk_all: bool = False
     only_ready: bool = False
     use_page_object_layout: bool = False
@@ -863,6 +867,11 @@ class ElementOut(BaseModel):
     exclusion_reason: str | None = None
     created_at: datetime
     updated_at: datetime
+
+    @field_validator("excluded_from_ui", mode="before")
+    @classmethod
+    def _coerce_excluded_from_ui(cls, v: Any) -> bool:
+        return bool(v) if v is not None else False
 
     class Config:
         from_attributes = True

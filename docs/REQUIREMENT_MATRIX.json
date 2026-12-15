@@ -1,8 +1,14 @@
 {
   "version": 1,
   "source": "docs/IMPLEMENTATION_STATUS.md and docs/MASTER_SPECIFICATION.md",
+  "latest_handoff": {
+    "scope": "Project 7 Android/iOS script quality — dual-platform Figma locator sync + iOS script generation",
+    "report": "docs/CHECKPOINT.md — Project 7 Android/iOS script quality",
+    "status": "iOS locs 233 / scripts 73 Design Ready; Android 126 hashes preserved; Automatable 73 both platforms; P8 untouched",
+    "date": "2026-12-15"
+  },
   "completion": {
-    "computed_at": "2026-12-14",
+    "computed_at": "2026-12-15",
     "total_requirements": 33,
     "implemented_development_verified": 26,
     "protected_extend_only_spec_15": 1,
@@ -100,9 +106,9 @@
     {
       "spec_section": "10",
       "requirement": "Test case generation (19 columns)",
-      "implementation": "test_generator.py (+ additional category), test_case_export.py",
-      "test": "Moments generate 42 AUTO-UI drafts",
-      "evidence": "data/portal.db test_cases=42",
+      "implementation": "test_generator.py, requirement_scenario_resolver.py, generation_evidence.py, universal_tc_rules.py, knowledge.py; TC-GEN-UNIV-001 evidence-driven scenario policy",
+      "test": "test_functional_scenario_generation.py; test_test_cases_filtering_pagination.py (including lifecycle=all history exclusion); test_master_portal_rules.py; Project 7 integrity and live service checks",
+      "evidence": "docs/CHECKPOINT.md — Task-1238 Resume; Project 7 126 active / 69 superseded / 100 Android GeneratedScript rows; QA-1757..QA-1766 approved; 20 targeted tests passed",
       "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
     },
     {
@@ -141,8 +147,8 @@
       "spec_section": "15",
       "requirement": "Automation execution engine",
       "implementation": "executor.py (protected)",
-      "test": "device runs only with hardware",
-      "evidence": "docs/VALIDATION_RESULTS.md",
+      "test": "test_remote_ios_execution.py (4/4 portal-wide Appium URL + any selected connected UDID preflight); prior connectivity/platform + adb transport suites; XCUITest smoke still pending Mac Appium/WDA",
+      "evidence": "docs/CHECKPOINT.md — Tailscale Mac reachable; Appium 4723 refused 2026-12-15; connectivity uses project Tailscale URL; WDA/bundle verification still pending",
       "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"
     },
     {
@@ -306,10 +312,53 @@
       "status": "PARTIAL — OFFLINE VALIDATION ONLY"
     }
   ],
-  "project_7_script_package_2026_12_10": {"project_id": 7, "approved_android_scripts": 120, "compiled": 120, "collected_strict_markers": 120, "design_ready_pending_runtime": 87, "pending_mandatory_locator_mapping": 33, "skipped_without_driver": 33, "runtime_verified": 0},
-  "project_7_locator_reconciliation_2026_12_10": {"previously_skipped": 33, "recovered": 17, "design_ready": 104, "pending_developer_ids": 8, "pending_qa_input": 8, "strict_pytest_collection": 120, "skipped_without_driver": 16, "mock_positive_and_injected_failure": 17, "runtime_verified": 0},
-  "project_7_editable_field_approval_2026_12_10": {"qa_record_ids": [1419, 1420, 1421, 1422, 1423, 1424, 1425, 1426], "design_ready": 112, "pending_developer_ids": 8, "strict_pytest_collection": 120, "skipped_without_driver": 8, "offline_mock_cases": 8, "injected_field_failures_detected": 24, "runtime_verified": 0},
-  "project_7_android_developer_handoff": {"document": "docs/PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md", "proposed_mappings": 3, "ready_to_send_note": true, "cases_pending_developer_confirmation": 8, "cursor_resume_handoff": "CURSOR.md"},
+  "project_7_script_package_2026_12_10": {
+    "project_id": 7,
+    "approved_android_scripts": 120,
+    "compiled": 120,
+    "collected_strict_markers": 120,
+    "design_ready_pending_runtime": 87,
+    "pending_mandatory_locator_mapping": 33,
+    "skipped_without_driver": 33,
+    "runtime_verified": 0
+  },
+  "project_7_locator_reconciliation_2026_12_10": {
+    "previously_skipped": 33,
+    "recovered": 17,
+    "design_ready": 104,
+    "pending_developer_ids": 8,
+    "pending_qa_input": 8,
+    "strict_pytest_collection": 120,
+    "skipped_without_driver": 16,
+    "mock_positive_and_injected_failure": 17,
+    "runtime_verified": 0
+  },
+  "project_7_editable_field_approval_2026_12_10": {
+    "qa_record_ids": [
+      1419,
+      1420,
+      1421,
+      1422,
+      1423,
+      1424,
+      1425,
+      1426
+    ],
+    "design_ready": 112,
+    "pending_developer_ids": 8,
+    "strict_pytest_collection": 120,
+    "skipped_without_driver": 8,
+    "offline_mock_cases": 8,
+    "injected_field_failures_detected": 24,
+    "runtime_verified": 0
+  },
+  "project_7_android_developer_handoff": {
+    "document": "docs/PROJECT_7_ANDROID_DEVELOPER_HANDOFF.md",
+    "proposed_mappings": 3,
+    "ready_to_send_note": true,
+    "cases_pending_developer_confirmation": 8,
+    "cursor_resume_handoff": "CURSOR.md"
+  },
   "non_device_workflow_evidence": {
     "recorded_at": "2026-12-06",
     "tier": "API/UI + pytest + frontend build (no device, no live Figma call)",
@@ -1805,5 +1854,220 @@
       "Live Figma REST fetch requires authorized run outside Starter-tier 429 window (JSON ingest works offline)",
       "Physical Android/iOS device execution & runtime locator verification require explicit user authorization"
     ]
+  },
+  "scenario_interpretation_project_7_2026_12_15": {
+    "date": "2026-12-15",
+    "status": "IMPLEMENTED; Project 7 dry-run verified; candidate insertion withheld",
+    "framework_changes": [
+      "Generic deterministic interpretation of approved prose and structured Figma, DFD, requirement, QA, KB, and approved navigation evidence",
+      "Resolver-ready scenario construction with exact source references/quotes, cross-source correlation, semantic deduplication, platform gates, active-case conflict QA, and no generic family-wide questions",
+      "Optional scenario_interpretation Cursor task through run_ai_task with compact evidence, schema and quote validation, and provider-failure cooldown",
+      "TC-GEN-UNIV-001 v3 synchronized across policy files and active global KB"
+    ],
+    "project_7_preview": {
+      "candidates": 6,
+      "inserted": 0,
+      "active_cases": 96,
+      "total_cases": 165,
+      "superseded_history": 69,
+      "candidate_counts": {
+        "business_logic": 2,
+        "error_handling": 2,
+        "recovery": 2
+      },
+      "manual_only": 6,
+      "source_refs": [
+        "figma:5458:34147",
+        "dfd_edge:1231",
+        "figma:5458:34165",
+        "dfd_edge:1254",
+        "figma:5458:34180",
+        "figma:5458:34183"
+      ],
+      "qa_1756": "dismissed and retained with history; replaced by QA-1757..QA-1766 (10 open evidence-specific questions)"
+    },
+    "script_reconciliation": {
+      "android_files": 383,
+      "unique_case_headers": 381,
+      "manifest_entries": 131,
+      "manifest_files_present": 129,
+      "file_ids_without_project_case": 216,
+      "manifest_ids_without_project_case": 53,
+      "generated_script_db_rows": 0,
+      "action": "investigated only; no deletion or blind registration"
+    },
+    "data_integrity": {
+      "sqlite_integrity": "ok",
+      "foreign_key_violations": 0,
+      "testcase_rows_match_preserved_backup": true
+    },
+    "tests": {
+      "interpreter_and_functional_resolver": "15 passed",
+      "ui_loc_001": "passed",
+      "known_legacy_failure": "universal policy test expects UI cases without approved locators; UI-LOC-001 excludes them"
+    },
+    "ai_status": {
+      "configured": true,
+      "successful_scenario_outputs": 0,
+      "audit_rows": 110,
+      "reported_tokens": 0,
+      "blockers": [
+        "56 oversized-input isolation blocks",
+        "53 Cursor SDK workspace EPERM failures",
+        "1 quota-exhausted attempt"
+      ]
+    }
+  },
+  "project_7_universal_platform_automation_2026_12_15": {
+    "case_counts": {
+      "before_total": 165,
+      "before_active": 96,
+      "before_historical": 69,
+      "after_total": 195,
+      "after_active": 126,
+      "after_approved_active": 122,
+      "after_draft_active": 4,
+      "after_historical": 69,
+      "added_in_prior_approved_evidence_batch": 30,
+      "added_in_this_continuation": 0
+    },
+    "active_categories": {
+      "ui_verification": 31,
+      "navigation_transition": 32,
+      "positive": 3,
+      "field_validation": 24,
+      "negative": 6,
+      "integration": 1,
+      "data_persistence": 1,
+      "business_logic": 10,
+      "state_based": 8,
+      "functional": 1,
+      "error_handling": 4,
+      "permission": 1,
+      "recovery": 4
+    },
+    "android": {
+      "automatable": 53,
+      "pending_locators": 43,
+      "manual_only": 26,
+      "not_applicable": 4,
+      "eligible_manifest_scripts": 53,
+      "generated_script_registry_rows_preserved": 100,
+      "eligible_cases_without_script": 0,
+      "python_test_files": 383,
+      "offline_pytest_collected": 383
+    },
+    "ios": {
+      "automatable": 0,
+      "pending_locators": 96,
+      "manual_only": 26,
+      "not_applicable": 4,
+      "eligible_manifest_scripts": 0,
+      "registered_scripts": 0,
+      "approved_locators": 0
+    },
+    "validation": {
+      "db_integrity": "ok",
+      "foreign_key_violations": 0,
+      "targeted_backend_regressions": "16 passed",
+      "frontend_build": "passed",
+      "android_offline_collection": "383 collected",
+      "android_static_eligible_scripts": "53 validated",
+      "live_portal": "not verified; requests to 127.0.0.1:5173 and :8000 timed out",
+      "physical_device_execution": "not run"
+    },
+    "blockers": [
+      "96 iOS-applicable cases await approved iOS locator mappings",
+      "local frontend/backend are currently unreachable, so live button verification remains pending"
+    ]
+  },
+  "previous_project7_automation_reconciliation": {
+    "as_of": "2026-12-15",
+    "database_records": 196,
+    "active_records": 127,
+    "approved_active": 122,
+    "draft_active": 5,
+    "superseded_historical": 69,
+    "android": {
+      "approved_eligible": 66,
+      "script_rows": 113,
+      "eligible_cases_missing_script": 0,
+      "script_ready": 59,
+      "execution_blocked": 7,
+      "pending_locators": 46,
+      "pending_automation_recipe": 11,
+      "not_applicable": 4
+    },
+    "ios": {
+      "approved_eligible": 0,
+      "script_rows": 0,
+      "pending_locators": 123,
+      "not_applicable": 4,
+      "approved_locator_rows": 0
+    },
+    "validation": "27 targeted pytest regressions passed across platform eligibility, functional generation, execution handoff, case filtering and UI locator checks; Python compile, bundle syntax parse, SQLite integrity and git diff --check passed.",
+    "evidence": "docs/PROJECT7_AUTOMATION_RECONCILIATION.md and Android/iOS case_manifest.json"
+  },
+  "latest_project7_source_audit": {
+    "as_of": "2026-12-15",
+    "database_records": 202,
+    "active_records": 133,
+    "approved_active": 123,
+    "draft_active": 10,
+    "superseded_historical": 69,
+    "android": {
+      "eligible_approved": 66,
+      "active_script_rows": 126,
+      "eligible_cases_missing_script": 0,
+      "design_ready": 56,
+      "pending_developer_id": 46,
+      "blocked": 20,
+      "readiness_not_applicable": 4,
+      "not_applicable": 4,
+      "pending_locators": 52,
+      "pending_automation_recipe": 11
+    },
+    "ios": {
+      "eligible_approved": 0,
+      "active_script_rows": 0,
+      "pending_locators": 129,
+      "not_applicable": 4,
+      "approved_locator_rows": 0
+    },
+    "new_evidence_drafts": [
+      "AUTO-UI-0397",
+      "AUTO-UI-0400",
+      "AUTO-UI-0401",
+      "AUTO-UI-0402",
+      "AUTO-UI-0403",
+      "AUTO-UI-0404"
+    ],
+    "validation": "22 targeted pytest cases passed, backend compile and frontend build passed, DB integrity/FK checks and git diff --check passed. Browser check was blocked by Vite ERR_CONNECTION_REFUSED.",
+    "api_seconds_direct_route_cold_warm": {
+      "test_cases": [
+        4.359,
+        1.707
+      ],
+      "scripts": [
+        1.38,
+        0.312
+      ],
+      "scripts_summary": [
+        0.296,
+        0.304
+      ]
+    },
+    "remaining_blocker": "26 Android readiness blockers and no approved iOS locator mappings; restore local services for live UI validation."
+  },
+  "leavly_source_only_onboarding_2026_12_15": {
+    "project_id": 8,
+    "status": "BLOCKED — EXPLICIT USER APPROVAL REQUIRED FOR ADDITIVE SOURCE CODE EVIDENCE MODE",
+    "audit": "data/source_imports/leavly/8fbd1c0f6d75635b/onboarding_dry_run.md",
+    "manifest": "data/source_imports/leavly/8fbd1c0f6d75635b/artifact_manifest.json",
+    "archive_sha256": "8fbd1c0f6d75635bb871fc611a2b439651c2a546db6732a438737a568c7679e2",
+    "application_code_or_database_changed": false,
+    "cases_or_scripts_imported": 0,
+    "blocker": "Source-only screens and code-sourced locators cannot be represented/approved under current Figma-first schema and policy without fabricated Figma nodes.",
+    "proposed_capability": "Separate source evidence namespace with per-file SHA/file/line provenance, QA-pending locators/navigation, runtime verification retained, and no change to existing Figma-first projects."
   }
 }

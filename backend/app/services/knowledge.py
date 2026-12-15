@@ -91,23 +91,35 @@ TC_GEN_UNIV_RULE_TITLE = (
     "TC-GEN-UNIV-001 — Single Authoritative Universal Test Case Generation & Execution Standard"
 )
 TC_GEN_UNIV_RULE_BODY = (
-    "Final Universal Test Case Generation Standard for ALL existing and future projects.\n"
-    "Generate ONLY these four approved categories:\n\n"
-    "1. UI Verification — exactly ONE consolidated case per distinct screen/state/platform variant "
-    "including ALL meaningful elements with soft assertions and available Automation IDs.\n"
-    "2. Positive and Negative Functional Test Cases — independent evidence-backed functional scenarios "
-    "with concrete test data, real actions, and behavioral assertions.\n"
-    "3. Field Validation Test Cases — valid/invalid inputs, empty/mandatory, formats, confirmed min/max "
-    "lengths/values, 6-point boundary values, special characters, whitespace, allowed/prohibited values, "
-    "and field dependencies/validation messages (confirmed requirements only; never invent limits).\n"
-    "4. Transition Test Cases — applicable Figma and approved DFD navigation transitions/branches "
-    "(trigger, gesture direction, source, destination, conditions, forward/backward/skip/cancel/alternate, "
-    "Android/iOS differences) without duplicating transitions already verified by functional cases.\n\n"
-    "Standalone Additional, Permission, Connectivity, Interruption, Recovery, Persistence, Hardware, "
-    "Integration, and generic Edge categories are permanently disabled. Cover explicitly required behavior "
-    "under Positive or Negative functional instead. Every case includes complete ordered navigation steps, "
-    "preconditions, concrete test data, and individual expected results.\n\n"
-    "Resolution Source: Approved Knowledge Base Rule"
+    "TC-GEN-UNIV-001 v4 — evidence-driven universal mobile functional scenario generation and platform automation for all projects. "
+    "Preserve UI Verification (one consolidated case per screen/state/platform), Positive, Negative, Field Validation, "
+    "and Transition coverage. Also generate independent Functional/Business Logic, Boundary, Edge, State-based, "
+    "Multi-step, Error Handling, Recovery, Permission, Lifecycle, Interruption, Session/Data Persistence, Network, "
+    "Integration, Device/OS Compatibility, and evidence-backed Hardware scenarios. These are scenario_type families; "
+    "keep canonical test_type labels stable.\n\n"
+    "Read both structured scenario_cases and approved structured or unstructured evidence from Figma screens/elements, "
+    "approved DFD edges, approved/verified RequirementMapping, approved QA answers, applicable approved/verified KB, "
+    "and confirmed navigation flows. Deterministically extract explicit conditions, actions, outcomes, states, "
+    "constraints and dependencies first; correlate references across sources. When semantic interpretation is needed, "
+    "the optional scenario_interpretation AI module may use only compact evidence through run_ai_task. AI output is "
+    "accepted only with locally verified source references and exact supporting quotes, then checked deterministically; "
+    "it never supplies a locator, platform scope, boundary, test value, action, or expected outcome absent from evidence. "
+    "Structured scenario payloads are an output contract, not a user prerequisite. Every candidate needs a stable ID, "
+    "type, title, steps, expected results, and source trace. Ask contextual, idempotent QA questions only when an "
+    "approved source documents behavior but omits a trigger/outcome or conflicts with another approved source. Do not "
+    "ask generic family-wide questions or require users to author structured scenario JSON. Never emit a candidate "
+    "while its evidence is conflicting or insufficient.\n\n"
+    "Use confirmed requirements only for equivalence partitions and min/max boundaries. Never invent business rules, "
+    "test values, expected outcomes, or locators. Deduplicate by normalized scenario fingerprint and existing active "
+    "inventory while preserving approved history. Derive Android/iOS applicability before navigation. Automation "
+    "requires a complete supported Appium recipe and exact usable platform-specific Figma/developer/QA-approved "
+    "locators for that platform; missing required locators are Pending Locators and must be reassessed when mappings "
+    "change, not permanently Manual Only. Keep Android and iOS eligibility independent. Generate scripts for every "
+    "eligible platform regardless of selected execution platform, device, or Appium availability; execution alone "
+    "skips opposite-platform cases. Manual validity, automation feasibility, locator presence, and runtime readiness "
+    "remain independent. Generation never depends on a connected device.\n\n"
+    "Accessibility, Performance, Security, and Usability test case generation are explicitly excluded. No specialist "
+    "tools or assertions are introduced for those categories.\n\nResolution Source: Approved Knowledge Base Rule"
 )
 
 AI_PROVIDER_RULE_KEY = "kb:permanent-rule:ai-provider-cursor-primary"
@@ -347,7 +359,7 @@ def ensure_universal_tc_gen_kb_rule(db: Session, *, commit: bool = True) -> Know
         "project_id": None,
         "scope": "global",
         "source": "docs/MASTER_SPECIFICATION.md",
-        "version": "1",
+        "version": "4",
         "category": "test-generation:permanent-rules",
         "title": TC_GEN_UNIV_RULE_TITLE,
         "body": TC_GEN_UNIV_RULE_BODY,
@@ -391,18 +403,16 @@ UI_LOC_RULE_ID = "UI-LOC-001"
 UI_LOC_RULE_TITLE = "Permanent Rule: Locator-driven UI verification & scoped expectations (UI-LOC-001)"
 UI_LOC_RULE_BODY = (
     "Approved Knowledge Base Rule (all projects, zero hardcoding): "
-    "(1) Generate UI verification assertions, steps, and expected results ONLY for applicable elements with a valid "
-    "Figma-sourced locator or an approved developer-provided locator. Exclude out-of-scope elements even if locators exist. "
-    "Never fabricate locators using visible text, Figma layer names, XPath, coordinates, or AI guesses. "
-    "(2) Missing locators for ordinary UI verification elements must NOT block the script, generate QA questions, "
-    "emit manual verification steps, emit SKIP assertions, or prevent Design Ready status; track them separately as "
-    "informational coverage metadata. If 0 applicable locatable elements exist, explicitly report that no automated "
-    "UI verification coverage is available — never generate an empty passing test. "
-    "(3) Navigation steps only reach the target screen through approved actionable transitions and minimum sync; "
-    "do not verify intermediate screen UI elements or include intermediate screen verification in Expected Results. "
-    "(4) Verify only the actual objective of each test case (UI, Field Validation, Functional, Transition). "
-    "(5) Do NOT weaken required navigation action locators, functional assertions, or approved behavioral validation oracles — "
-    "continue to fail closed with an actionable resolution path."
+    "(1) Generate valid manual screen checks and expected results from approved Figma evidence for meaningful in-scope "
+    "elements even when a locator is absent; never invent selectors. For automated UI assertions, use only applicable "
+    "elements with valid Figma or approved developer locators, and never emit an empty passing UI test. "
+    "(2) Missing required platform locators are Pending Locators, reassessed independently for Android and iOS when "
+    "mappings are added or approved; they are not permanently Manual Only. Exclude out-of-scope elements. "
+    "(3) Never fabricate locators using visible text, layer names, XPath, coordinates, or AI guesses. "
+    "(4) Navigation must use approved actionable transition locators. Do not require locator assertions for optional "
+    "intermediate screen synchronization; verify only the actual case objective and required behavioral oracles. "
+    "(5) Missing navigation action locators and missing required functional assertions continue to fail closed with "
+    "an actionable resolution path."
 )
 
 
@@ -413,7 +423,7 @@ def ensure_ui_loc_kb_rule(db: Session, *, commit: bool = True) -> KnowledgeRecor
         "project_id": None,
         "scope": "global",
         "source": "AGENTS.md",
-        "version": "1",
+        "version": "2",
         "category": "test-generation:permanent-rules",
         "title": UI_LOC_RULE_TITLE,
         "body": UI_LOC_RULE_BODY,

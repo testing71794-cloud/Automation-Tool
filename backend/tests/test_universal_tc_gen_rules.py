@@ -241,8 +241,8 @@ def test_app1_auth_semantic_labels_constraints_and_conflict_detection(tmp_path: 
     assert and_td["metadata"]["excluded_element_count"] == 2
     assert json.loads(ui_by_screen[catalog.id].test_data)["metadata"]["included_element_count"] == 37
 
-    # ONLY the 4 approved categories may ever be generated!
-    allowed_types = {"UI Verification", "Positive", "Negative", "Field Validation", "Transition"}
+    # Preserve core categories and allow evidence-backed Functional scenarios.
+    allowed_types = {"UI Verification", "Positive", "Negative", "Field Validation", "Transition", "Functional"}
     assert {c.test_type for c in cases}.issubset(allowed_types)
 
     # Whitespace-only must be under Field Validation (with validation_kind=edge_edge_whitespace), NEVER standalone Edge/Boundary!

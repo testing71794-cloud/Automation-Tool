@@ -19,6 +19,7 @@ AI_MODULES: dict[str, str] = {
     "dfd_analysis": "DFD image/PDF analysis",
     "qa_suggestions": "QA clarification suggestions",
     "test_case_review": "Test case review & coverage gaps",
+    "scenario_interpretation": "Evidence-based functional scenario interpretation",
     "script_review": "Script semantic validation",
     "failure_analysis": "Automation failure root-cause analysis",
     "report_summary": "Report summaries",

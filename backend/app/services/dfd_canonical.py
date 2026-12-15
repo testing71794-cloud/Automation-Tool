@@ -229,10 +229,17 @@ def parse_canonical_action(
                     break
         if "tap" in f"{lbl} {act_in}".lower():
             action = "swipe_or_tap"
-    elif ttype == "AFTER_TIMEOUT" or act_in == "auto" or (_AUTO_TRIGGER_RE.search(lbl) and not _STATE_CHANGE_TRIGGER_RE.search(lbl)):
+    elif (
+        ttype == "AFTER_TIMEOUT"
+        or act_in == "auto"
+        or (_AUTO_TRIGGER_RE.search(lbl) and not _STATE_CHANGE_TRIGGER_RE.search(lbl))
+        or (_AUTO_TRIGGER_RE.search(act_in) and not _STATE_CHANGE_TRIGGER_RE.search(act_in))
+    ):
         action = "auto"
         semantic_role = "automatic_transition"
         is_auto = True
+        # Prefer canonical "auto" over raw phrases such as "Splash completes".
+        override_raw_action = True
     elif _STATE_CHANGE_TRIGGER_RE.search(lbl):
         # e.g. "Sign Up succeeds" / "Log In succeeds" / "Authorization succeeds"
         semantic_role = "state_change"

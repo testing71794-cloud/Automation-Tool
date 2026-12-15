@@ -12,6 +12,7 @@ import hashlib
 import json
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 from pydantic import BaseModel, ValidationError
@@ -19,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import AiRequest
+from app.models import AiRequest, AiSetting
 from app.services.ai import config_store
 from app.services.ai.errors import (
     AiAuthError,
@@ -169,6 +170,43 @@ def _providers(db: Session) -> tuple[CursorProvider, GeminiProvider | None, list
 
 # Test hook: replace provider construction (mock Cursor / Gemini) without touching real SDKs.
 provider_factory = _providers
+PROVIDER_COOLDOWN_SECONDS = 600
+_COOLDOWN_ERROR_CODES = ("provider_error", "quota_exceeded", "auth_failed")
+
+
+def active_provider_cooldown(
+    db: Session,
+    *,
+    cooldown_seconds: int = PROVIDER_COOLDOWN_SECONDS,
+) -> AiRequest | None:
+    """Return the recent provider-level failure if within cooldown and config wasn't updated after it."""
+    if cooldown_seconds <= 0:
+        return None
+    recent = db.scalar(
+        select(AiRequest)
+        .where(
+            AiRequest.status.in_(("failed", "quota_exhausted")),
+            AiRequest.error_code.in_(_COOLDOWN_ERROR_CODES),
+        )
+        .order_by(AiRequest.id.desc())
+        .limit(1)
+    )
+    if recent is None or recent.created_at is None:
+        return None
+    created = recent.created_at
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) - created >= timedelta(seconds=cooldown_seconds):
+        return None
+    latest_setting_at = db.scalar(
+        select(AiSetting.updated_at).order_by(AiSetting.updated_at.desc()).limit(1)
+    )
+    if latest_setting_at is not None:
+        if latest_setting_at.tzinfo is None:
+            latest_setting_at = latest_setting_at.replace(tzinfo=timezone.utc)
+        if latest_setting_at > created:
+            return None
+    return recent
 
 
 def run_ai_task(
@@ -186,6 +224,7 @@ def run_ai_task(
     actor: str | None = None,
     job_id: int | None = None,
     use_cache: bool = True,
+    respect_cooldown: bool | None = None,
 ) -> AiOutcome:
     images = images or []
     out = AiOutcome(status="failed", module=module, task=task)
@@ -214,6 +253,18 @@ def run_ai_task(
             out.provider, out.model = hit.provider, hit.model
             out.message = f"Reused cached AI result from request #{hit.id} (no tokens consumed)."
             _record(db, out, project_id, key, True, len(payload_json), len(images), None, actor, job_id)
+            return out
+
+    apply_cooldown = (provider_factory is _providers) if respect_cooldown is None else bool(respect_cooldown)
+    if apply_cooldown and cursor.configured():
+        recent_fail = active_provider_cooldown(db)
+        if recent_fail is not None:
+            out.status = "quota_exhausted" if recent_fail.error_code == "quota_exceeded" else "failed"
+            prior_msg = _sanitize(recent_fail.error_message or recent_fail.error_code or "AI provider error", secrets)
+            out.message = (
+                f"AI provider paused during 10-minute cooldown after request #{recent_fail.id} "
+                f"({recent_fail.error_code}: {prior_msg[:220]}). Update AI Settings or retry after cooldown."
+            )
             return out
 
     prompt = build_prompt(instruction, schema, payload_json)

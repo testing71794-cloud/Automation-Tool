@@ -60,6 +60,127 @@ def _strip_nav_expected(expected_result: str | None) -> str:
     return raw
 
 
+def resolve_expected_control_state(
+    db: Session | None,
+    project_id: int,
+    screen: Screen | None,
+    *,
+    locator_key: str | None = None,
+    automation_id: str | None = None,
+    label: str | None = None,
+    approved_qa_rows: list[Any] | None = None,
+) -> str | None:
+    """Resolve documented disabled/enabled UI state from approved QA clarifications + Figma notes.
+
+    Never invents behavior or hardcodes project/case IDs. Approved QA answers override ambiguity.
+    """
+    if screen is None:
+        return None
+    from app.models import QAClarification
+
+    tokens = {
+        str(x).strip().lower()
+        for x in (locator_key, automation_id, label)
+        if isinstance(x, str) and x.strip()
+    }
+    if not tokens:
+        return None
+
+    qa_rows = approved_qa_rows
+    if qa_rows is None and db is not None:
+        qa_rows = list(
+            db.scalars(
+                select(QAClarification).where(
+                    QAClarification.project_id == project_id,
+                    QAClarification.status == "approved",
+                    (QAClarification.screen_id == screen.id) | (QAClarification.screen_id.is_(None)),
+                )
+            ).all()
+        )
+    sc_code = str(screen.screen_code or "").strip().lower()
+    for q in qa_rows or []:
+        ev_raw = getattr(q, "evidence_json", None) or ""
+        ans = str(getattr(q, "answer", "") or "")
+        if not ans.strip():
+            continue
+        blob = f"{ans}\n{ev_raw}\n{getattr(q, 'question', '') or ''}".lower()
+        matches_screen = getattr(q, "screen_id", None) == screen.id or (sc_code and sc_code in blob)
+        matches_ctrl = any(tok in blob for tok in tokens if len(tok) >= 4)
+        if not (matches_screen and matches_ctrl):
+            continue
+        ans_low = ans.lower()
+        if re.search(
+            r"\b(?:is|must\s+(?:be|remain)|stays?|remains?)\s+(?:disabled|inactive)\b|\bdisabled\s+by\s+default\b",
+            ans_low,
+        ):
+            return "disabled"
+        if re.search(r"\b(?:remains?|is|must\s+(?:be|remain))\s+(?:active|enabled)\b", ans_low):
+            return "enabled"
+
+    notes = str(screen.design_notes or "").lower()
+    if notes:
+        # Check non-input controls only when design notes explicitly specify that control's state.
+        btn_terms = [t for t in tokens if len(t) >= 4]
+        is_submit = any("submit" in t or "send_email" in t for t in btn_terms) or "sign up" in (label or "").lower() or "log in" in (label or "").lower() or "recovery" in (label or "").lower()
+        if is_submit:
+            if re.search(
+                r"\b(?:button|btn|send recovery email)\b.{0,40}\b(?:is\s+inactive\s+until|remains?\s+disabled|should\s+remain\s+disabled)\b",
+                notes,
+            ):
+                return "disabled"
+    return None
+
+
+def _apply_control_state_to_ui_text(
+    tc: TestCase,
+    *,
+    locator_key: str | None,
+    automation_id: str | None,
+    label: str | None,
+    expected_state: str,
+) -> bool:
+    """Update corresponding Execution step and Expected Result wording for disabled/enabled control."""
+    changed = False
+    other_state = "enabled" if expected_state == "disabled" else "disabled"
+    ids = [str(x).strip() for x in (automation_id, locator_key) if x and str(x).strip()]
+    lbl = (label or "").strip()
+
+    if tc.steps:
+        new_lines: list[str] = []
+        for ln in tc.steps.splitlines():
+            updated_ln = ln
+            matches_id = any(f"id='{cid}'" in ln or f'id="{cid}"' in ln for cid in ids)
+            if matches_id and f"visible and {other_state}" in ln.lower():
+                updated_ln = re.sub(
+                    rf"visible and {other_state}",
+                    f"visible and {expected_state}",
+                    ln,
+                    flags=re.IGNORECASE,
+                )
+            new_lines.append(updated_ln)
+        joined = "\n".join(new_lines)
+        if joined != tc.steps:
+            tc.steps = joined
+            changed = True
+
+    if tc.expected_result and lbl:
+        new_exp: list[str] = []
+        lbl_q = re.escape(lbl)
+        for ln in tc.expected_result.splitlines():
+            updated_ln = re.sub(
+                rf"('{lbl_q}'\s+is\s+visible\s+and\s+){other_state}",
+                rf"\1{expected_state}",
+                ln,
+                flags=re.IGNORECASE,
+            )
+            new_exp.append(updated_ln)
+        joined_exp = "\n".join(new_exp)
+        if joined_exp != tc.expected_result:
+            tc.expected_result = joined_exp
+            changed = True
+    return changed
+
+
 def _is_ui_case(tc: TestCase, td: dict[str, Any]) -> bool:
     ttype = (tc.test_type or "").strip().lower()
     cat = str(td.get("category") or (td.get("metadata") or {}).get("category") or "").strip().lower()
@@ -131,6 +252,8 @@ def reconcile_case_ui_rules(
     tc: TestCase,
     *,
     ctx: dict[str, Any],
+    db: Session | None = None,
+    approved_qa_rows: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Idempotently align one TestCase to UI-LOC-001 (Rules 1-5) + canonical TC-SEQ-001 / NAV-PATH-001."""
     td = _loads(tc.test_data, {})
@@ -231,6 +354,47 @@ def reconcile_case_ui_rules(
     if kept_assertions != raw_assertions:
         td["assertions"] = kept_assertions
         changed_fields.append("test_data.assertions")
+
+    # Apply approved QA / Figma expected control state (disabled vs enabled) on interactive controls
+    sc_obj_state = ctx.get("screens", {}).get(tc.screen_id) if tc.screen_id is not None else None
+    if sc_obj_state is not None and kept_assertions:
+        state_flipped = False
+        for asrt in kept_assertions:
+            if not isinstance(asrt, dict):
+                continue
+            cur_kind = str(asrt.get("kind") or "").strip().lower()
+            if cur_kind not in {"visible_and_enabled", "visible_and_disabled"}:
+                continue
+            resolved_state = resolve_expected_control_state(
+                db,
+                tc.project_id,
+                sc_obj_state,
+                locator_key=asrt.get("locator_key"),
+                automation_id=asrt.get("automation_id"),
+                label=asrt.get("element_name") or asrt.get("figma_element_label"),
+                approved_qa_rows=approved_qa_rows,
+            )
+            if not resolved_state:
+                continue
+            want_kind = "visible_and_disabled" if resolved_state == "disabled" else "visible_and_enabled"
+            if cur_kind != want_kind:
+                asrt["kind"] = want_kind
+                state_flipped = True
+                if "test_data.assertions" not in changed_fields:
+                    changed_fields.append("test_data.assertions")
+            if _apply_control_state_to_ui_text(
+                tc,
+                locator_key=asrt.get("locator_key"),
+                automation_id=asrt.get("automation_id"),
+                label=asrt.get("element_name") or asrt.get("figma_element_label"),
+                expected_state=resolved_state,
+            ):
+                if "steps" not in changed_fields:
+                    changed_fields.append("steps")
+                if "expected_result" not in changed_fields:
+                    changed_fields.append("expected_result")
+        if state_flipped:
+            td["assertions"] = kept_assertions
 
     # Clean Execution steps: drop [SoftAssert/Manual], excluded/stale [SoftAssert/Appium], & legacy AI wording
     steps_raw = tc.steps or ""
@@ -390,17 +554,30 @@ def reconcile_project_ui_verification_rules(
     regenerate_scripts: bool = True,
 ) -> dict[str, Any]:
     """Apply UI-LOC-001 to all test cases of ONE project and regenerate impacted scripts."""
+    from app.models import QAClarification
     from app.services.dashboard_cache import invalidate_dashboard_cache
     from app.services.script_generator import generate_script_for_case
+    from app.services.universal_tc_rules import is_active_case
 
     ctx = build_sequence_context(db, project_id, platform=platform)
-    cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
+    approved_qa_rows = list(
+        db.scalars(
+            select(QAClarification).where(
+                QAClarification.project_id == project_id,
+                QAClarification.status == "approved",
+            )
+        ).all()
+    )
+    cases = [
+        tc for tc in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all()
+        if is_active_case(tc)
+    ]
     updated_case_ids: list[str] = []
     ui_updated_ids: list[str] = []
     no_coverage_ids: list[str] = []
 
     for tc in cases:
-        res = reconcile_case_ui_rules(tc, ctx=ctx)
+        res = reconcile_case_ui_rules(tc, ctx=ctx, db=db, approved_qa_rows=approved_qa_rows)
         if res["changed"]:
             updated_case_ids.append(tc.case_id)
         if res["is_ui"] and res["changed"]:

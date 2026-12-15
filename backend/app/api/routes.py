@@ -28,6 +28,7 @@ from app.models import (
     Project,
     Screen,
     TestCase,
+    User,
 )
 from app.schemas import (
     ClearModuleDataRequest,
@@ -236,10 +237,17 @@ def _raise_execution_http_error(exc: Exception, *, context: str, project_id: int
     _logger.exception("%s failed (project_id=%s)", context, project_id)
     safe_msg = redact_fixture_values(str(exc) or "Unexpected backend error during execution initiation", {})
     raise HTTPException(500, detail=f"{context} failed ({type(exc).__name__}): {safe_msg[:400]}") from exc
-from app.services.test_case_export import MASTER_SPEC_EXCEL_COLUMNS, test_case_list_query, write_test_cases_workbook
+from app.services.test_case_export import (
+    MASTER_SPEC_EXCEL_COLUMNS,
+    filter_test_case_query_by_scenario_type,
+    test_case_list_query,
+    test_case_scenario_type,
+    write_test_cases_workbook,
+)
 from app.services.test_generator import approve_test_cases, generate_test_cases
 from app.automation.session import SessionRequest, session_manager
 from app.auth.deps import enforce_route_auth, get_current_user
+from app.auth.service import is_platform_admin
 from app.auth.service import accessible_project_ids, is_platform_admin, user_can
 from app.models import User
 from app.services.project_data_clear import (
@@ -299,6 +307,13 @@ def _scoped_locator(db: Session, project: Project, locator_id: int) -> Locator:
     return row
 
 
+def _refresh_platform_eligibility(db: Session, project_id: int) -> None:
+    """Refresh cached/scalar eligibility after locator mappings change; each platform is evaluated independently."""
+    from app.services.automation_eligibility import recalculate_project_eligibility
+
+    recalculate_project_eligibility(db, project_id)
+
+
 def _scoped_script(db: Session, project: Project, script_id: int) -> GeneratedScript:
     row = db.get(GeneratedScript, script_id)
     if not row or row.project_id != project.id:
@@ -312,9 +327,10 @@ def _script_out(
     *,
     content: str | None = None,
     tc: TestCase | None = None,
+    readiness_status: str | None = None,
 ) -> ScriptOut:
     item = ScriptOut.model_validate(row)
-    item.readiness_status = compute_script_readiness(db, row).value
+    item.readiness_status = readiness_status or compute_script_readiness(db, row).value
     case_obj = tc
     if case_obj is None:
         case_obj = db.scalar(
@@ -902,17 +918,19 @@ def list_test_cases(
     status: str | None = None,
     platform: str = "android",
     test_type: str | None = None,
+    scenario_type: str | None = None,
     priority: str | None = None,
     has_script: bool | None = None,
     sequence_status: str | None = None,
     automation_eligible: bool | None = None,
+    lifecycle: str = "active",
     sort: str = "sequence",
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=500),
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    from app.services.script_generator import is_case_manual_only
+    from app.services.script_generator import is_case_manual_only, is_script_stale
 
     screens_by_id = {
         s.id: s
@@ -927,39 +945,66 @@ def list_test_cases(
         else (TestCase.sequence_index.is_(None), TestCase.sequence_index, *legacy_order)
     )
 
-    # Project-wide summary cards (always reflect all cases in the project, independent of current filters/page)
-    from app.services.universal_tc_rules import is_active_case
+    # Project-wide summary cards strictly separate non-superseded active/rejected rows vs superseded historical rows.
+    from app.services.universal_tc_rules import is_active_case, is_superseded_case
 
     all_project_rows = list(db.scalars(select(TestCase).where(TestCase.project_id == project.id)).all())
+    active_ids: set[str] = set()
+    superseded_ids: set[str] = set()
     summary_approved = 0
     summary_draft = 0
     summary_rejected = 0
+    summary_superseded_approved = 0
     summary_automatable_approved = 0
+    summary_manual_only = 0
+    summary_pending_locators = 0
+    summary_pending_automation_recipe = 0
     summary_active = 0
     summary_historical = 0
+    by_category: dict[str, int] = {}
+    by_scenario_type: dict[str, int] = {}
     modules_set: set[str] = set()
     figma_flow_order: dict[str, int] = {}
     for r in all_project_rows:
-        if is_active_case(r):
+        superseded = is_superseded_case(r)
+        ap = (r.approval_status or "draft").strip().lower()
+        if not superseded:
             summary_active += 1
+            active_ids.add(r.case_id)
+            tt = str(r.test_type or "Other")
+            by_category[tt] = by_category.get(tt, 0) + 1
+            stype = test_case_scenario_type(r)
+            by_scenario_type[stype] = by_scenario_type.get(stype, 0) + 1
+            if ap == "approved":
+                summary_approved += 1
+                from app.services.automation_eligibility import evaluate_platform_locator_eligibility
+                platform_eligibility = evaluate_platform_locator_eligibility(db, r, platform=platform)
+                if platform_eligibility.get("status") == "Automatable":
+                    summary_automatable_approved += 1
+                elif platform_eligibility.get("status") == "Pending Locators":
+                    summary_pending_locators += 1
+                elif platform_eligibility.get("status") == "Pending Automation Recipe":
+                    summary_pending_automation_recipe += 1
+                elif platform_eligibility.get("status") == "Manual Only":
+                    summary_manual_only += 1
+            elif ap == "rejected":
+                summary_rejected += 1
+            else:
+                summary_draft += 1
+            if ap != "approved" and is_case_manual_only(r):
+                summary_manual_only += 1
+            if r.module:
+                modules_set.add(r.module)
+            sc = screens_by_id.get(r.screen_id) if r.screen_id is not None else None
+            if sc and sc.flow_name:
+                prev_ord = figma_flow_order.get(sc.flow_name, 10**9)
+                cand_ord = int(sc.flow_order) if sc.flow_order is not None else 10**9
+                figma_flow_order[sc.flow_name] = min(prev_ord, cand_ord)
         else:
             summary_historical += 1
-        ap = (r.approval_status or "draft").strip().lower()
-        if ap == "approved":
-            summary_approved += 1
-            if not is_case_manual_only(r):
-                summary_automatable_approved += 1
-        elif ap == "rejected":
-            summary_rejected += 1
-        else:
-            summary_draft += 1
-        if r.module:
-            modules_set.add(r.module)
-        sc = screens_by_id.get(r.screen_id) if r.screen_id is not None else None
-        if sc and sc.flow_name:
-            prev_ord = figma_flow_order.get(sc.flow_name, 10**9)
-            cand_ord = int(sc.flow_order) if sc.flow_order is not None else 10**9
-            figma_flow_order[sc.flow_name] = min(prev_ord, cand_ord)
+            superseded_ids.add(r.case_id)
+            if ap == "approved":
+                summary_superseded_approved += 1
 
     modules = sorted(modules_set)
     figma_flows = [name for name, _ in sorted(figma_flow_order.items(), key=lambda kv: (kv[1], kv[0]))]
@@ -973,6 +1018,12 @@ def list_test_cases(
         status=status, platform=platform, test_type=test_type, priority=priority,
         has_script=has_script, sequence_status=sequence_status,
     )
+    lifecycle_norm = str(lifecycle or "active").strip().lower()
+    if lifecycle_norm == "superseded":
+        query = query.where(TestCase.case_id.in_(superseded_ids if superseded_ids else {"__none__"}))
+    elif lifecycle_norm != "all":
+        query = query.where(TestCase.case_id.in_(active_ids if active_ids else {"__none__"}))
+    query = filter_test_case_query_by_scenario_type(db, query, scenario_type)
     if approval_status and approval_status.strip().lower() == "draft":
         from app.services.portal_platform import draft_case_ids_applicable_on_platform
 
@@ -980,10 +1031,14 @@ def list_test_cases(
         query = query.where(TestCase.case_id.in_(applicable if applicable else ["__no_drafts__"]))
 
     if automation_eligible is not None:
+        from app.services.automation_eligibility import evaluate_platform_locator_eligibility
         filtered_all = [
             r
             for r in db.scalars(query.order_by(*order)).all()
-            if (not is_case_manual_only(r)) == bool(automation_eligible)
+            # Superseded rows remain visible when lifecycle=all for audit, but
+            # they must never appear in an automation-eligible result.
+            if (evaluate_platform_locator_eligibility(db, r, platform=platform).get("status") == "Automatable") == bool(automation_eligible)
+            and (not automation_eligible or r.case_id in active_ids)
         ]
         total = len(filtered_all)
         rows = filtered_all[(page - 1) * page_size : page * page_size]
@@ -997,14 +1052,16 @@ def list_test_cases(
             ).all()
         )
 
-    platform_script_case_ids = set(
-        db.scalars(
-            select(GeneratedScript.case_id).where(
+    platform_script_rows = {
+        sr.case_id: sr
+        for sr in db.scalars(
+            select(GeneratedScript).where(
                 GeneratedScript.project_id == project.id,
                 GeneratedScript.platform == platform,
             )
         ).all()
-    )
+    }
+    platform_script_case_ids = set(platform_script_rows.keys())
 
     items_out: list[dict[str, Any]] = []
     for r in rows:
@@ -1012,17 +1069,37 @@ def list_test_cases(
         sc = screens_by_id.get(r.screen_id) if r.screen_id is not None else None
         item["screen_code"] = sc.screen_code if sc else None
         item["screen_name"] = sc.name if sc else None
+        item["scenario_type"] = test_case_scenario_type(r)
         item["figma_module_name"] = sc.module_name if sc else None
         item["figma_flow_name"] = sc.flow_name if sc else None
         manual_only = is_case_manual_only(r)
         item["is_manual_only"] = manual_only
-        item["has_platform_script"] = r.case_id in platform_script_case_ids
+        from app.services.automation_eligibility import evaluate_platform_locator_eligibility
+        item["platform_automation"] = {
+            plat: evaluate_platform_locator_eligibility(db, r, platform=plat)
+            for plat in ("android", "ios")
+        }
+        item["is_superseded"] = r.case_id in superseded_ids
+        sr = platform_script_rows.get(r.case_id)
+        item["has_platform_script"] = sr is not None
+        sr_outdated = False
+        if sr is not None:
+            try:
+                sr_sem = json.loads(sr.semantic_json or "{}")
+            except Exception:
+                sr_sem = {}
+            sr_outdated = (
+                is_script_stale(r, sr)
+                or (sr.syntax_message or "").startswith(("stale_superseded:", "outdated:"))
+                or (isinstance(sr_sem, dict) and sr_sem.get("outdated") is True)
+            )
+        item["script_outdated"] = sr_outdated
         from app.services.test_case_review_eligibility import evaluate_test_case_review
 
         ev = evaluate_test_case_review(db, project.id, r, platform=platform)
         blocking_reasons: list[str] = list(ev.get("reasons") or [])[:4]
         ap = (r.approval_status or "draft").strip().lower()
-        if ap != "approved" and ev.get("review_status") not in {"not_applicable"}:
+        if ap != "approved" and ev.get("review_status") not in {"not_applicable", "superseded"}:
             if not any("approval" in b.lower() for b in blocking_reasons):
                 blocking_reasons.insert(0, f"Not approved ({ap})")
         if manual_only:
@@ -1032,6 +1109,9 @@ def list_test_cases(
         item["blocking_rule_ids"] = ev.get("rule_ids") or []
         items_out.append(item)
 
+    with_scripts_platform = (
+        script_metrics["android_scripts"] if str(platform).lower() == "android" else script_metrics["ios_scripts"]
+    )
     return {
         "project_id": project.id,
         "project_name": project.name,
@@ -1041,21 +1121,37 @@ def list_test_cases(
         "items": items_out,
         "modules": modules,
         "summary": {
-            "total": len(all_project_rows),
+            "total": summary_active,
             "active_total": summary_active,
+            "superseded_total": summary_historical,
             "historical_total": summary_historical,
+            "all_rows_total": len(all_project_rows),
             "approved": summary_approved,
+            "superseded_approved": summary_superseded_approved,
             "draft": summary_draft,
             "draft_platform_applicable": plat_elig.get("platform_applicable_draft_count", plat_elig["counts"].get("draft")),
             "not_applicable_on_platform": plat_elig.get("not_applicable_on_platform_count", 0),
             "ready_for_approval": plat_elig.get("draft_ready_for_approval_count", 0),
+            "approval_summary": {
+                "counts": plat_elig.get("counts", {}),
+                "draft_ready_for_approval_count": plat_elig.get("draft_ready_for_approval_count", 0),
+                "platform_applicable_draft_count": plat_elig.get("platform_applicable_draft_count", 0),
+                "not_applicable_on_platform_count": plat_elig.get("not_applicable_on_platform_count", 0),
+            },
             "platform": platform,
             "rejected": summary_rejected,
             "with_scripts": script_metrics["unique_cases_with_scripts"],
+            "with_scripts_platform": with_scripts_platform,
             "android_scripts": script_metrics["android_scripts"],
             "ios_scripts": script_metrics["ios_scripts"],
             "total_script_files": script_metrics["total_script_files"],
+            "outdated_scripts": script_metrics.get("outdated_scripts", 0),
             "automatable_approved": summary_automatable_approved,
+            "manual_only": summary_manual_only,
+            "pending_locators_platform": summary_pending_locators,
+            "pending_automation_recipe_platform": summary_pending_automation_recipe,
+            "by_category": by_category,
+            "by_scenario_type": by_scenario_type,
             "modules_count": len(modules),
             "figma_flows": figma_flows,
         },
@@ -1067,6 +1163,7 @@ def export_test_cases_excel(
     case_ids: str | None = Query(None, description="Comma-separated case IDs; omit for all/filtered"),
     module: str | None = None,
     category: str | None = None,
+    scenario_type: str | None = None,
     approval_status: str | None = None,
     automation_readiness: str | None = None,
     automation_eligible: bool | None = None,
@@ -1091,6 +1188,7 @@ def export_test_cases_excel(
         status=status, platform=platform, test_type=category, has_script=has_script,
         sequence_status=sequence_status,
     )
+    query = filter_test_case_query_by_scenario_type(db, query, scenario_type)
     if approval_status and approval_status.strip().lower() == "draft":
         from app.services.portal_platform import draft_case_ids_applicable_on_platform
 
@@ -1105,6 +1203,7 @@ def export_test_cases_excel(
             case_ids=parsed_ids,
             automation_readiness=automation_readiness,
             automation_eligible=automation_eligible,
+            platform=platform,
             query=query,
         )
         content = out.read_bytes()
@@ -1127,15 +1226,24 @@ def generate_test_case_drafts(
     dry_run=false INSERT-only for new case_ids (never overwrites existing SENSE-* rows).
     """
     body = payload or TestCaseGenerateRequest()
-    result = generate_test_cases(
-        db,
-        project.id,
-        dry_run=body.dry_run,
-        screen_ids=body.screen_ids or None,
-        limit=body.limit,
-        categories=body.categories or None,
-        fix_gaps_only=body.fix_gaps_only,
-    )
+    try:
+        result = generate_test_cases(
+            db,
+            project.id,
+            dry_run=body.dry_run,
+            screen_ids=body.screen_ids or None,
+            limit=body.limit,
+            categories=body.categories or None,
+            fix_gaps_only=body.fix_gaps_only,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — log full traceback and expose safe actionable error
+        db.rollback()
+        logger.exception("Test case generation failed for project %s", project.id)
+        raise HTTPException(500, f"Test case generation failed ({type(exc).__name__}): {str(exc)[:300]}") from exc
     if not body.dry_run:
         invalidate_dashboard_cache(project.id)
     return result
@@ -1153,14 +1261,23 @@ def post_fix_coverage_gaps(
 
     body = payload or {}
     sid = body.get("screen_id")
-    res = fix_coverage_gaps(
-        db,
-        project.id,
-        screen_id=int(sid) if sid else None,
-        use_ai=bool(body.get("use_ai", False)),
-        platform=str(body.get("platform") or "android"),
-        actor=user.email,
-    )
+    try:
+        res = fix_coverage_gaps(
+            db,
+            project.id,
+            screen_id=int(sid) if sid else None,
+            use_ai=bool(body.get("use_ai", False)),
+            platform=str(body.get("platform") or "android"),
+            actor=user.email,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 — log full traceback and expose safe actionable error
+        db.rollback()
+        logger.exception("Fix coverage gaps failed for project %s", project.id)
+        raise HTTPException(500, f"Fix coverage gaps failed ({type(exc).__name__}): {str(exc)[:300]}") from exc
     invalidate_dashboard_cache(project.id)
     return res
 
@@ -1674,11 +1791,27 @@ def post_sync_figma_locators(
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    """Fetch/refresh authoritative locators strictly from Figma Screens & Elements with change tracking."""
-    from app.services.figma_locator_sync import sync_locators_strict_from_figma
+    """Fetch/refresh authoritative locators strictly from Figma Screens & Elements with change tracking.
 
-    platform = str(payload.get("platform") or "android")
-    return sync_locators_strict_from_figma(db, project.id, platform=platform)
+    Default: sync Android and iOS from the same Figma Automation IDs (platform-appropriate strategies).
+    Pass ``platform`` for a single-platform sync, or ``platforms`` for an explicit list.
+    """
+    from app.services.figma_locator_sync import (
+        sync_figma_locators_for_platforms,
+        sync_locators_strict_from_figma,
+    )
+
+    raw_platforms = payload.get("platforms")
+    if isinstance(raw_platforms, (list, tuple)) and raw_platforms:
+        result = sync_figma_locators_for_platforms(db, project.id, platforms=list(raw_platforms))
+    elif payload.get("platform"):
+        result = sync_locators_strict_from_figma(
+            db, project.id, platform=str(payload.get("platform") or "android")
+        )
+    else:
+        result = sync_figma_locators_for_platforms(db, project.id, platforms=("android", "ios"))
+    _refresh_platform_eligibility(db, project.id)
+    return result
 
 
 @router.get("/locators/differences")
@@ -1737,6 +1870,7 @@ def post_resolve_locator_conflict(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     invalidate_dashboard_cache(project.id)
+    _refresh_platform_eligibility(db, project.id)
     return result
 
 
@@ -1772,6 +1906,10 @@ def post_bulk_verify_locators(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Bulk verify locators (Verify All / Verify Screen / Retry Failed; dry_run=true unless authorize_device=true)."""
+    app_cfg = resolve_execution_app_config(db, project, platform=payload.platform)
+    from app.services.remote_ios import get_ios_execution_config
+
+    ios_cfg = get_ios_execution_config(db, project.id) if payload.platform == "ios" else {}
     try:
         result = bulk_verify_locators(
             db,
@@ -1780,17 +1918,18 @@ def post_bulk_verify_locators(
             screen_id=screen_id,
             mode=mode,
             platform=payload.platform,
-            device_udid=payload.device_udid,
-            appium_url=payload.appium_url,
+            device_udid=payload.device_udid or ios_cfg.get("device_udid"),
+            appium_url=payload.appium_url or app_cfg.get("appium_url"),
             app_package=payload.app_package,
             app_activity=payload.app_activity,
-            bundle_id=payload.bundle_id,
+            bundle_id=payload.bundle_id or project.bundle_id or app_cfg.get("bundle_id"),
             dry_run=payload.dry_run,
             authorize_device=payload.authorize_device,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if not result.get("dry_run"):
+        _refresh_platform_eligibility(db, project.id)
         invalidate_dashboard_cache(project.id)
     return result
 
@@ -1805,6 +1944,7 @@ def post_remap_case_locators(
     from app.services.test_case_locator_mapper import remap_project_test_case_locators
 
     result = remap_project_test_case_locators(db, project.id, platform=platform, commit=True)
+    _refresh_platform_eligibility(db, project.id)
     invalidate_dashboard_cache(project.id)
     return result
 
@@ -1819,6 +1959,7 @@ def post_auto_resolve_locator_clarifications(
     from app.services.locator_failure_recovery import auto_resolve_technical_clarifications
 
     result = auto_resolve_technical_clarifications(db, project.id, platform=platform, commit=True)
+    _refresh_platform_eligibility(db, project.id)
     invalidate_dashboard_cache(project.id)
     return result
 
@@ -1852,6 +1993,7 @@ def import_locators(
             skipped.append(key)
     db.commit()
     if inserted:
+        _refresh_platform_eligibility(db, project.id)
         invalidate_dashboard_cache(project.id)
     return {"inserted": inserted, "skipped_existing": skipped, "errors": errors}
 
@@ -1887,6 +2029,7 @@ async def reconcile_locators_excel(
         actor=user.email,
     )
     if apply:
+        _refresh_platform_eligibility(db, project.id)
         invalidate_dashboard_cache(project.id)
     return result
 
@@ -1904,6 +2047,7 @@ def create_locator(
         db.rollback()
         raise HTTPException(409, "Locator already exists for this case/element/platform in this project") from exc
     db.refresh(row)
+    _refresh_platform_eligibility(db, project.id)
     invalidate_dashboard_cache(project.id)
     return row
 
@@ -1921,6 +2065,7 @@ def update_locator(
         setattr(row, key, value)
     db.commit()
     db.refresh(row)
+    _refresh_platform_eligibility(db, project.id)
     invalidate_dashboard_cache(project.id)
     return row
 
@@ -1932,6 +2077,7 @@ def delete_locator(
     row = _scoped_locator(db, project, locator_id)
     db.delete(row)
     db.commit()
+    _refresh_platform_eligibility(db, project.id)
     invalidate_dashboard_cache(project.id)
     return {"status": "deleted"}
 
@@ -1955,6 +2101,7 @@ def discover_locators(
             map_elements=payload.map_figma_elements,
             flag_stale=payload.flag_stale,
         )
+        _refresh_platform_eligibility(db, project.id)
         invalidate_dashboard_cache(project.id)
         return result
     except Exception as exc:  # noqa: BLE001
@@ -1988,9 +2135,14 @@ def suggest_locator_recovery(
 def capture_hierarchy(
     payload: HierarchyCaptureRequest,
     project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Capture live Appium UI hierarchy + screenshot. Requires explicit authorize_device=True."""
-    _ = project
+    app_cfg = resolve_execution_app_config(db, project, platform=payload.platform)
+    from app.services.remote_ios import get_ios_execution_config
+
+    ios_cfg = get_ios_execution_config(db, project.id) if payload.platform == "ios" else {}
+    configured_udid = payload.device_udid or ios_cfg.get("device_udid")
     if not payload.device_udid and payload.platform == "android":
         devices = list_android_devices(app_package=payload.app_package)
         connected = [d for d in devices if d.status == "connected"]
@@ -1999,7 +2151,7 @@ def capture_hierarchy(
         udid = connected[0].udid
         device_label = f"{connected[0].name or udid} ({udid})"
     else:
-        udid = payload.device_udid or "configured-host"
+        udid = configured_udid or "configured-host"
         device_label = udid
 
     if not payload.authorize_device:
@@ -2017,8 +2169,7 @@ def capture_hierarchy(
 
     req = SessionRequest(
         platform=payload.platform,
-        appium_url=payload.appium_url
-        or (settings.default_appium_url if payload.platform == "android" else settings.ios_appium_url),
+        appium_url=payload.appium_url or app_cfg.get("appium_url"),
         udid=udid,
         app_package=payload.app_package,
         app_activity=payload.app_activity,
@@ -2058,13 +2209,19 @@ def verify_locator(
         if not connected:
             raise HTTPException(400, "No connected Android device")
         udid = connected[0].udid
+    from app.services.remote_ios import get_ios_execution_config
+
+    app_cfg = resolve_execution_app_config(db, project, platform=payload.platform)
+    ios_cfg = get_ios_execution_config(db, project.id) if payload.platform == "ios" else {}
+    if payload.platform == "ios" and not udid:
+        udid = ios_cfg.get("device_udid")
     req = SessionRequest(
         platform=payload.platform,
-        appium_url=payload.appium_url or settings.default_appium_url,
+        appium_url=payload.appium_url or app_cfg.get("appium_url"),
         udid=udid or "unknown",
         app_package=payload.app_package,
         app_activity=payload.app_activity,
-        bundle_id=payload.bundle_id,
+        bundle_id=payload.bundle_id or project.bundle_id or app_cfg.get("bundle_id"),
     )
     from datetime import datetime, timezone
     from appium.webdriver.common.appiumby import AppiumBy
@@ -2099,6 +2256,7 @@ def verify_locator(
                     platform=payload.platform,
                     device_udid=req.udid,
                 )
+                _refresh_platform_eligibility(db, project.id)
                 return {"ok": res.get("status") == "verified", "attempts": attempt + 1, **res}
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
@@ -2115,6 +2273,7 @@ def verify_locator(
         device_udid=req.udid,
         error_detail=str(last_exc)[:500],
     )
+    _refresh_platform_eligibility(db, project.id)
     return {"ok": False, **res, "error": str(last_exc)}
 
 
@@ -2158,18 +2317,36 @@ def generate(
     project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> list[ScriptOut]:
-    scripts = generate_scripts(
-        db,
-        project_id=project.id,
-        case_ids=payload.case_ids,
-        module=payload.module,
-        platform=payload.platform,
-        bulk_all=payload.bulk_all,
-        use_page_object_layout=payload.use_page_object_layout,
-        exclude_manual=payload.exclude_manual,
-    )
+    platforms = list(dict.fromkeys(str(p).strip().lower() for p in (payload.platforms or [payload.platform]) if str(p).strip().lower() in {"android", "ios"}))
+    scripts = []
+    for target_platform in platforms:
+        scripts.extend(generate_scripts(
+            db,
+            project_id=project.id,
+            case_ids=payload.case_ids,
+            module=payload.module,
+            platform=target_platform,
+            bulk_all=payload.bulk_all,
+            use_page_object_layout=payload.use_page_object_layout,
+            exclude_manual=payload.exclude_manual,
+        ))
+    from app.services.script_generator import write_project_platform_manifests
+    write_project_platform_manifests(db, project.id, tuple(platforms))
     invalidate_dashboard_cache(project.id)
-    return [_script_out(db, s, content=read_script_content(s)) for s in scripts]
+    return [_script_out(db, s) for s in scripts]
+
+
+@router.post("/scripts/reconcile")
+def post_reconcile_scripts(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Reconcile GeneratedScript DB rows, has_script flags, and platform manifests with active cases."""
+    from app.services.script_generator import reconcile_project_scripts_and_manifests
+
+    result = reconcile_project_scripts_and_manifests(db, project.id)
+    invalidate_dashboard_cache(project.id)
+    return result
 
 
 @router.get("/scripts/summary")
@@ -2181,7 +2358,7 @@ def scripts_summary(
     """Separated script counts: unique cases with scripts vs Android vs iOS vs total files."""
     from app.services.script_execution_adapter import get_script_readiness_platform_summary
 
-    summary = get_script_metrics_summary(db, project.id)
+    summary = get_script_metrics_summary(db, project.id, platform=platform)
     if platform:
         summary["readiness"] = get_script_readiness_platform_summary(db, project.id, platform)
     return summary
@@ -2201,10 +2378,14 @@ def list_scripts(
     if platform:
         query = query.where(GeneratedScript.platform == platform)
     rows = list(db.scalars(query).all())
+    from app.services.universal_tc_rules import is_active_case
     tc_map = {
         tc.case_id: tc
         for tc in db.scalars(select(TestCase).where(TestCase.project_id == project.id)).all()
+        if is_active_case(tc)
     }
+    # The active Scripts inventory excludes orphaned and superseded historical rows.
+    rows = [row for row in rows if row.case_id in tc_map]
     if module:
         rows = [r for r in rows if (tc_map.get(r.case_id) and tc_map[r.case_id].module == module)]
 
@@ -2223,11 +2404,7 @@ def list_scripts(
     rows.sort(key=_seq_key)
     result = []
     for row in rows:
-        try:
-            content = read_script_content(row)
-        except Exception:
-            content = None
-        result.append(_script_out(db, row, content=content, tc=tc_map.get(row.case_id)))
+        result.append(_script_out(db, row, tc=tc_map.get(row.case_id)))
     return result
 
 
@@ -2356,10 +2533,24 @@ def download_script(
 
 
 @router.get("/devices", response_model=list[DeviceInfo])
-def devices(platform: str = "android", app_package: str | None = None, appium_url: str | None = None) -> list[DeviceInfo]:
+def devices(
+    platform: str = "android",
+    app_package: str | None = None,
+    appium_url: str | None = None,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> list[DeviceInfo] | list[dict[str, Any]]:
     if platform == "android":
         return list_android_devices(app_package=app_package)
-    return list_ios_devices_via_host(appium_url=appium_url)
+    from app.services.remote_ios import get_ios_execution_config, ios_device_inventory, resolve_ios_appium_url
+
+    cfg = get_ios_execution_config(db, project.id)
+    return ios_device_inventory(
+        db,
+        appium_url=resolve_ios_appium_url(db, project_id=project.id, explicit_url=appium_url),
+        configured_udid=cfg.get("preferred_device_udid") or cfg.get("device_udid"),
+        bundle_id=project.bundle_id,
+    )
 
 
 @router.get("/devices/connectivity")
@@ -2368,6 +2559,7 @@ def devices_connectivity(
     appium_url: str | None = None,
     app_package: str | None = None,
     force: bool = False,
+    project: Project = Depends(current_project),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     from app.services.unified_connectivity import get_unified_connectivity
@@ -2377,6 +2569,9 @@ def devices_connectivity(
         platform=platform,
         appium_url=appium_url,
         app_package=app_package,
+        device_udid=None,
+        bundle_id=project.bundle_id,
+        project_id=project.id,
         force_refresh=force,
     )
 
@@ -2515,9 +2710,32 @@ def execution_preflight(
         device_udid=payload.device_udid,
         app_build_path=payload.app_path,
     )
+    eff_udid = payload.device_udid or (app_cfg.get("device_udid") if payload.platform == "ios" else None)
+    if payload.platform == "ios":
+        from app.services.remote_ios import ios_device_inventory, preflight_remote_ios, resolve_ios_appium_url
+
+        ios_url = resolve_ios_appium_url(
+            db, project_id=project.id, explicit_url=payload.appium_url or app_cfg.get("appium_url")
+        )
+        inventory = ios_device_inventory(
+            db,
+            appium_url=ios_url,
+            configured_udid=app_cfg.get("device_udid"),
+            bundle_id=project.bundle_id,
+            include_preferred_stub=False,
+        )
+        connected = [str(d.get("udid")) for d in inventory if d.get("status") == "connected" and d.get("udid")]
+        return preflight_remote_ios(
+            appium_url=ios_url,
+            device_udid=eff_udid,
+            configured_device_udid=app_cfg.get("device_udid"),
+            connected_udids=connected,
+            case_ids=case_ids or None,
+            locator_ready=locator_ready if case_ids else None,
+        )
     raw_pf = preflight(
         platform=payload.platform,
-        device_udid=payload.device_udid,
+        device_udid=eff_udid,
         appium_url=payload.appium_url or app_cfg.get("appium_url"),
         app_package=_default_app_package(payload, project) or app_cfg.get("app_package"),
         bundle_id=payload.bundle_id or (project.bundle_id if payload.platform == "ios" else None) or app_cfg.get("bundle_id"),
@@ -2530,9 +2748,10 @@ def execution_preflight(
         raw_pf,
         platform=payload.platform,
         appium_url=payload.appium_url or app_cfg.get("appium_url"),
-        device_udid=payload.device_udid,
+        device_udid=eff_udid,
         app_package=_default_app_package(payload, project) or app_cfg.get("app_package"),
         app_activity=_default_app_activity(payload, project) or app_cfg.get("app_activity"),
+        configured_device_udid=app_cfg.get("device_udid") if payload.platform == "ios" else None,
     )
 
 
@@ -2553,15 +2772,22 @@ def execution_smoke_test(
         device_udid=payload.device_udid,
         app_build_path=payload.app_path,
     )
-    return run_device_smoke_test(
+    result = run_device_smoke_test(
         platform=payload.platform,
-        device_udid=payload.device_udid,
+        device_udid=payload.device_udid or (app_cfg.get("device_udid") if payload.platform == "ios" else None),
         appium_url=payload.appium_url or app_cfg.get("appium_url"),
         app_package=_default_app_package(payload, project) or app_cfg.get("app_package"),
         app_activity=_default_app_activity(payload, project) or app_cfg.get("app_activity"),
         bundle_id=payload.bundle_id or (project.bundle_id if payload.platform == "ios" else None) or app_cfg.get("bundle_id"),
+        app_name_hint=project.name if payload.platform == "ios" else None,
         repeat=repeat,
     )
+    discovered_bundle = result.get("bundle_id") if payload.platform == "ios" else None
+    if result.get("ok") and discovered_bundle and not project.bundle_id:
+        project.bundle_id = str(discovered_bundle)
+        db.commit()
+        result["bundle_id_saved_to_project"] = True
+    return result
 
 
 @router.post("/execution/reconcile-classification")
@@ -2592,6 +2818,71 @@ def execution_app_config(
         device_udid=device_udid,
         app_build_path=app_build_path,
     )
+
+
+@router.get("/execution/ios-config")
+def get_execution_ios_config(
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    if not is_platform_admin(user, db):
+        raise HTTPException(403, "Platform administrator permission is required to manage remote iOS settings")
+    from app.services.remote_ios import get_ios_execution_config
+
+    cfg = get_ios_execution_config(db, project.id)
+    return {
+        "project_id": project.id,
+        "scope": "global" if cfg.get("url_scope") != "project_override" else "project_override",
+        "url_scope": cfg.get("url_scope"),
+        "appium_url": cfg.get("appium_url") or settings.ios_appium_url,
+        "device_udid": cfg.get("preferred_device_udid") or cfg.get("device_udid") or "",
+        "preferred_device_udid": cfg.get("preferred_device_udid") or "",
+        "ssh_user": cfg.get("ssh_user") or "",
+        "global_appium_url": cfg.get("global_appium_url") or "",
+        "project_appium_url": cfg.get("project_appium_url") or "",
+    }
+
+
+@router.put("/execution/ios-config")
+def put_execution_ios_config(
+    payload: dict[str, Any] = Body(...),
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    if not is_platform_admin(user, db):
+        raise HTTPException(403, "Platform administrator permission is required to manage remote iOS settings")
+    from app.services.remote_ios import get_ios_execution_config, save_ios_execution_config
+
+    project_override = bool(payload.get("project_override"))
+    try:
+        cfg = save_ios_execution_config(
+            db,
+            project.id,
+            appium_url=str(payload.get("appium_url") or ""),
+            device_udid=str(payload.get("preferred_device_udid") or payload.get("device_udid") or "") or None,
+            ssh_user=payload.get("ssh_user") if "ssh_user" in payload else None,
+            project_override=project_override,
+            actor=getattr(user, "email", None),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    from app.services.unified_connectivity import invalidate_connectivity_cache
+
+    invalidate_connectivity_cache()
+    cfg = get_ios_execution_config(db, project.id)
+    return {
+        "project_id": project.id,
+        "scope": "project_override" if project_override else "global",
+        "url_scope": cfg.get("url_scope"),
+        "appium_url": cfg.get("appium_url") or "",
+        "device_udid": cfg.get("preferred_device_udid") or "",
+        "preferred_device_udid": cfg.get("preferred_device_udid") or "",
+        "ssh_user": cfg.get("ssh_user") or "",
+        "global_appium_url": cfg.get("global_appium_url") or "",
+        "project_appium_url": cfg.get("project_appium_url") or "",
+    }
 
 
 @router.post("/execution/prepare")

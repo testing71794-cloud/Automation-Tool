@@ -132,6 +132,18 @@ CATEGORIES = (
     "permission",
     "platform",
     "additional",
+    # Evidence-backed functional scenario families (TC-GEN-UNIV-003).
+    "business_logic",
+    "state_based",
+    "multi_step",
+    "recovery",
+    "lifecycle",
+    "session_persistence",
+    "data_persistence",
+    "network",
+    "integration",
+    "compatibility",
+    "hardware",
 )
 
 _FUNCTIONAL_TYPES = frozenset(

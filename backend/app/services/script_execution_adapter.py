@@ -245,19 +245,29 @@ def _case_sequence_sort_key(tc: TestCase | None, fallback_case_id: str) -> tuple
     return (has_seq, seq, dfd, serial, tc.case_id or fallback_case_id)
 
 
-def get_script_metrics_summary(db: Session, project_id: int) -> dict[str, Any]:
-    """Return accurate separated script metrics (unique cases vs Android vs iOS vs total files)."""
-    cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
+def get_script_metrics_summary(db: Session, project_id: int, platform: str | None = None) -> dict[str, Any]:
+    """Return accurate separated script metrics (active vs superseded, Android vs iOS, outdated)."""
+    from app.services.universal_tc_rules import is_active_case
+
+    all_cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
+    cases = [c for c in all_cases if is_active_case(c)]
+    superseded_cases = len(all_cases) - len(cases)
     valid_ids = {c.case_id for c in cases}
+    superseded_ids = {c.case_id for c in all_cases if c.case_id not in valid_ids}
     scripts = list(db.scalars(select(GeneratedScript).where(GeneratedScript.project_id == project_id)).all())
 
     seen_pairs: set[tuple[str, str]] = set()
     duplicates = 0
     orphans = 0
+    superseded_scripts = 0
+    outdated_scripts = 0
     android_cases: set[str] = set()
     ios_cases: set[str] = set()
     unique_cases: set[str] = set()
     for s in scripts:
+        if s.case_id in superseded_ids:
+            superseded_scripts += 1
+            continue
         if s.case_id not in valid_ids:
             orphans += 1
             continue
@@ -267,37 +277,73 @@ def get_script_metrics_summary(db: Session, project_id: int) -> dict[str, Any]:
             continue
         seen_pairs.add(pair)
         unique_cases.add(s.case_id)
+        try:
+            sem = json.loads(s.semantic_json or "{}")
+        except Exception:
+            sem = {}
+        if (s.syntax_message or "").startswith(("stale_superseded:", "outdated:")) or (
+            isinstance(sem, dict) and sem.get("outdated") is True
+        ):
+            outdated_scripts += 1
         if s.platform == "android":
             android_cases.add(s.case_id)
         elif s.platform == "ios":
             ios_cases.add(s.case_id)
 
-    manual_only_count = sum(1 for c in cases if is_case_manual_only(c))
     approved_count = sum(1 for c in cases if (c.approval_status or "").lower() == "approved")
-    eligible_count = sum(
-        1 for c in cases if (c.approval_status or "").lower() == "approved" and not is_case_manual_only(c)
-    )
+    from app.services.automation_eligibility import evaluate_platform_locator_eligibility
+
+    eligibility_platforms = (str(platform).lower(),) if platform else ("android", "ios")
+    eligible_by_platform = {plat: 0 for plat in eligibility_platforms}
+    manual_only_count = 0
+    eligible_any_platform = 0
+    for case in cases:
+        if (case.approval_status or "").lower() != "approved":
+            continue
+        statuses = {
+            plat: evaluate_platform_locator_eligibility(db, case, platform=plat).get("status")
+            for plat in eligibility_platforms
+        }
+        for plat, status in statuses.items():
+            if status == "Automatable":
+                eligible_by_platform[plat] += 1
+        if any(status == "Automatable" for status in statuses.values()):
+            eligible_any_platform += 1
+        applicable_statuses = [status for status in statuses.values() if status != "Not Applicable"]
+        if applicable_statuses and all(status == "Manual Only" for status in applicable_statuses):
+            manual_only_count += 1
+    eligible_count = eligible_by_platform.get(str(platform).lower(), eligible_any_platform) if platform else eligible_any_platform
     return {
         "project_id": project_id,
         "total_cases": len(cases),
+        "superseded_cases": superseded_cases,
         "approved_cases": approved_count,
         "eligible_cases": eligible_count,
+        "eligible_cases_by_platform": eligible_by_platform if platform is None else {str(platform).lower(): eligible_by_platform[str(platform).lower()]},
         "manual_only_cases": manual_only_count,
         "unique_cases_with_scripts": len(unique_cases),
         "android_scripts": len(android_cases),
         "ios_scripts": len(ios_cases),
-        "total_script_files": len(scripts),
+        "total_script_files": len(seen_pairs),
+        "outdated_scripts": outdated_scripts,
+        "superseded_scripts": superseded_scripts,
         "duplicates_found": duplicates,
         "orphans_found": orphans,
     }
 
 
 def get_script_readiness_platform_summary(db: Session, project_id: int, platform: str) -> dict[str, Any]:
-    """Per-platform script readiness counts for Scripts page KPIs (SQLite-sourced)."""
+    """Per-platform script readiness counts for Scripts page KPIs (SQLite-sourced, active-only)."""
     from app.services.script_readiness import ScriptReadinessStatus, compute_script_readiness
+    from app.services.universal_tc_rules import is_active_case
 
     plat = str(platform or "android").lower()
-    script_rows = list(
+    active_ids = {
+        c.case_id
+        for c in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all()
+        if is_active_case(c)
+    }
+    all_script_rows = list(
         db.scalars(
             select(GeneratedScript).where(
                 GeneratedScript.project_id == project_id,
@@ -305,13 +351,25 @@ def get_script_readiness_platform_summary(db: Session, project_id: int, platform
             )
         ).all()
     )
+    script_rows = [row for row in all_script_rows if row.case_id in active_ids]
+    outdated_count = 0
     by_status: dict[str, int] = {}
     for row in script_rows:
         st_val = compute_script_readiness(db, row).value
         by_status[st_val] = by_status.get(st_val, 0) + 1
+        try:
+            sem = json.loads(row.semantic_json or "{}")
+        except Exception:
+            sem = {}
+        if (row.syntax_message or "").startswith(("stale_superseded:", "outdated:")) or (
+            isinstance(sem, dict) and sem.get("outdated") is True
+        ):
+            outdated_count += 1
     return {
         "platform": plat,
         "total": len(script_rows),
+        "superseded_excluded": len(all_script_rows) - len(script_rows),
+        "outdated_scripts": outdated_count,
         "design_ready": by_status.get(ScriptReadinessStatus.DESIGN_READY.value, 0),
         "ready_for_execution": by_status.get(ScriptReadinessStatus.READY_FOR_EXECUTION.value, 0),
         "runtime_verified": by_status.get(ScriptReadinessStatus.RUNTIME_VERIFIED.value, 0),
@@ -463,6 +521,12 @@ def resolve_execution_app_config(
             eff_bundle = settings.default_project_app_package.strip()
             sources["bundle_id"] = "project_evidence_default"
 
+    ios_remote_config = None
+    if platform == "ios":
+        from app.services.remote_ios import get_ios_execution_config
+
+        ios_remote_config = get_ios_execution_config(db, project.id)
+
     return {
         "project_id": project.id,
         "project_name": project.name,
@@ -471,7 +535,17 @@ def resolve_execution_app_config(
         "app_activity": eff_activity,
         "bundle_id": eff_bundle,
         "app_build_path": eff_build_path,
-        "appium_url": settings.default_appium_url if platform == "android" else settings.ios_appium_url,
+        "appium_url": settings.default_appium_url if platform == "android" else (
+            (ios_remote_config or {}).get("appium_url") or settings.ios_appium_url
+        ),
+        # Preferred hint only — Execution UI selection drives the actual run target.
+        "device_udid": (
+            (ios_remote_config or {}).get("preferred_device_udid")
+            or (ios_remote_config or {}).get("device_udid")
+        )
+        if platform == "ios"
+        else None,
+        "url_scope": (ios_remote_config or {}).get("url_scope") if platform == "ios" else None,
         "sources": sources,
         "builds": platform_builds,
         "installed_candidates": installed_candidates,
@@ -574,6 +648,20 @@ def validate_script_run_plan(
                     }
                 )
                 continue
+            from app.services.automation_eligibility import evaluate_platform_locator_eligibility
+            locator_ev = evaluate_platform_locator_eligibility(db, tc, platform=platform, screen=screens_by_id.get(tc.screen_id))
+            if locator_ev.get("status") in {"Pending Locators", "Pending Automation Recipe"}:
+                pending_recipe = locator_ev.get("status") == "Pending Automation Recipe"
+                blocked.append({
+                    "script_id": s.id,
+                    "case_id": s.case_id,
+                    "module": tc.module,
+                    "case_title": tc.title,
+                    "sequence_index": tc.sequence_index,
+                    "skip_reason": "PENDING_AUTOMATION_RECIPE" if pending_recipe else "PENDING_LOCATORS",
+                    "reason": locator_ev.get("reason"),
+                })
+                continue
         if tc is not None and is_case_manual_only(tc):
             excluded_manual.append(
                 {
@@ -586,7 +674,9 @@ def validate_script_run_plan(
                 }
             )
             continue
-        if tc and (tc.automation_readiness or "").startswith("superseded|"):
+        from app.services.universal_tc_rules import is_active_case
+
+        if tc and not is_active_case(tc):
             blocked.append(
                 {
                     "script_id": s.id,
@@ -594,11 +684,11 @@ def validate_script_run_plan(
                     "module": tc.module,
                     "case_title": tc.title,
                     "sequence_index": tc.sequence_index,
-                    "reason": "Source test case was superseded by TC-GEN-UNIV-001; regenerate before execution",
+                    "reason": "Source test case was superseded; excluded from execution",
                 }
             )
             continue
-        if (s.syntax_message or "").startswith("stale_superseded:"):
+        if (s.syntax_message or "").startswith(("stale_superseded:", "outdated:")):
             blocked.append(
                 {
                     "script_id": s.id,
@@ -606,7 +696,7 @@ def validate_script_run_plan(
                     "module": tc.module if tc else None,
                     "case_title": tc.title if tc else None,
                     "sequence_index": tc.sequence_index if tc else None,
-                    "reason": "Script is semantically outdated (stale_superseded); regenerate before execution",
+                    "reason": "Script is outdated relative to revised test case or QA rule; regenerate before execution",
                 }
             )
             continue
@@ -664,9 +754,11 @@ def validate_script_run_plan(
         else:
             # Design Ready / Ready for Execution / Runtime Verified scripts are directly executable;
             # actual locator availability is validated automatically during Appium execution.
+            # Ready for Execution clears controlled first-run validation with design-time
+            # Figma/dev locators; only Runtime Verified means device evidence already exists.
             item["runtime_locator_validation"] = (
                 "pre_verified"
-                if readiness in {ScriptReadinessStatus.READY_FOR_EXECUTION, ScriptReadinessStatus.RUNTIME_VERIFIED}
+                if readiness == ScriptReadinessStatus.RUNTIME_VERIFIED
                 else "automatic_during_execution"
             )
             executable.append(item)
@@ -1001,6 +1093,36 @@ def set_project_skip_splash_verification(db: Session, project_id: int, enabled: 
     return {"project_id": project_id, "SKIP_SPLASH_VERIFICATION": bool(enabled), "synced_files": synced_files}
 
 
+def _classify_session_smoke_error(platform: str, raw: str) -> str:
+    """Map raw driver/session failures to actionable portal messages (no false success)."""
+    text = (raw or "").strip() or "unknown error"
+    low = text.lower()
+    plat = (platform or "").strip().lower()
+    if plat == "ios":
+        if any(tok in low for tok in ("webdriveragent", "wda", "xcodebuild", "iproxy", "tidevice")):
+            return (
+                f"XCUITest/WDA failed on the Mac host: {text}. "
+                "Confirm WebDriverAgent signing (team/profile), that WDA installs on the selected UDID, "
+                "and that the remote Appium XCUITest driver is installed."
+            )
+        if any(tok in low for tok in ("bundle", "is not installed", "application not installed", "unknown bundle")):
+            return (
+                f"iOS app installation/bundle check failed: {text}. "
+                "Set the correct bundle ID and install the app on the selected iPhone, then Verify again."
+            )
+        if any(tok in low for tok in ("could not connect", "econnrefused", "timed out", "connection refused", "max retries")):
+            return (
+                f"Remote Mac Appium connectivity failed: {text}. "
+                "Verify the Appium URL, Mac host reachability, and that Appium is listening."
+            )
+        if "udid" in low or ("device" in low and "not found" in low):
+            return (
+                f"Selected iPhone UDID was not usable for XCUITest: {text}. "
+                "Re-select a connected device from inventory and Verify again."
+            )
+    return text
+
+
 def run_device_smoke_test(
     *,
     platform: str = "android",
@@ -1009,6 +1131,7 @@ def run_device_smoke_test(
     app_package: str | None = None,
     app_activity: str | None = None,
     bundle_id: str | None = None,
+    app_name_hint: str | None = None,
     repeat: int = 1,
 ) -> dict[str, Any]:
     """Run 1..N consecutive independent Appium session smoke tests against a real device.
@@ -1028,7 +1151,7 @@ def run_device_smoke_test(
     url = (appium_url or (settings.default_appium_url if plat == "android" else settings.ios_appium_url)).rstrip("/")
     eff_repeat = max(1, min(int(repeat or 1), 10))
     runs: list[dict[str, Any]] = []
-    adb_info = resolve_adb_binary()
+    adb_info = resolve_adb_binary() if plat == "android" else {"adb_path": None}
     adb_bin = adb_info.get("adb_path") or "adb"
 
     srv_ok, srv_ver, _srv_raw = _probe_appium_status(url)
@@ -1069,6 +1192,16 @@ def run_device_smoke_test(
                 "detail": "No connected Android device detected by ADB.",
                 "runs": [],
             }
+    elif not device_udid:
+        return {
+            "ok": False,
+            "platform": plat,
+            "device_udid": None,
+            "appium_url": url,
+            "appium_version": srv_ver,
+            "detail": "An iPhone UDID must be configured in Settings & Administration before session verification.",
+            "runs": [],
+        }
 
     from appium import webdriver
     from appium.options.android import UiAutomator2Options
@@ -1157,6 +1290,9 @@ def run_device_smoke_test(
                 if bundle_id:
                     options.set_capability("appium:bundleId", bundle_id)
                 options.set_capability("appium:wdaLocalPort", slot.port)
+                options.set_capability("appium:wdaLaunchTimeout", 120000)
+                options.set_capability("appium:wdaConnectionTimeout", 120000)
+                options.set_capability("appium:useNewWDA", False)
                 options.set_capability("appium:autoLaunch", False)
                 options.set_capability("appium:noReset", True)
 
@@ -1190,6 +1326,43 @@ def run_device_smoke_test(
             attempt_info["steps"].append({"step": "create_session", "ok": True, "detail": f"Session {drv.session_id}"})
 
             target_id = app_package if plat == "android" else bundle_id
+            if plat == "ios" and not target_id:
+                apps = drv.execute_script("mobile: listApps", {})
+                app_rows = apps if isinstance(apps, dict) else {}
+                if isinstance(app_rows.get("apps"), (dict, list)):
+                    raw_apps = app_rows["apps"]
+                    if isinstance(raw_apps, dict):
+                        app_rows = raw_apps
+                    else:
+                        app_rows = {
+                            str(item.get("bundleId") or item.get("bundle_id") or ""): item
+                            for item in raw_apps
+                            if isinstance(item, dict) and (item.get("bundleId") or item.get("bundle_id"))
+                        }
+                hint_tokens = [
+                    t.lower() for t in re.findall(r"[a-z0-9]+", app_name_hint or "") if len(t) >= 4
+                ]
+                candidates: list[tuple[str, str]] = []
+                for app_id, meta in app_rows.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    label = " ".join(
+                        str(meta.get(k) or "") for k in ("CFBundleDisplayName", "CFBundleName", "name", "displayName")
+                    ).lower()
+                    if app_name_hint and any(token in f"{app_id} {label}".lower() for token in hint_tokens):
+                        candidates.append((str(app_id), label.strip()))
+                attempt_info["installed_app_candidate_count"] = len(candidates)
+                if len(candidates) != 1:
+                    attempt_info["installed_app_candidates"] = [
+                        {"bundle_id": app_id, "name": label} for app_id, label in candidates[:10]
+                    ]
+                    raise RuntimeError(
+                        "Could not uniquely match an installed iOS app to the project name. "
+                        "Set the verified bundle ID in the project before launching the app."
+                    )
+                target_id = candidates[0][0]
+                attempt_info["discovered_bundle_id"] = target_id
+                bundle_id = target_id
             if target_id:
                 drv.activate_app(target_id)
                 time.sleep(0.8)
@@ -1214,6 +1387,17 @@ def run_device_smoke_test(
             attempt_info["screenshot_bytes"] = len(png)
             attempt_info["steps"].append({"step": "screenshot", "ok": len(png) > 0, "detail": f"{len(png)} bytes"})
 
+            if plat == "ios":
+                safe_udid = re.sub(r"[^A-Za-z0-9._-]", "_", device_udid or "ios-device")
+                artifact_dir = settings.artifacts_dir / "ios_smoke" / f"{safe_udid}_{uuid.uuid4().hex[:8]}"
+                artifact_dir.mkdir(parents=True, exist_ok=True)
+                xml_path = artifact_dir / "page_source.xml"
+                screenshot_path = artifact_dir / "screenshot.png"
+                xml_path.write_text(xml, encoding="utf-8")
+                screenshot_path.write_bytes(png)
+                attempt_info["page_source_path"] = str(xml_path)
+                attempt_info["screenshot_path"] = str(screenshot_path)
+
             elems = drv.find_elements(AppiumBy.XPATH, "/*/*")
             attempt_info["element_count"] = len(elems or [])
             attempt_info["steps"].append({"step": "element_query", "ok": True, "detail": f"{len(elems or [])} top element(s)"})
@@ -1224,10 +1408,11 @@ def run_device_smoke_test(
             attempt_info["ok"] = True
         except Exception as exc:  # noqa: BLE001
             all_ok = False
-            attempt_info["error"] = str(exc)
+            classified = _classify_session_smoke_error(plat, str(exc))
+            attempt_info["error"] = classified
             if first_error is None:
-                first_error = str(exc)
-            attempt_info["steps"].append({"step": "smoke_error", "ok": False, "detail": str(exc)})
+                first_error = classified
+            attempt_info["steps"].append({"step": "smoke_error", "ok": False, "detail": classified})
         finally:
             if drv is not None:
                 try:
@@ -1247,6 +1432,7 @@ def run_device_smoke_test(
         "ok": all_ok and len(runs) == eff_repeat,
         "platform": plat,
         "device_udid": device_udid,
+        "bundle_id": bundle_id if plat == "ios" else None,
         "appium_url": url,
         "appium_version": srv_ver,
         "repeat": eff_repeat,
@@ -1525,7 +1711,16 @@ def start_script_adapter_execution(
 
     eff_package = app_package or (project.app_package if platform == "android" else None)
     eff_bundle = bundle_id or (project.bundle_id if platform == "ios" else None)
-    eff_appium = appium_url or (settings.default_appium_url if platform == "android" else settings.ios_appium_url)
+    if platform == "ios":
+        from app.services.remote_ios import get_ios_execution_config, resolve_ios_appium_url
+
+        ios_config = get_ios_execution_config(db, project_id)
+        # Do not force preferred UDID when the caller selected a connected device.
+        device_udid = device_udid or ios_config.get("preferred_device_udid") or ios_config.get("device_udid")
+        eff_appium = resolve_ios_appium_url(db, project_id=project_id, explicit_url=appium_url)
+    else:
+        ios_config = {}
+        eff_appium = appium_url or settings.default_appium_url
 
     plan = validate_script_run_plan(
         db,
@@ -1597,42 +1792,59 @@ def start_script_adapter_execution(
                 + "; ".join(bundle_errs[:3])
             )
     if runner is None:
-        from app.services.adb_transport import ADB_COMMAND_LOCK, refresh_live_android_devices
-        from app.services.preflight_reconcile import reconcile_preflight_result
+        if platform == "ios":
+            from app.services.remote_ios import ios_device_inventory, preflight_remote_ios
 
-        with ADB_COMMAND_LOCK:
-            pf = preflight(
-                platform=platform,
-                device_udid=device_udid,
+            inventory = ios_device_inventory(
+                db,
                 appium_url=eff_appium,
-                app_package=eff_package,
+                configured_udid=ios_config.get("preferred_device_udid") or ios_config.get("device_udid"),
                 bundle_id=eff_bundle,
+                include_preferred_stub=False,
+            )
+            connected = [str(d.get("udid")) for d in inventory if d.get("status") == "connected" and d.get("udid")]
+            pf = preflight_remote_ios(
+                appium_url=eff_appium,
+                device_udid=device_udid,
+                configured_device_udid=ios_config.get("preferred_device_udid") or ios_config.get("device_udid"),
+                connected_udids=connected,
                 case_ids=[x["case_id"] for x in plan["executable"]],
                 locator_ready=plan["executable_count"] > 0,
             )
-            pf = reconcile_preflight_result(
-                pf,
-                platform=platform,
-                appium_url=eff_appium,
-                device_udid=device_udid,
-                app_package=eff_package,
-                app_activity=app_activity,
+        else:
+            from app.services.adb_transport import ADB_COMMAND_LOCK
+            from app.services.preflight_reconcile import reconcile_preflight_result
+
+            with ADB_COMMAND_LOCK:
+                pf = preflight(
+                    platform=platform,
+                    device_udid=device_udid,
+                    appium_url=eff_appium,
+                    app_package=eff_package,
+                    bundle_id=eff_bundle,
+                    case_ids=[x["case_id"] for x in plan["executable"]],
+                    locator_ready=plan["executable_count"] > 0,
+                )
+                pf = reconcile_preflight_result(
+                    pf,
+                    platform=platform,
+                    appium_url=eff_appium,
+                    device_udid=device_udid,
+                    app_package=eff_package,
+                    app_activity=app_activity,
+                )
+        pf_dict = {**pf.model_dump(), "fixture_preflight": pf_dict.get("fixture_preflight")}
+        if not pf.ok:
+            raise ValueError("Preflight failed: " + "; ".join(c.detail for c in pf.checks if not c.ok))
+        devs = list(pf.devices or [])
+        chosen = next((d for d in devs if d.udid == device_udid), None) if device_udid else next(iter(devs), None)
+        if not chosen:
+            devs = (
+                refresh_live_android_devices(app_package=eff_package).get("devices") or []
+                if platform == "android"
+                else list_ios_devices_via_host(appium_url=eff_appium)
             )
-            pf_dict = {**pf.model_dump(), "fixture_preflight": pf_dict.get("fixture_preflight")}
-            if not pf.ok:
-                raise ValueError(
-                    "Preflight failed: "
-                    + "; ".join(c.detail for c in pf.checks if not c.ok)
-                )
-            devs = list(pf.devices or [])
             chosen = next((d for d in devs if d.udid == device_udid), None) if device_udid else next(iter(devs), None)
-            if not chosen:
-                devs = (
-                    refresh_live_android_devices(app_package=eff_package).get("devices") or []
-                    if platform == "android"
-                    else list_ios_devices_via_host(appium_url=eff_appium)
-                )
-                chosen = next((d for d in devs if d.udid == device_udid), None) if device_udid else next(iter(devs), None)
         if not chosen and device_udid:
             raise ValueError(f"Requested device {device_udid} is no longer available")
         if chosen:
@@ -1640,7 +1852,7 @@ def start_script_adapter_execution(
             device_name = chosen.name or chosen.udid
             os_version = chosen.os_version
         # Real Appium session & command preflight probe before launching the suite (Task 3)
-        if platform == "android" and device_udid:
+        if platform in {"android", "ios"} and device_udid:
             smoke = run_device_smoke_test(
                 platform=platform,
                 device_udid=device_udid,
@@ -1648,6 +1860,7 @@ def start_script_adapter_execution(
                 app_package=eff_package,
                 app_activity=app_activity,
                 bundle_id=eff_bundle,
+                app_name_hint=project.name if platform == "ios" else None,
                 repeat=1,
             )
             pf_dict["session_smoke_probe"] = {
@@ -2403,7 +2616,13 @@ def start_unified_execution(
     eff_activity = (app_activity or "").strip() or app_cfg.get("app_activity") if platform == "android" else None
     eff_bundle = (bundle_id or "").strip() or app_cfg.get("bundle_id") if platform == "ios" else None
     eff_build = (app_build_path or "").strip() or app_cfg.get("app_build_path")
-    eff_appium = (appium_url or "").strip() or app_cfg.get("appium_url")
+    if platform == "ios":
+        from app.services.remote_ios import resolve_ios_appium_url
+
+        eff_appium = resolve_ios_appium_url(db, project_id=project_id, explicit_url=appium_url or app_cfg.get("appium_url"))
+    else:
+        eff_appium = (appium_url or "").strip() or app_cfg.get("appium_url")
+    # Preferred UDID is a hint only — never force it over an empty selection when inventory can auto-pick.
 
     # Determine selection scope deterministically
     if script_ids or case_ids:
@@ -2430,15 +2649,23 @@ def start_unified_execution(
     target_devices = list(raw_targets)
     if not target_devices and runner is None:
         try:
-            from app.services.adb_transport import ADB_COMMAND_LOCK, refresh_live_android_devices
+            if platform == "android":
+                from app.services.adb_transport import ADB_COMMAND_LOCK, refresh_live_android_devices
 
-            with ADB_COMMAND_LOCK:
-                detected = (
-                    refresh_live_android_devices(app_package=eff_package).get("devices") or []
-                    if platform == "android"
-                    else list_ios_devices_via_host(appium_url=eff_appium)
+                with ADB_COMMAND_LOCK:
+                    detected = refresh_live_android_devices(app_package=eff_package).get("devices") or []
+                connected = [d.udid for d in detected if d.status == "connected"]
+            else:
+                from app.services.remote_ios import ios_device_inventory
+
+                inventory = ios_device_inventory(
+                    db,
+                    appium_url=eff_appium,
+                    configured_udid=app_cfg.get("device_udid"),
+                    bundle_id=eff_bundle,
+                    include_preferred_stub=False,
                 )
-            connected = [d.udid for d in detected if d.status == "connected"]
+                connected = [str(d.get("udid")) for d in inventory if d.get("status") == "connected" and d.get("udid")]
             if connected:
                 target_devices = [connected[0]]
         except Exception:
@@ -2449,11 +2676,40 @@ def start_unified_execution(
     preflight_by_device: dict[str, dict[str, Any]] = {}
     all_preflight_ok = True
     exec_case_ids = [x["case_id"] for x in plan["executable"]]
+    ios_connected_cache: list[str] | None = None
     for tgt in probe_targets:
         key = tgt or "auto"
         dev_appium = (appium_urls_by_device or {}).get(tgt or "") or eff_appium
         if runner is not None:
             preflight_by_device[key] = {"ok": True, "device_udid": tgt, "appium_url": dev_appium, "checks": []}
+        elif platform == "ios":
+            from app.services.remote_ios import ios_device_inventory, preflight_remote_ios
+
+            if ios_connected_cache is None:
+                inventory = ios_device_inventory(
+                    db,
+                    appium_url=dev_appium,
+                    configured_udid=app_cfg.get("device_udid"),
+                    bundle_id=eff_bundle,
+                    include_preferred_stub=False,
+                )
+                ios_connected_cache = [
+                    str(d.get("udid")) for d in inventory if d.get("status") == "connected" and d.get("udid")
+                ]
+            pf = preflight_remote_ios(
+                appium_url=dev_appium,
+                device_udid=tgt,
+                configured_device_udid=app_cfg.get("device_udid"),
+                connected_udids=ios_connected_cache,
+                case_ids=exec_case_ids,
+                locator_ready=plan["executable_count"] > 0,
+            )
+            pf_dump = pf.model_dump()
+            pf_dump["device_udid"] = tgt
+            pf_dump["appium_url"] = dev_appium
+            preflight_by_device[key] = pf_dump
+            if not pf.ok:
+                all_preflight_ok = False
         else:
             from app.services.adb_transport import ADB_COMMAND_LOCK
             from app.services.preflight_reconcile import reconcile_preflight_result

@@ -1,17 +1,35 @@
 from __future__ import annotations
 
 import re
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Element, Execution, GeneratedScript, Locator, NavFlow, Project, Screen, TestCase, WorkflowJob
+from app.models import Element, Execution, ExecutionResult, GeneratedScript, Locator, NavFlow, Project, Screen, TestCase, WorkflowJob
 from app.schemas import DashboardStats, ExecutionOut, LastRunStats
 from app.services.devices import list_android_devices, list_ios_devices_via_host
 from app.services.locator_management import summarize_locator_tiers
 from app.services.nav_flows import build_nav_flow_graph
+
+# Dashboard only needs a snapshot of connected devices; avoid blocking every page
+# refresh on synchronous ADB + remote iOS inventory (Execution page still live-probes).
+_DASHBOARD_DEVICE_CACHE: dict[str, Any] = {"at": 0.0, "devices": []}
+_DASHBOARD_DEVICE_TTL_S = 20.0
+
+
+def _dashboard_connected_devices() -> list[Any]:
+    now = time.monotonic()
+    cached_at = float(_DASHBOARD_DEVICE_CACHE.get("at") or 0.0)
+    if now - cached_at < _DASHBOARD_DEVICE_TTL_S and _DASHBOARD_DEVICE_CACHE.get("devices") is not None:
+        return list(_DASHBOARD_DEVICE_CACHE["devices"])
+    devices = list_android_devices() + list_ios_devices_via_host()
+    _DASHBOARD_DEVICE_CACHE["at"] = now
+    _DASHBOARD_DEVICE_CACHE["devices"] = devices
+    return list(devices)
 
 _MANUAL_TAG_RE = re.compile(
     r"(?:^|[\s|,;|/_\-])manual(?:[\s\-_]*(?:qa|hardware|e2e|only))?(?:$|[\s|,;|/_\-])",
@@ -42,26 +60,29 @@ def _pct(num: int, den: int) -> float:
 def build_dashboard(db: Session, project: Project, platform: str = "android") -> DashboardStats:
     pid = project.id
     in_project = TestCase.project_id == pid
-    total_cases = db.scalar(select(func.count()).select_from(TestCase).where(in_project)) or 0
+    from app.services.universal_tc_rules import is_active_case
 
-    # Automation-eligible: exclude explicit Manual* tags/readiness.
-    tag_rows = db.execute(
-        select(TestCase.automation_tag, TestCase.automation_readiness).where(in_project)
-    ).all()
-    automation_eligible = sum(1 for tag, readiness in tag_rows if not _is_manual_only(tag, readiness))
+    all_tc_rows = list(db.scalars(select(TestCase).where(in_project)).all())
+    active_tc_rows = [r for r in all_tc_rows if is_active_case(r)]
+    active_ids = {r.case_id for r in active_tc_rows}
+    total_cases = len(active_tc_rows)
 
-    automated = (
-        db.scalar(
-            select(func.count()).select_from(TestCase).where(in_project, TestCase.has_script.is_(True))
-        )
-        or 0
+    # Automation-eligible: exclude explicit Manual* tags/readiness (active only).
+    automation_eligible = sum(
+        1 for r in active_tc_rows if not _is_manual_only(r.automation_tag, r.automation_readiness)
     )
 
+    automated = sum(1 for r in active_tc_rows if bool(r.has_script))
+
+    active_scripts_stmt = (
+        GeneratedScript.case_id.in_(active_ids) if active_ids else GeneratedScript.case_id.in_(["__none__"])
+    )
     scripts_generated = (
         db.scalar(
             select(func.count(func.distinct(GeneratedScript.case_id))).where(
                 GeneratedScript.project_id == pid,
                 GeneratedScript.platform == platform,
+                active_scripts_stmt,
             )
         )
         or 0
@@ -72,6 +93,7 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
                 GeneratedScript.project_id == pid,
                 GeneratedScript.platform == platform,
                 GeneratedScript.syntax_valid.is_(True),
+                active_scripts_stmt,
             )
         )
         or 0
@@ -139,8 +161,13 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
             total=int(last_exec.total or 0),
             created_at=last_exec.created_at,
         )
-        last_run_den = (
-            last_run.passed + last_run.failed + last_run.blocked + last_run.skipped + last_run.infra
+        platform_skips = int(db.scalar(select(func.count()).select_from(ExecutionResult).where(
+            ExecutionResult.execution_id == last_exec.id,
+            ExecutionResult.status == "skipped",
+            ExecutionResult.failure_kind == "platform_mismatch",
+        )) or 0)
+        last_run_den = max(0,
+            last_run.passed + last_run.failed + last_run.blocked + last_run.skipped + last_run.infra - platform_skips
         )
         last_run_pass_pct = _pct(last_run.passed, last_run_den)
     else:
@@ -161,18 +188,13 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
 
     nav_graph = build_nav_flow_graph(db, pid)
     tiers_summary = summarize_locator_tiers(db, pid, platform=platform)
-    approved_cases = (
-        db.scalar(
-            select(func.count())
-            .select_from(TestCase)
-            .where(in_project, TestCase.approval_status == "approved")
-        )
-        or 0
-    )
+    approved_cases = sum(1 for r in active_tc_rows if (r.approval_status or "").strip().lower() == "approved")
     script_rows = list(
         db.scalars(
             select(GeneratedScript).where(
-                GeneratedScript.project_id == pid, GeneratedScript.platform == platform
+                GeneratedScript.project_id == pid,
+                GeneratedScript.platform == platform,
+                active_scripts_stmt,
             )
         ).all()
     )
@@ -222,7 +244,8 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
             "open_clarifications": int(open_clarifications),
             "total_clarifications": int(total_clarifications),
             "approved_test_cases": int(approved_cases),
-            "draft_test_cases": int(total_cases - approved_cases),
+            "draft_test_cases": int(max(0, total_cases - approved_cases)),
+            "superseded_test_cases": int(len(all_tc_rows) - len(active_tc_rows)),
             "locator_tiers": tiers_summary["tiers"],
             "script_readiness": script_readiness_counts,
             "active_workflow_jobs": int(active_jobs),
@@ -318,7 +341,7 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
     ).all()
     locator_summary = {status or "unknown": count for status, count in locator_rows}
 
-    devices = list_android_devices() + list_ios_devices_via_host()
+    devices = _dashboard_connected_devices()
     return DashboardStats(
         project_id=pid,
         project_name=project.name,

@@ -190,7 +190,31 @@ def test_test_cases_summary_filters_pagination_and_isolation() -> None:
         assert all(not r["is_manual_only"] for r in elig_signup["items"])
 
         manual_only = list_test_cases(automation_eligible=False, page=1, page_size=50, project=p, db=db)
-        assert manual_only["total"] == 6  # idx 10,20,30,40,50,60
+        assert manual_only["total"] == 7  # six explicit Manual cases plus one rejected case, which is not automation eligible
+        rejected = next(row for row in manual_only["items"] if row["case_id"] == "TC-FLT-059")
+        assert rejected["approval_status"] == "rejected"
+
+        # Historical revisions may be queried for audit, but never for automation.
+        historical_id = "TC-FLT-HIST-001"
+        db.add(
+            TestCase(
+                project_id=p.id,
+                case_id=historical_id,
+                title="Superseded historical case",
+                module="Sign Up",
+                approval_status="approved",
+                automation_tag="Automatable",
+                automation_readiness="superseded|TC-GEN-UNIV-001",
+                test_data=json.dumps({"metadata": {"superseded_by_rule": "TC-GEN-UNIV-001"}}),
+            )
+        )
+        db.commit()
+        historical = list_test_cases(
+            lifecycle="all", automation_eligible=True, page=1, page_size=100,
+            project=p, db=db,
+        )
+        assert historical_id not in {row["case_id"] for row in historical["items"]}
+        assert historical["total"] == 53  # rejected TC-FLT-059 and superseded history are both excluded
 
         # 5. Sequence status unsequenced & has_script filters
         unseq = list_test_cases(sequence_status="unsequenced", page=1, page_size=50, project=p, db=db)

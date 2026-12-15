@@ -196,6 +196,35 @@ def test_unified_fix_coverage_gaps_and_review_improve_isolation() -> None:
         assert compute_script_readiness(db, sc_ios) == ScriptReadinessStatus.BLOCKED
 
 
+def test_review_improve_and_ui_reconcile_leave_superseded_cases_untouched() -> None:
+    with SessionLocal() as db:
+        p, _, _, _, screen = _seed_project_with_screens(db, "SupersededReviewIsolation")
+        historical = TestCase(
+            project_id=p.id, screen_id=screen.id, case_id="HIST-SUPERSEDED-001",
+            title="Historical case", test_type="Functional", approval_status="approved",
+            automation_readiness="superseded|TC-GEN-UNIV-001",
+            steps="Execution:\n1. Wait for and verify 'Home' is displayed",
+            expected_result="Navigation path (NAV-PATH-001): Home\n\nTest results:\nThe historical outcome.",
+            test_data=json.dumps({"metadata": {"superseded_by_rule": "TC-GEN-UNIV-001"}}),
+        )
+        db.add(historical)
+        db.commit()
+        before = (historical.steps, historical.expected_result, historical.test_data)
+        pid, case_id = p.id, historical.case_id
+
+        reviewed = review_test_cases(db, pid, case_ids=[case_id])
+        improved = improve_test_cases(db, pid, case_ids=[case_id])
+        reconciled = reconcile_project_ui_verification_rules(db, pid, regenerate_scripts=False)
+
+        db.refresh(historical)
+        assert reviewed["cases_analyzed"] == 0
+        assert improved["cases_analyzed"] == 0
+        assert improved["deterministic"]["normalized_count"] == 0
+        assert reconciled["total_cases"] == 0
+        assert (historical.steps, historical.expected_result, historical.test_data) == before
+        assert historical.automation_readiness.startswith("superseded|")
+
+
 def test_fix_coverage_gaps_http_endpoint_not_405_and_idempotent() -> None:
     with SessionLocal() as db:
         p, _, _, _, _ = _seed_project_with_screens(db, "FixGapsHttpProj")

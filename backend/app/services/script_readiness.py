@@ -68,7 +68,12 @@ def _project_readiness_cache(db: Session, project_id: int, platform: str) -> dic
 def _locator_requirement_met(
     db: Session, project_id: int, case_id: str, platform: str
 ) -> tuple[bool, bool]:
-    """Return (requirement_met, not_applicable). Only verified/imported count as execution-ready."""
+    """Return (requirement_met, not_applicable) for controlled execution clearance.
+
+    Authoritative Figma-extracted locators clear Design→Ready-for-Execution so first
+    controlled runtime validation is not blocked by a circular "must already be
+    runtime-verified" gate. Runtime Verified remains a separate, evidence-backed rung.
+    """
     cache = _project_readiness_cache(db, project_id, platform)
     tc = cache["tc_map"].get(case_id)
     if tc and _is_manual_only(tc.automation_tag, tc.automation_readiness):
@@ -77,30 +82,42 @@ def _locator_requirement_met(
     if "hardware" in readiness:
         return True, True
     case_locs = cache["locs_by_case"].get(case_id, [])
-    if any(l.verification_status == "verified" for l in case_locs):
-        return True, False
-    if any(l.verification_status == "imported" for l in case_locs):
+    screen_locs = cache["locs_by_screen"].get(tc.screen_id, []) if tc and tc.screen_id is not None else []
+    pool = list(case_locs) + list(screen_locs)
+
+    def _usable(rows: list) -> bool:
+        for l in rows:
+            status = (l.verification_status or "").strip().lower()
+            source = (l.source or "").strip().lower()
+            if status in {"verified", "imported", "mapped"}:
+                return True
+            if source in {"figma_extract", "figma_draft", "figma_authoritative"}:
+                prov = (l.provenance_status or "").strip().lower()
+                if status == "figma_extracted":
+                    return True
+                # DB default unverified + Figma authority still clears controlled execution.
+                if status in {"", "unverified"} and prov in {
+                    "", "figma_authoritative", "figma_extracted", "figma_draft",
+                }:
+                    return True
+        return False
+
+    if _usable(pool):
         return True, False
     from app.services.device_capture import PROV_APPROVED, SOURCE as DEVICE_SOURCE, STATUS_APPROVED
 
     if any(
         l.source == DEVICE_SOURCE and l.provenance_status == PROV_APPROVED and l.verification_status == STATUS_APPROVED
-        for l in case_locs
+        for l in pool
     ):
         return True, False
     from app.services.developer_locators import PROV as DEV_PROV, SOURCE as DEV_SOURCE, STATUS as DEV_STATUS
 
     if any(
         l.source == DEV_SOURCE and l.provenance_status == DEV_PROV and l.verification_status == DEV_STATUS
-        for l in case_locs
+        for l in pool
     ):
         return True, False
-    if tc and tc.screen_id is not None:
-        if any(
-            l.source == DEV_SOURCE and l.provenance_status == DEV_PROV and l.verification_status == DEV_STATUS
-            for l in cache["locs_by_screen"].get(tc.screen_id, [])
-        ):
-            return True, False
     return False, False
 
 
@@ -203,30 +220,59 @@ def compute_script_readiness(
         validate_sequence_case as _validate_seq_case,
     )
 
+    from app.services.universal_tc_rules import is_active_case
+
     bulk_cache = _project_readiness_cache(db, script.project_id, script.platform)
     case = bulk_cache["tc_map"].get(script.case_id)
-    if case is None:
+    if case is None or not is_active_case(case):
+        return ScriptReadinessStatus.BLOCKED
+    if (script.syntax_message or "").startswith(("stale_superseded:", "outdated:")) or (
+        isinstance(sem_pre, dict) and sem_pre.get("outdated") is True
+    ):
         return ScriptReadinessStatus.BLOCKED
 
     cache_key = (int(script.project_id), str(script.platform or "android"))
-    nav_cache: dict = db.info.setdefault("_script_readiness_nav_ctx", {})
+    nav_cache: dict = db.info.setdefault("_platform_eligibility_nav_ctx", {})
     nav_ctx = nav_cache.get(cache_key)
     if nav_ctx is None:
         nav_ctx = _build_nav_context(db, script.project_id, platform=script.platform)
         nav_cache[cache_key] = nav_ctx
-    nav_live = _validate_nav_case(nav_ctx, case)
+    gate_key = (*cache_key, case.case_id)
+    nav_results = db.info.setdefault("_platform_eligibility_nav_results", {})
+    nav_live = nav_results.get(gate_key)
+    if nav_live is None:
+        nav_live = _validate_nav_case(nav_ctx, case)
+        nav_results[gate_key] = nav_live
     if nav_live["status"] == STATUS_NOT_APPLICABLE:
         return ScriptReadinessStatus.NOT_APPLICABLE
     if nav_live["status"] != STATUS_COMPLETE:
         return ScriptReadinessStatus.BLOCKED
 
-    seq_cache: dict = db.info.setdefault("_script_readiness_seq_ctx", {})
+    seq_cache: dict = db.info.setdefault("_platform_eligibility_seq_ctx", {})
     seq_ctx = seq_cache.get(cache_key)
     if seq_ctx is None:
         seq_ctx = _build_seq_context(db, script.project_id, platform=script.platform)
         seq_cache[cache_key] = seq_ctx
-    if _validate_seq_case(seq_ctx, case)["status"] != STATUS_COMPLETE:
+    seq_results = db.info.setdefault("_platform_eligibility_seq_results", {})
+    seq_validation = seq_results.get(gate_key)
+    if seq_validation is None:
+        seq_validation = _validate_seq_case(seq_ctx, case)
+        seq_results[gate_key] = seq_validation
+    if seq_validation["status"] != STATUS_COMPLETE:
         return ScriptReadinessStatus.BLOCKED
+
+    # Keep missing required platform IDs visible as a locator dependency instead
+    # of collapsing them into a generic script blocker. NAV/SEQ are still hard
+    # gates above; this only reclassifies otherwise-complete cases whose approved
+    # platform mapping is pending.
+    from app.services.automation_eligibility import evaluate_platform_locator_eligibility
+
+    platform_eligibility = evaluate_platform_locator_eligibility(
+        db, case, platform=script.platform
+    )
+    if platform_eligibility.get("status") == "Pending Locators":
+        return ScriptReadinessStatus.PENDING_DEVELOPER_ID
+
     sem = sem_pre
     # Live NAV/SEQ validation is canonical; stale semantic_json from older generations must not
     # block scripts after approved sources and case steps have been reconciled.
@@ -239,7 +285,7 @@ def compute_script_readiness(
 
     if script.syntax_valid and _developer_id_only_block(script):
         return ScriptReadinessStatus.PENDING_DEVELOPER_ID
-    live_gates_ok = nav_live["status"] == STATUS_COMPLETE and _validate_seq_case(seq_ctx, case)["status"] == STATUS_COMPLETE
+    live_gates_ok = nav_live["status"] == STATUS_COMPLETE and seq_validation["status"] == STATUS_COMPLETE
     if not script.syntax_valid:
         return ScriptReadinessStatus.BLOCKED
     if _semantic_blocked(script) and (not live_gates_ok or _has_genuine_script_blocker(sem)):
@@ -255,7 +301,12 @@ def compute_script_readiness(
         if isinstance(td, dict):
             if (td.get("metadata") or {}).get("generation_evidence") == "unconfirmed_behavior":
                 return ScriptReadinessStatus.BLOCKED
-            req = required_keys(td)
+            from app.services.automation_eligibility import _key_is_non_mandatory_locator_gap
+
+            req = {
+                k for k in required_keys(td)
+                if not _key_is_non_mandatory_locator_gap(k)
+            }
             if req:
                 # Design-time check: every required locator key must exist in authoritative Figma/dev locators
                 dr_cache = bulk_cache["design_rows_by_case"]
@@ -277,22 +328,40 @@ def compute_script_readiness(
         runtime_issues = ri_cache[script.case_id]
     else:
         runtime_issues = []
-    if not runtime_issues:
-        if _runtime_verified(db, script.project_id, script.case_id, script.platform, script.generated_at):
-            return ScriptReadinessStatus.RUNTIME_VERIFIED
+    # Soft device-evidence gaps must not block Ready for Execution (circular gate).
+    # Only unconfirmed / unapproved behavior remains a hard runtime blocker here.
+    hard_runtime = [
+        issue
+        for issue in runtime_issues
+        if "has not been approved" in str(issue).lower()
+        or "unconfirmed" in str(issue).lower()
+    ]
+    if hard_runtime:
+        return ScriptReadinessStatus.BLOCKED
 
-        loc_ok, loc_na = _locator_requirement_met(
-            db, script.project_id, script.case_id, script.platform
-        )
-        # Only promote to READY_FOR_EXECUTION when verified/imported/developer locators exist
-        # (never stamp unverified manual/gesture cases Ready for Execution without runtime proof).
-        if script.syntax_valid and loc_ok and not loc_na:
-            return ScriptReadinessStatus.READY_FOR_EXECUTION
+    if _runtime_verified(db, script.project_id, script.case_id, script.platform, script.generated_at):
+        return ScriptReadinessStatus.RUNTIME_VERIFIED
 
-    # Design-time complete (syntax valid, NAV-PATH-001 & TC-SEQ-001 pass, Figma locators or
-    # automatable gestures/waits compiled cleanly), pending runtime device validation.
+    loc_ok, loc_na = _locator_requirement_met(
+        db, script.project_id, script.case_id, script.platform
+    )
+    # Ready for Execution: authoritative Figma/dev locators present (incl. figma_extracted /
+    # authoritative unverified stamps) so controlled first-run validation is allowed.
+    # Runtime Verified (above) still requires a passed device execution.
+    if script.syntax_valid and loc_ok and not loc_na:
+        return ScriptReadinessStatus.READY_FOR_EXECUTION
+
+    # Design-time incomplete for execution clearance but script is otherwise coherent.
+    nav_meta = sem.get("nav_path") if isinstance(sem, dict) else None
+    nav_coherent = (
+        isinstance(nav_meta, dict)
+        and str(nav_meta.get("status") or "").lower() == "complete"
+        and int(nav_meta.get("step_count") or 0) > 0
+    )
     if _has_figma_or_unverified_locators(db, script.project_id, script.case_id, script.platform) or (
-        int(sem.get("action_count") or 0) > 0 or int(sem.get("assertion_count") or 0) > 0
+        int(sem.get("action_count") or 0) > 0
+        or int(sem.get("assertion_count") or 0) > 0
+        or nav_coherent
     ):
         return ScriptReadinessStatus.DESIGN_READY
 

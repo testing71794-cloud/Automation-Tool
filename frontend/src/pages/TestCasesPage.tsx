@@ -40,6 +40,17 @@ import { cn, statusBadge } from '@/lib/utils'
 import { selectedCasesKey, useProject } from '@/lib/project'
 import { buildExecutionNavState, loadWorkflowContext, saveWorkflowContext } from '@/lib/workflowContext'
 
+const SCENARIO_TYPE_OPTIONS: Array<[string, string]> = [
+  ['ui_verification', 'UI Verification'], ['positive', 'Positive'], ['negative', 'Negative'],
+  ['field_validation', 'Field Validation'], ['transition', 'Transition'], ['functional', 'Functional'],
+  ['business_logic', 'Business Logic'], ['boundary', 'Boundary'], ['edge', 'Edge case'],
+  ['state_based', 'State-based'], ['multi_step', 'Multi-step'], ['error_handling', 'Error handling'],
+  ['recovery', 'Recovery'], ['permission', 'Permission'], ['lifecycle', 'App lifecycle'],
+  ['interruption', 'Interruption'], ['session_persistence', 'Session persistence'],
+  ['data_persistence', 'Data persistence'], ['network', 'Network'], ['integration', 'Integration'],
+  ['compatibility', 'Device/OS compatibility'], ['hardware', 'Hardware'],
+]
+
 export function TestCasesPage() {
   const { project, refresh: refreshProjects } = useProject()
   const navigate = useNavigate()
@@ -57,6 +68,7 @@ export function TestCasesPage() {
   const [gapAiResult, setGapAiResult] = useState<AiActionResult | null>(null)
   const [message, setMessage] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [casesLoadError, setCasesLoadError] = useState<string | null>(null)
   const [rejections, setRejections] = useState<{ case_id: string; reasons: string[]; rule?: string; reason_category?: string; blocking_clarification_ids?: number[] }[]>([])
   const [loadingCases, setLoadingCases] = useState(true)
   const prevProjectIdRef = useRef<number | undefined>(undefined)
@@ -72,11 +84,13 @@ export function TestCasesPage() {
       q: params.get('q') || '',
       module: params.get('module') || '',
       figma_flow: params.get('figma_flow') || '',
+      scenario_type: params.get('scenario_type') || '',
       approval_status: params.get('approval_status') || '',
       status: params.get('status') || '',
       has_script: params.get('has_script') || '',
       sequence_status: params.get('sequence_status') || '',
       automation_eligible: params.get('automation_eligible') || '',
+      lifecycle: params.get('lifecycle') || 'active',
       page: Math.max(1, Number(params.get('page') || 1) || 1),
       page_size: Number(params.get('page_size') || 50),
     }),
@@ -88,29 +102,56 @@ export function TestCasesPage() {
   const [reviewElig, setReviewElig] = useState<Awaited<ReturnType<typeof api.testCaseReviewEligibility>> | null>(null)
   const [qaAnswerDraft, setQaAnswerDraft] = useState('')
   const [approvalSummary, setApprovalSummary] = useState<Awaited<ReturnType<typeof api.testCaseApprovalSummary>> | null>(null)
+  const caseListCacheRef = useRef(new Map<string, { savedAt: number; payload: Awaited<ReturnType<typeof api.testCases>> }>())
 
-  const load = async () => {
+  const load = async (signal?: AbortSignal, force = true) => {
     const seq = ++loadSeqRef.current
+    const requestParams = {
+      platform: execPlatform,
+      q: filters.q || undefined,
+      module: filters.module || undefined,
+      figma_flow: filters.figma_flow || undefined,
+      scenario_type: filters.scenario_type || undefined,
+      approval_status: filters.approval_status || undefined,
+      status: filters.status || undefined,
+      has_script: filters.has_script === '' ? undefined : filters.has_script === 'true',
+      sequence_status: filters.sequence_status || undefined,
+      automation_eligible: filters.automation_eligible === '' ? undefined : filters.automation_eligible === 'true',
+      lifecycle: filters.lifecycle || 'active',
+      page: filters.page,
+      page_size: pageSize,
+    }
+    const cacheKey = `${project?.id}:${JSON.stringify(requestParams)}`
+    const cached = caseListCacheRef.current.get(cacheKey)
+    if (!force && cached && Date.now() - cached.savedAt < 5_000) {
+      setError(null)
+      setCasesLoadError(null)
+      setItems(cached.payload.items)
+      setModules(cached.payload.modules)
+      setTotal(cached.payload.total)
+      setProjectSummary(cached.payload.summary ?? null)
+      setApprovalSummary((cached.payload.summary?.approval_summary as any) ?? null)
+      setLoadingCases(false)
+      return
+    }
+    if (force) caseListCacheRef.current.clear()
     setLoadingCases(true)
     setError(null)
+    setCasesLoadError(null)
     try {
-      const data = await api.testCases({
-        q: filters.q || undefined,
-        module: filters.module || undefined,
-        figma_flow: filters.figma_flow || undefined,
-        approval_status: filters.approval_status || undefined,
-        status: filters.status || undefined,
-        has_script: filters.has_script === '' ? undefined : filters.has_script === 'true',
-        sequence_status: filters.sequence_status || undefined,
-        automation_eligible: filters.automation_eligible === '' ? undefined : filters.automation_eligible === 'true',
-        page: filters.page,
-        page_size: pageSize,
-      })
+      const data = await api.testCases(requestParams, signal)
       if (seq !== loadSeqRef.current) return
+      caseListCacheRef.current.set(cacheKey, { savedAt: Date.now(), payload: data })
       setItems(data.items)
       setModules(data.modules)
       setTotal(data.total)
       setProjectSummary(data.summary ?? null)
+      setApprovalSummary((data.summary?.approval_summary as any) ?? null)
+    } catch (e: unknown) {
+      if (seq === loadSeqRef.current && !signal?.aborted) {
+        setCasesLoadError(String((e as Error)?.message || e || 'Test Cases could not be loaded.'))
+      }
+      throw e
     } finally {
       if (seq === loadSeqRef.current) setLoadingCases(false)
     }
@@ -130,27 +171,24 @@ export function TestCasesPage() {
 
   useEffect(() => {
     if (!project?.id) return
-    refreshProjects().catch(() => undefined)
-  }, [project?.id, refreshProjects])
-
-  useEffect(() => {
-    if (!project?.id) return
-    api.testCaseApprovalSummary(execPlatform).then(setApprovalSummary).catch(() => setApprovalSummary(null))
-  }, [project?.id, execPlatform])
-
-  useEffect(() => {
-    if (!project?.id) return
-    load().catch((e) => setError(String(e.message || e)))
+    const controller = new AbortController()
+    load(controller.signal, false).catch((e) => {
+      if (!controller.signal.aborted) setError(String(e.message || e))
+    })
+    return () => controller.abort()
   }, [
     project?.id,
+    execPlatform,
     filters.q,
     filters.module,
     filters.figma_flow,
+    filters.scenario_type,
     filters.approval_status,
     filters.status,
     filters.has_script,
     filters.sequence_status,
     filters.automation_eligible,
+    filters.lifecycle,
     filters.page,
     pageSize,
   ])
@@ -209,6 +247,10 @@ export function TestCasesPage() {
       clear: () => updateParam('approval_status', ''),
     },
     filters.module && { key: 'module', label: `Module: ${filters.module}`, clear: () => updateParam('module', '') },
+    filters.scenario_type && {
+      key: 'scenario_type', label: `Scenario: ${filters.scenario_type.replace(/_/g, ' ')}`,
+      clear: () => updateParam('scenario_type', ''),
+    },
     filters.figma_flow && {
       key: 'figma_flow',
       label: `Figma Flow: ${filters.figma_flow}`,
@@ -350,7 +392,6 @@ export function TestCasesPage() {
           : `Imported into ${project?.name}: ${result.test_cases_upserted} test cases, ${result.element_checks_upserted} checks, ${result.locators_imported} locators`,
       )
       await load()
-      await refreshProjects()
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -426,7 +467,6 @@ export function TestCasesPage() {
       const sampleId = result.inserted_case_ids[0]
       setMessage(sampleId ? `${result.message} · sample ${sampleId}` : result.message)
       await load()
-      await refreshProjects()
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -481,7 +521,6 @@ export function TestCasesPage() {
       })
       setMessage(result.message)
       await load()
-      await refreshProjects()
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -510,7 +549,6 @@ export function TestCasesPage() {
         setGapAiResult(result)
       }
       await load()
-      await refreshProjects()
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -537,9 +575,7 @@ export function TestCasesPage() {
       else setMessage(res.message)
       setRejections(rejected.map((r) => ({ case_id: r.case_id, reasons: r.reasons, rule: (r as any).rule, reason_category: (r as any).reason_category, blocking_clarification_ids: (r as any).blocking_clarification_ids })))
       if (mode === 'selected') setSelected(new Set(rejected.map((r) => r.case_id)))
-      api.testCaseApprovalSummary(execPlatform).then(setApprovalSummary).catch(() => null)
       await load()
-      await refreshProjects()
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -598,7 +634,6 @@ export function TestCasesPage() {
         setError(res.message)
       }
       await load()
-      await refreshProjects()
     } catch (e: unknown) {
       setError(String((e as Error).message || e))
     } finally {
@@ -621,7 +656,7 @@ export function TestCasesPage() {
   }
 
   const isEligibleForScript = (tc: TestCase) =>
-    (tc.approval_status || '').toLowerCase() === 'approved' && !tc.is_manual_only
+    !tc.is_superseded && (tc.approval_status || '').toLowerCase() === 'approved' && !tc.is_manual_only
 
   const eligibleSelectedIds = useMemo(() => {
     const byId = new Map(visibleItems.map((i) => [i.case_id, i]))
@@ -718,13 +753,14 @@ export function TestCasesPage() {
       for (let i = 0; i < targetIds.length; i += CHUNK) {
         const chunk = targetIds.slice(i, i + CHUNK)
         setGenProgress({
-          label: `Converting ${processed}/${targetIds.length} case(s) to ${execPlatform.toUpperCase()} Appium Python scripts…`,
+          label: `Generating ${processed}/${targetIds.length} case(s) for eligible Android + iOS Appium targets…`,
           detail: `Reusing DFD navigation, verified locators, and test data (${chunk[0]}${chunk.length > 1 ? `…${chunk[chunk.length - 1]}` : ''})`,
         })
         try {
           const generated = await api.generateScripts({
             case_ids: chunk,
             platform: execPlatform,
+            platforms: ['android', 'ios'],
             exclude_manual: true,
           })
           for (const s of generated) {
@@ -749,8 +785,8 @@ export function TestCasesPage() {
       if (convertedIds.length) {
         saveWorkflowContext(project.id, { caseIds: convertedIds })
       }
-      await Promise.all([load(), refreshProjects()])
-      const summaryMsg = `Converted ${convertedIds.length} test case(s) to ${execPlatform.toUpperCase()} Appium Python scripts (${createdCount} new, ${regeneratedCount} regenerated${failedCount ? `, ${failedCount} failed` : ''}). Synchronized with Create Script and Automation Execution.`
+      await load()
+      const summaryMsg = `Generated platform-eligible Android + iOS Appium Python script variants for ${new Set(convertedIds).size} test case(s) (${createdCount} new, ${regeneratedCount} regenerated${failedCount ? `, ${failedCount} failed` : ''}). Synchronized with Create Script and Automation Execution.`
       if (failedCount > 0 && convertedIds.length === 0) {
         setError(`Script conversion failed for ${failedCount} case(s): ${failures.slice(0, 5).join(', ')}`)
       } else if (failedCount > 0) {
@@ -832,8 +868,8 @@ export function TestCasesPage() {
     }
   }
 
-  const totalProjectCases = projectSummary?.total ?? project?.counts?.test_cases ?? total
-  const historicalProjectCases = projectSummary?.historical_total ?? 0
+  const totalProjectCases = projectSummary?.active_total ?? projectSummary?.total ?? project?.counts?.test_cases ?? total
+  const historicalProjectCases = projectSummary?.superseded_total ?? projectSummary?.historical_total ?? 0
   const totalProjectApproved = projectSummary?.approved ?? project?.counts?.approved_cases ?? 0
   const totalProjectDraft =
     projectSummary?.draft_platform_applicable ??
@@ -846,8 +882,10 @@ export function TestCasesPage() {
   const draftReadyCount =
     approvalSummary?.draft_ready_for_approval_count ?? projectSummary?.ready_for_approval ?? 0
   const totalProjectWithScripts =
-    projectSummary?.with_scripts ?? project?.counts?.cases_with_scripts ?? project?.counts?.scripts ?? 0
+    projectSummary?.with_scripts_platform ?? projectSummary?.with_scripts ?? project?.counts?.cases_with_scripts ?? project?.counts?.scripts ?? 0
+  const outdatedScriptsCount = projectSummary?.outdated_scripts ?? 0
   const totalProjectModules = projectSummary?.modules_count ?? modules.length
+  const metricValue = (value: number) => casesLoadError ? 'Unavailable' : loadingCases ? 'Loading…' : value
   const figmaFlows = projectSummary?.figma_flows ?? []
   const automatableApproved = projectSummary?.automatable_approved ?? 0
   const rangeStart = total === 0 ? 0 : (Math.min(filters.page, totalPages) - 1) * pageSize + 1
@@ -1163,10 +1201,12 @@ export function TestCasesPage() {
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
         <KpiCard
           label="Total Cases"
-          value={totalProjectCases}
+          value={metricValue(totalProjectCases)}
           hint={
-            historicalProjectCases > 0
-              ? `${total} matching filter · ${historicalProjectCases} historical (audit)`
+            casesLoadError
+              ? 'Test case data could not be loaded'
+              : historicalProjectCases > 0
+              ? `${total} matching · ${historicalProjectCases} superseded (historical)`
               : `${total} matching current filter`
           }
           icon={<ListChecks className="h-4 w-4" />}
@@ -1175,7 +1215,7 @@ export function TestCasesPage() {
         />
         <KpiCard
           label="Approved"
-          value={totalProjectApproved}
+          value={metricValue(totalProjectApproved)}
           hint={`${automatableApproved} eligible for Appium scripts`}
           tone="pass"
           icon={<ShieldCheck className="h-4 w-4" />}
@@ -1184,7 +1224,7 @@ export function TestCasesPage() {
         />
         <KpiCard
           label="Draft"
-          value={totalProjectDraft}
+          value={metricValue(totalProjectDraft)}
           hint={
             platformNaExcluded > 0
               ? `${platformNaExcluded} excluded on ${execPlatform} (other platform only)`
@@ -1199,15 +1239,15 @@ export function TestCasesPage() {
         />
         <KpiCard
           label="With Scripts"
-          value={totalProjectWithScripts}
-          hint={`${projectSummary?.android_scripts ?? project?.counts?.android_scripts ?? 0} Android · ${projectSummary?.ios_scripts ?? project?.counts?.ios_scripts ?? 0} iOS · ${projectSummary?.total_script_files ?? project?.counts?.total_script_files ?? 0} total files`}
+          value={metricValue(totalProjectWithScripts)}
+          hint={`${projectSummary?.android_scripts ?? project?.counts?.android_scripts ?? 0} Android · ${projectSummary?.ios_scripts ?? project?.counts?.ios_scripts ?? 0} iOS${outdatedScriptsCount > 0 ? ` · ${outdatedScriptsCount} outdated` : ''} · ${projectSummary?.total_script_files ?? project?.counts?.total_script_files ?? 0} DB scripts`}
           tone="accent"
           onClick={() => updateParam('has_script', filters.has_script === 'true' ? '' : 'true')}
           active={filters.has_script === 'true'}
         />
         <KpiCard
           label="Modules"
-          value={totalProjectModules}
+          value={metricValue(totalProjectModules)}
           hint={`${figmaFlows.length} Figma flows · Distinct feature modules`}
           icon={<Layers className="h-4 w-4" />}
         />
@@ -1247,6 +1287,17 @@ export function TestCasesPage() {
               <option key={m} value={m}>
                 {m}
               </option>
+            ))}
+          </select>
+          <select
+            className="h-9 rounded-lg border border-border bg-surface px-3 text-sm"
+            value={filters.scenario_type}
+            onChange={(e) => updateParam('scenario_type', e.target.value)}
+            aria-label="Filter by scenario type"
+          >
+            <option value="">All scenario types</option>
+            {SCENARIO_TYPE_OPTIONS.map(([value, label]) => (
+              <option key={value} value={value}>{label}</option>
             ))}
           </select>
           <select
@@ -1300,6 +1351,16 @@ export function TestCasesPage() {
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap items-center gap-1.5">
+            <select
+              className="h-7 rounded-md border border-border bg-surface px-2 text-xs"
+              value={filters.lifecycle}
+              onChange={(e) => updateParam('lifecycle', e.target.value)}
+              aria-label="Filter by case lifecycle"
+            >
+              <option value="active">Active ({totalProjectCases})</option>
+              <option value="superseded">Superseded ({historicalProjectCases})</option>
+              <option value="all">All ({totalProjectCases + historicalProjectCases})</option>
+            </select>
             <select
               className="h-7 rounded-md border border-border bg-surface px-2 text-xs"
               value={filters.automation_eligible}
@@ -1419,7 +1480,11 @@ export function TestCasesPage() {
 
       {/* Table */}
       <SectionCard bodyClassName="p-0">
-        {loadingCases && visibleItems.length === 0 ? (
+        {casesLoadError ? (
+          <div role="alert" className="p-8 text-center text-sm text-red-700 dark:text-red-300">
+            Test cases are unavailable because the request failed. Retry after the backend connection is restored.
+          </div>
+        ) : loadingCases && visibleItems.length === 0 ? (
           <div className="p-8 text-center text-sm text-muted">Loading test cases…</div>
         ) : visibleItems.length === 0 ? (
           <div className="p-6">
@@ -1533,19 +1598,21 @@ export function TestCasesPage() {
                     <td className="py-3 pr-3 whitespace-nowrap">
                       <Badge
                         className={statusBadge(
-                          row.approval_status === 'approved'
-                            ? 'passed'
-                            : row.approval_status === 'rejected'
-                              ? 'failed'
-                              : 'pending',
+                          row.is_superseded
+                            ? 'skipped'
+                            : row.approval_status === 'approved'
+                              ? 'passed'
+                              : row.approval_status === 'rejected'
+                                ? 'failed'
+                                : 'pending',
                         )}
                       >
-                        {row.approval_status || 'draft'}
+                        {row.is_superseded ? 'superseded' : row.approval_status || 'draft'}
                       </Badge>
                     </td>
                     <td className="py-3 pr-3 text-xs text-muted whitespace-nowrap">
-                      <Badge className={statusBadge(row.automation_readiness?.includes('blocked') ? 'blocked' : row.has_script ? 'passed' : 'pending')}>
-                        {formatReadinessLabel(row.automation_readiness, row.has_script)}
+                      <Badge className={statusBadge(row.automation_readiness?.includes('blocked') ? 'blocked' : Boolean(row.has_platform_script ?? row.has_script) ? 'passed' : 'pending')}>
+                        {formatReadinessLabel(row.automation_readiness, Boolean(row.has_platform_script ?? row.has_script))}
                       </Badge>
                       {row.automation_tag && (
                         <div
@@ -1557,28 +1624,44 @@ export function TestCasesPage() {
                           {row.is_manual_only ? 'Manual only' : row.automation_tag}
                         </div>
                       )}
+                      {row.platform_automation && (
+                        <div className="mt-1 space-y-0.5 text-[10px] text-muted">
+                          {(['android', 'ios'] as const).map((plat) => (
+                            <div key={plat}>{plat.toUpperCase()}: {row.platform_automation?.[plat]?.status || 'Not evaluated'}</div>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 pr-3 whitespace-nowrap">
                       <Badge className={statusBadge(row.android_status)}>{row.android_status}</Badge>
                     </td>
                     <td className="py-3 pr-3 text-right whitespace-nowrap">
-                      <Badge className={statusBadge(row.has_script ? 'passed' : 'skipped')}>
-                        {row.has_script ? 'Yes' : 'No'}
-                      </Badge>
+                      {(() => {
+                        const platHasScript = Boolean(row.has_platform_script ?? row.has_script)
+                        return (
+                          <div className="inline-flex items-center gap-1">
+                            <Badge className={statusBadge(row.script_outdated ? 'blocked' : platHasScript ? 'passed' : 'skipped')}>
+                              {platHasScript ? (row.script_outdated ? 'Outdated' : 'Yes') : 'No'}
+                            </Badge>
+                          </div>
+                        )
+                      })()}
                     </td>
                     <td className="py-3 pr-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
                         <Button
                           size="sm"
                           variant="ghost"
-                          disabled={busy || generating || !isEligibleForScript(row)}
+                          disabled={busy || generating || !isEligibleForScript(row) || Boolean(row.is_superseded)}
                           onClick={() => convertCasesToScripts('selected', [row.case_id])}
                           title={
-                            isEligibleForScript(row)
-                              ? row.has_script
-                                ? `Regenerate ${execPlatform.toUpperCase()} Appium script for ${row.case_id}`
-                                : `Convert ${row.case_id} to ${execPlatform.toUpperCase()} Appium script`
-                              : 'Only approved, automation-eligible cases can be converted'
+                            row.is_superseded
+                              ? 'Superseded historical cases cannot be converted'
+                              : isEligibleForScript(row)
+                                ? Boolean(row.has_platform_script ?? row.has_script)
+                                  ? `Regenerate ${execPlatform.toUpperCase()} Appium script for ${row.case_id}`
+                                  : `Convert ${row.case_id} to ${execPlatform.toUpperCase()} Appium script`
+                                : 'Only approved, automation-eligible cases can be converted'
                           }
                           aria-label={`Convert ${row.case_id} to automation script`}
                         >

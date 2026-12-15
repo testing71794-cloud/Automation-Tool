@@ -143,7 +143,19 @@ def build_execution_plan(
     nav_path_counts: dict[str, int] = {}
     tc_seq_counts: dict[str, int] = {}
     screen_by_name = {(s.name or "").strip().lower(): s.id for s in screens.values()}
+    from app.services.universal_tc_rules import is_active_case
+
     for tc in cases:
+        if not is_active_case(tc):
+            blocked_cases.append(
+                {
+                    "case_id": tc.case_id,
+                    "title": tc.title,
+                    "module": tc.module,
+                    "blockers": ["Superseded historical test case — excluded from execution."],
+                }
+            )
+            continue
         cls = classify_test_case(tc)
         classifications[tc.case_id] = cls
         sid = tc.screen_id

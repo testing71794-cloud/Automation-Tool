@@ -271,6 +271,7 @@ def deterministic_case_review(
 ) -> dict[str, Any]:
     from app.services.navigation_completeness import build_nav_path_context, validate_case
     from app.services.test_case_sequence import build_sequence_context, element_coverage_breakdown
+    from app.services.universal_tc_rules import is_active_case
 
     all_screens = {s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()}
     if screen_id and screen_id not in all_screens:
@@ -287,7 +288,7 @@ def deterministic_case_review(
         clean_ids = [str(cid).strip() for cid in case_ids if str(cid).strip()]
         if clean_ids:
             stmt = stmt.where(TestCase.case_id.in_(clean_ids))
-    cases = list(db.scalars(stmt.order_by(TestCase.id)).all())
+    cases = [c for c in db.scalars(stmt.order_by(TestCase.id)).all() if is_active_case(c)]
     by_screen: dict[int | None, list[TestCase]] = defaultdict(list)
     for c in cases:
         by_screen[c.screen_id].append(c)
@@ -367,6 +368,7 @@ def review_test_cases(
     job_id: int | None = None,
 ) -> dict[str, Any]:
     from app.services.test_case_sequence import element_coverage_breakdown
+    from app.services.test_case_export import test_case_scenario_type
 
     det = deterministic_case_review(db, project_id, screen_id, case_ids=case_ids, platform=platform)
     cases: list[TestCase] = det.pop("_cases")
@@ -396,6 +398,7 @@ def review_test_cases(
             "platform": platform,
             "screens": [{"id": s, "name": screens[s].name, "eligible_locator_elements": elements.get(s, [])} for s in sids if s in screens],
             "cases": [{"case_id": c.case_id, "screen_id": c.screen_id, "title": c.title, "type": c.test_type,
+                       "scenario_type": test_case_scenario_type(c),
                        "objective": c.scenario, "approval": c.approval_status,
                        "steps": (c.steps or "")[:600], "expected": (c.expected_result or "")[:300]}
                       for c in scoped_cases],
@@ -410,7 +413,9 @@ def review_test_cases(
                          "navigation verification as defects. Report ONLY genuine defects (duplicates, leaked 'Wait for "
                          "and verify' steps, expected outcomes containing navigation prerequisites, missing critical action "
                          "locators/oracles) with case_id, severity, description, recommendation, and evidence, and propose "
-                         "genuine missing scenarios. If all supplied cases already comply, return empty findings/gap_cases "
+                         "genuine missing scenarios only when supplied evidence explicitly proves the required behavior; "
+                         "never infer a business rule, boundary, outcome, or locator from names or general knowledge. "
+                         "If evidence is insufficient, do not return a gap_case. If all supplied cases already comply, return empty findings/gap_cases "
                          "with a clear summary stating compliance. Reference only supplied screens and eligible elements; never fabricate locators."),
             payload=payload, schema=TestCaseReviewOut,
             source_versions=_evidence_versions(db, project_id, cases, screens, platform),
@@ -466,6 +471,8 @@ def improve_test_cases(
     """Objective-preserving normalization + optional AI clarity improvements (never reintroduces legacy UI/NAV bloat)."""
     from app.services.dashboard_cache import invalidate_dashboard_cache
     from app.services.test_case_sequence import build_sequence_context, element_coverage_breakdown
+    from app.services.test_case_export import test_case_scenario_type
+    from app.services.universal_tc_rules import is_active_case
     from app.services.ui_verification_rules import reconcile_case_ui_rules
 
     seq_ctx = build_sequence_context(db, project_id, platform=platform)
@@ -476,10 +483,19 @@ def improve_test_cases(
         clean_ids = [str(cid).strip() for cid in case_ids if str(cid).strip()]
         if clean_ids:
             stmt = stmt.where(TestCase.case_id.in_(clean_ids))
-    cases = list(db.scalars(stmt.order_by(TestCase.id)).all())
+    cases = [c for c in db.scalars(stmt.order_by(TestCase.id)).all() if is_active_case(c)]
+    from app.models import QAClarification
+    approved_qa_rows = list(
+        db.scalars(
+            select(QAClarification).where(
+                QAClarification.project_id == project_id,
+                QAClarification.status == "approved",
+            )
+        ).all()
+    )
     normalized_ids: list[str] = []
     for tc in cases:
-        res = reconcile_case_ui_rules(tc, ctx=seq_ctx)
+        res = reconcile_case_ui_rules(tc, ctx=seq_ctx, db=db, approved_qa_rows=approved_qa_rows)
         if res["changed"]:
             normalized_ids.append(tc.case_id)
     if normalized_ids:
@@ -512,6 +528,7 @@ def improve_test_cases(
             "platform": platform,
             "screens": [{"id": s, "name": screens[s].name, "eligible_locator_elements": elements.get(s, [])} for s in sids if s in screens],
             "cases": [{"case_id": c.case_id, "screen_id": c.screen_id, "title": c.title, "type": c.test_type,
+                       "scenario_type": test_case_scenario_type(c),
                        "objective": c.scenario or c.title, "approval": c.approval_status,
                        "steps": (c.steps or "")[:600], "expected": (c.expected_result or "")[:300]}
                       for c in scoped_cases],
@@ -589,6 +606,7 @@ def fix_coverage_gaps(
     """Unified idempotent Fix Coverage Gaps workflow (deterministic first, optional AI only if genuine gaps remain)."""
     from app.services.dashboard_cache import invalidate_dashboard_cache
     from app.services.test_case_sequence import element_coverage_breakdown
+    from app.services.test_case_export import test_case_scenario_type
     from app.services.test_generator import generate_test_cases
     from app.services.ui_verification_rules import reconcile_project_ui_verification_rules
 
@@ -638,6 +656,7 @@ def fix_coverage_gaps(
             "standards": STANDARDS,
             "screens": [{"id": s, "name": det_before_screens[s].name, "eligible_locator_elements": elements.get(s, [])} for s in sids if s in det_before_screens],
             "cases": [{"case_id": c.case_id, "screen_id": c.screen_id, "title": c.title, "type": c.test_type,
+                       "scenario_type": test_case_scenario_type(c),
                        "approval": c.approval_status} for c in cases_after if c.screen_id in sids][:60],
             "remaining_gaps": remaining_gaps[:40],
             "coverage": [r for r in det_after["coverage"] if r["screen_id"] in sids],
@@ -752,7 +771,7 @@ def decide_module_suggestion(db: Session, project_id: int, suggestion_id: int, *
         from app.services.ui_verification_rules import reconcile_case_ui_rules
 
         seq_ctx = build_sequence_context(db, project_id)
-        reconcile_case_ui_rules(tc, ctx=seq_ctx)
+        reconcile_case_ui_rules(tc, ctx=seq_ctx, db=db)
         from app.services.test_case_canonical import reconcile_case_canonical_mapping
 
         reconcile_case_canonical_mapping(db, project_id, tc, persist=True)
