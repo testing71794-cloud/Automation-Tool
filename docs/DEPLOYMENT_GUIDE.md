@@ -1,6 +1,8 @@
 # Deployment Guide
 
-Environment template: [`data/config/.env.example`](../data/config/.env.example). Copy to `data/config/.env` (gitignored). `Start_Portal.bat` seeds from the example on first run.
+Environment template: [`data/config/.env.example`](../data/config/.env.example). Copy to `data/config/.env` (gitignored). `Start_Portal.bat` / `Start_Portal.sh` seeds from the example on first run.
+
+**Mac migration:** see [`MAC_MIGRATION_CHECKLIST.md`](./MAC_MIGRATION_CHECKLIST.md) for data-safe cutover to a dedicated macOS portal host.
 
 ## Environment variables
 
@@ -42,6 +44,20 @@ Compose and the `Dockerfile` `HEALTHCHECK` use `/api/health`. After `docker comp
 
 ## Local (default)
 
+### Dedicated macOS portal host (preferred for Android + iOS)
+
+| Step | Action |
+|------|--------|
+| Setup | `./scripts/macos/setup_portal_host.sh` (Python, Node, adb, Appium, uiautomator2, xcuitest) |
+| Manual | Xcode + WDA signing + trust USB devices |
+| Start | `./Start_Portal.sh` |
+| Stop | `./Stop_Portal.sh` |
+| iOS URL | Empty or `http://127.0.0.1:4723` (remote Mac URL not required) |
+| UI / API / Appium | http://127.0.0.1:5173 / `:8000` / `:4723` |
+| Config | `data/config/.env` |
+
+### Windows (optional)
+
 | Step | Action |
 |------|--------|
 | Setup | `Setup_Windows.bat` (Python 3.11+, Node 20+, JDK, adb, Appium) |
@@ -51,6 +67,7 @@ Compose and the `Dockerfile` `HEALTHCHECK` use `/api/health`. After `docker comp
 | API | http://127.0.0.1:8000 |
 | Appium | http://127.0.0.1:4723 |
 | Config | `data/config/.env` |
+| iOS | Portal-wide remote Mac Appium URL + optional SSH (Settings) |
 
 Back up SQLite before schema migrations (`migrations.py` also writes timestamped backups on mutate). Keep `data/suite_build/` under version control or backup — not excluded from dev.
 
@@ -64,7 +81,7 @@ Back up SQLite before schema migrations (`migrations.py` also writes timestamped
 
 **Restore** (only when you intend to roll back or clone an environment):
 
-1. Stop the portal (`Stop_Portal.bat` or stop uvicorn).
+1. Stop the portal (`Stop_Portal.sh` / `Stop_Portal.bat` or stop uvicorn).
 2. Copy the chosen backup over the active DB file (default `data/portal.db`, or the path from `PORTAL_DB_PATH` / `sqlite` segment of `DATABASE_URL`).
 3. Start the portal; confirm API health and `SCHEMA_VERSION` in logs if migrating.
 

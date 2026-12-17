@@ -32,7 +32,6 @@ _SECRET_KEYS = frozenset({"FIXTURE_VALID_PASSWORD", "FIXTURE_INVALID_PASSWORD"})
 _SYNTHETIC_SAFE_KEYS = frozenset(
     {
         "FIXTURE_SIGNUP_EMAIL",
-        "FIXTURE_UNREGISTERED_EMAIL",
         "FIXTURE_INVALID_PASSWORD",
     }
 )
@@ -81,9 +80,42 @@ def _next_epoch_ms_suffix() -> str:
         return str(now_ms)
 
 
-def format_synthetic_signup_email(template: str | None = None) -> str:
-    """Format a unique epoch-millisecond synthetic signup email address."""
-    suffix = _next_epoch_ms_suffix()
+def _signup_token(raw: str | None, *, max_len: int = 8) -> str:
+    """Alphanumeric token fragment for email uniqueness (device / run / case)."""
+    cleaned = re.sub(r"[^a-zA-Z0-9]", "", str(raw or "").lower())
+    if not cleaned:
+        return "x" * min(max_len, 1)
+    return cleaned[-max_len:] if len(cleaned) > max_len else cleaned
+
+
+def build_unique_signup_suffix(
+    *,
+    device_udid: str | None = None,
+    run_id: str | None = None,
+    case_id: str | None = None,
+) -> str:
+    """Build a collision-resistant signup suffix for parallel Android/iOS/retries.
+
+    Combines device + run + case + epoch-ms + UUID so concurrent workers never share
+    the same synthetic email while preserving the approved domain via the template.
+    """
+    device = _signup_token(device_udid if device_udid is not None else os.getenv("MAP_DEVICE_UDID"), max_len=8)
+    run = _signup_token(run_id if run_id is not None else os.getenv("MAP_RUN_ID"), max_len=8)
+    case = _signup_token(case_id if case_id is not None else os.getenv("MAP_CASE_ID"), max_len=10)
+    epoch = _next_epoch_ms_suffix()
+    uniq = uuid.uuid4().hex[:10]
+    return f"{device}.{run}.{case}.{epoch}.{uniq}"
+
+
+def format_synthetic_signup_email(
+    template: str | None = None,
+    *,
+    device_udid: str | None = None,
+    run_id: str | None = None,
+    case_id: str | None = None,
+) -> str:
+    """Format a unique synthetic signup email, preserving the approved domain/template."""
+    suffix = build_unique_signup_suffix(device_udid=device_udid, run_id=run_id, case_id=case_id)
     tmpl = str(template or "").strip() or "appium.signup.{suffix}@yopmail.com"
     if "{suffix}" in tmpl:
         return tmpl.replace("{suffix}", suffix)
@@ -100,7 +132,6 @@ def _synthetic_value_for(
     project_cfg: dict[str, Any] | None = None,
 ) -> tuple[str | None, str | None]:
     """Return (value, source_label) for safe synthetic validation inputs when approved."""
-    suffix = _next_epoch_ms_suffix()
     signup_cfg = (local_cfg or {}).get("signup") if isinstance((local_cfg or {}).get("signup"), dict) else {}
     proj_signup = (project_cfg or {}).get("signup") if isinstance((project_cfg or {}).get("signup"), dict) else {}
     if key == "FIXTURE_SIGNUP_EMAIL":
@@ -110,11 +141,32 @@ def _synthetic_value_for(
             or "appium.signup.{suffix}@yopmail.com"
         ).strip()
         return format_synthetic_signup_email(tmpl), "synthetic_approved"
-    if key == "FIXTURE_UNREGISTERED_EMAIL":
-        return f"qa.unregistered.{suffix}@yopmail.com", "synthetic_approved"
     if key == "FIXTURE_INVALID_PASSWORD":
         return "WrongPass!999", "synthetic_approved"
     return None, None
+
+
+def _unregistered_email_from_template(local_cfg: dict[str, Any], project_cfg: dict[str, Any]) -> str | None:
+    """Build an unregistered email from an approved QA template (never a registered account)."""
+    login_cfg = local_cfg.get("login") if isinstance(local_cfg.get("login"), dict) else {}
+    proj_login = project_cfg.get("login") if isinstance(project_cfg.get("login"), dict) else {}
+    tmpl = str(
+        proj_login.get("unregistered_email_template")
+        or project_cfg.get("unregistered_email_template")
+        or login_cfg.get("unregistered_email_template")
+        or local_cfg.get("unregistered_email_template")
+        or ""
+    ).strip()
+    if not tmpl:
+        return None
+    suffix = uuid.uuid4().hex[:10]
+    if "{suffix}" in tmpl:
+        return tmpl.replace("{suffix}", suffix)
+    local_part, _, domain = tmpl.partition("@")
+    if local_part and domain:
+        # Pattern like nitesh(randomtext)@yopmail.com → nitesh.<suffix>@yopmail.com
+        return f"{local_part}.{suffix}@{domain}"
+    return None
 
 
 def resolve_fixture_values(
@@ -202,6 +254,12 @@ def resolve_fixture_values(
             resolved_env[key] = loc_val
             sources[key] = "local_fixture_config"
             continue
+        if key == "FIXTURE_UNREGISTERED_EMAIL":
+            tmpl_val = _unregistered_email_from_template(local_cfg, proj_cfg)
+            if tmpl_val:
+                resolved_env[key] = tmpl_val
+                sources[key] = "local_fixture_template"
+                continue
         if allow_synthetic and key in _SYNTHETIC_SAFE_KEYS:
             syn_val, syn_src = _synthetic_value_for(key, local_cfg=local_cfg, project_cfg=proj_cfg)
             if syn_val:

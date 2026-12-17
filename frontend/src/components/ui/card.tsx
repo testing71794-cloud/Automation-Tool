@@ -14,13 +14,15 @@ export function PageHeader({
   badge?: ReactNode
 }) {
   return (
-    <div className="flex flex-wrap items-start justify-between gap-4 pb-2 border-b border-border/70">
-      <div className="space-y-1 min-w-0">
+    <div className="flex flex-wrap items-start justify-between gap-4 pb-4 mb-1 border-b border-border/80">
+      <div className="space-y-1.5 min-w-0">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="font-display text-2xl font-bold tracking-tight text-navy-950 dark:text-white">{title}</h1>
+          <h1 className="font-display text-[1.65rem] font-bold tracking-tight text-navy-950 dark:text-white leading-tight">
+            {title}
+          </h1>
           {badge}
         </div>
-        {subtitle && <p className="text-sm text-muted">{subtitle}</p>}
+        {subtitle && <p className="text-sm text-muted leading-relaxed">{subtitle}</p>}
       </div>
       {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </div>
@@ -45,14 +47,16 @@ export function SectionCard({
   return (
     <section
       className={cn(
-        'rounded-xl border border-border bg-surface shadow-2xs overflow-hidden',
+        'rounded-[12px] border border-border bg-surface shadow-[var(--shadow-card)] overflow-hidden',
         className,
       )}
     >
       {(title || actions) && (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 px-5 py-3.5 bg-slate-50/50 dark:bg-slate-900/30">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/80 px-5 py-3.5 bg-[#f9fafb]/80 dark:bg-slate-900/35">
           <div className="min-w-0">
-            {title && <h2 className="font-display text-sm font-semibold text-navy-950 dark:text-white">{title}</h2>}
+            {title && (
+              <h2 className="font-display text-sm font-semibold text-navy-950 dark:text-white">{title}</h2>
+            )}
             {subtitle && <p className="text-xs text-muted mt-0.5">{subtitle}</p>}
           </div>
           {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
@@ -81,7 +85,7 @@ export function KpiCard({
   active?: boolean
 }) {
   const toneRing: Record<string, string> = {
-    default: 'border-border hover:border-accent/50',
+    default: 'border-border hover:border-accent/40',
     accent: 'border-blue-200 dark:border-blue-900/60 hover:border-accent',
     pass: 'border-emerald-200 dark:border-emerald-900/60 hover:border-emerald-500',
     fail: 'border-red-200 dark:border-red-900/60 hover:border-red-500',
@@ -94,23 +98,34 @@ export function KpiCard({
     fail: 'text-fail dark:text-red-400',
     blocked: 'text-blocked dark:text-amber-400',
   }
+  const iconTone: Record<string, string> = {
+    default: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300',
+    accent: 'bg-blue-50 text-accent dark:bg-blue-950/50 dark:text-blue-300',
+    pass: 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-300',
+    fail: 'bg-red-50 text-red-600 dark:bg-red-950/40 dark:text-red-300',
+    blocked: 'bg-amber-50 text-amber-600 dark:bg-amber-950/40 dark:text-amber-300',
+  }
   const Tag = onClick ? 'button' : 'div'
   return (
     <Tag
       type={onClick ? 'button' : undefined}
       onClick={onClick}
       className={cn(
-        'text-left rounded-xl border bg-surface p-4 shadow-2xs transition-colors flex flex-col justify-between gap-2 w-full',
+        'text-left rounded-[12px] border bg-surface p-4 shadow-[var(--shadow-card)] transition-all flex flex-col justify-between gap-3 w-full',
         toneRing[tone],
-        onClick && 'cursor-pointer hover:bg-slate-50/70 dark:hover:bg-slate-900/40',
-        active && 'ring-2 ring-accent/40 border-accent',
+        onClick && 'cursor-pointer hover:shadow-[var(--shadow-card-hover)] hover:bg-slate-50/60 dark:hover:bg-slate-900/40',
+        active && 'ring-2 ring-accent/35 border-accent',
       )}
     >
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-muted">{label}</span>
-        {icon && <span className="text-muted/80">{icon}</span>}
+        {icon && (
+          <span className={cn('inline-flex h-8 w-8 items-center justify-center rounded-lg', iconTone[tone])}>
+            {icon}
+          </span>
+        )}
       </div>
-      <div className={cn('font-display text-2xl font-bold tabular-nums leading-none', valueTone[tone])}>
+      <div className={cn('font-display text-[1.75rem] font-bold tabular-nums leading-none', valueTone[tone])}>
         {value}
       </div>
       {hint && <div className="text-[11px] text-muted leading-snug">{hint}</div>}
@@ -142,7 +157,10 @@ export function AlertBanner({
   return (
     <div
       role={tone === 'error' ? 'alert' : 'status'}
-      className={cn('rounded-xl border px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3', styles[tone])}
+      className={cn(
+        'rounded-[12px] border px-4 py-3 text-sm flex flex-wrap items-center justify-between gap-3 shadow-[0_1px_2px_rgba(16,24,40,0.03)]',
+        styles[tone],
+      )}
     >
       <div className="flex items-start gap-2.5 min-w-0">
         <Icon className="h-4 w-4 shrink-0 mt-0.5" />
@@ -169,14 +187,14 @@ export function ProgressBar({
   const barColor =
     tone === 'pass' ? 'bg-pass' : tone === 'blocked' ? 'bg-blocked' : tone === 'fail' ? 'bg-fail' : 'bg-accent'
   return (
-    <div className="space-y-1">
+    <div className="space-y-1.5">
       {label && (
         <div className="flex justify-between text-[11px] text-muted">
           <span>{label}</span>
-          <span className="tabular-nums font-medium">{clamped.toFixed(0)}%</span>
+          <span className="tabular-nums font-semibold">{clamped.toFixed(0)}%</span>
         </div>
       )}
-      <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+      <div className="h-2 w-full rounded-full bg-[#eef2f6] dark:bg-slate-800 overflow-hidden">
         <div className={cn('h-full rounded-full transition-all duration-300', barColor)} style={{ width: `${clamped}%` }} />
       </div>
     </div>
@@ -195,7 +213,7 @@ export function EmptyState({
   action?: ReactNode
 }) {
   return (
-    <div className="rounded-xl border border-dashed border-border bg-slate-50/50 dark:bg-slate-900/20 px-6 py-10 text-center space-y-2.5">
+    <div className="rounded-[12px] border border-dashed border-border bg-slate-50/60 dark:bg-slate-900/20 px-6 py-10 text-center space-y-2.5">
       {icon && <div className="mx-auto w-fit text-muted">{icon}</div>}
       <div className="font-display font-semibold text-sm text-navy-950 dark:text-white">{title}</div>
       {description && <p className="text-xs text-muted max-w-md mx-auto">{description}</p>}
@@ -208,7 +226,7 @@ export function LoadingSkeleton({ rows = 4 }: { rows?: number }) {
   return (
     <div className="space-y-3 animate-pulse" aria-busy="true" aria-label="Loading">
       {Array.from({ length: rows }).map((_, i) => (
-        <div key={i} className="h-12 rounded-xl bg-slate-200/70 dark:bg-slate-800/60" />
+        <div key={i} className="h-12 rounded-[12px] bg-slate-200/70 dark:bg-slate-800/60" />
       ))}
     </div>
   )

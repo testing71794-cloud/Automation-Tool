@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
 import { AiActionButton } from '@/components/AiActionButton'
+import { ExecutionDownloadActions } from '@/components/MultiDeviceExecutionPanel'
 import { useSearchParams } from 'react-router-dom'
 import {
   BarChart3,
@@ -389,6 +390,10 @@ export function ReportsPage() {
                       JUnit
                     </Button>
                   </a>
+                  <ExecutionDownloadActions
+                    runId={detail.execution.run_id}
+                    batchId={detail.execution.batch_id}
+                  />
                 </div>
               }
             >

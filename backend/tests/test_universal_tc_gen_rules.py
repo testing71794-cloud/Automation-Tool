@@ -25,6 +25,7 @@ from app.services.test_case_export import write_test_cases_workbook
 from app.services.test_coverage_inventory import _shortest_path
 from app.services.test_generator import (
     DEFAULT_INSERT_LIMIT,
+    _select_destination_state_indicator,
     approve_test_cases,
     build_additional_candidate,
     generate_test_cases,
@@ -208,6 +209,32 @@ def test_obsolete_rules_removed():
     assert parse_confirmed_constraints("no constraint here") == {}
 
 
+def test_authenticated_destination_oracle_ignores_status_bar_and_uses_user_state():
+    target = Screen(project_id=1, screen_code="CR_01A", figma_node_id="3:10", name="Home - Logged In")
+    top_bar = Element(
+        project_id=1,
+        screen_id=10,
+        element_key="home_state_logged_in",
+        name="Top Bar",
+        type="container",
+        expected_copy="9:41",
+        bounds=json.dumps({"_portal": {"automationId": "home_state_logged_in"}}),
+    )
+    username = Element(
+        project_id=1,
+        screen_id=10,
+        element_key="home_username",
+        name="Username",
+        type="text",
+        expected_copy="Username",
+        bounds=json.dumps({"_portal": {"automationId": "home_username"}}),
+    )
+
+    selected, locator = _select_destination_state_indicator(target, [top_bar, username])
+    assert selected is username
+    assert locator == "home_username"
+
+
 def test_condition_aware_routing_refuses_error_intermediate():
     # Even when NO other path exists, error intermediate edges are hard-excluded!
     edges = [
@@ -232,6 +259,20 @@ def test_app1_auth_semantic_labels_constraints_and_conflict_detection(tmp_path: 
     assert not any("'form field'" in (c.title or "").lower() for c in cases)
     assert any("email" in (c.title or "").lower() for c in cases)
     assert any("password" in (c.title or "").lower() for c in cases)
+
+    positive_flow = next(c for c in cases if c.test_type == "Positive")
+    positive_td = json.loads(positive_flow.test_data)
+    assert positive_flow.screen_id == login_and.id
+    assert not any(
+        step.get("kind") in {"input", "input_and_submit"}
+        for step in positive_td.get("navigation_path", [])
+        if isinstance(step, dict)
+    )
+    assert any(a.get("kind") == "input_accepted" and a.get("phase") == "before_submit" for a in positive_td.get("assertions", []))
+    assert any(
+        a.get("kind") == "tap" and (a.get("automation_id") == "auth_login_btn_submit" or a.get("locator_key") == "sign_in_btn")
+        for a in positive_td.get("actions", [])
+    )
 
     # Exactly 1 consolidated UI verification case per screen/platform with NO truncation
     ui_cases = [c for c in cases if (c.test_type or "").lower() == "ui verification"]
@@ -378,6 +419,11 @@ def test_app2_transactional_and_approval_gate(tmp_path: Path):
     ap2 = approve_test_cases(db, proj.id, case_ids=["AUTO-UI-9998"], status="approved")
     assert ap2["updated"] == 0
     assert any(r["nav_path_status"] == "rejected_weak_assertion" for r in ap2["nav_path_rejected"])
+    from app.services.test_case_review_eligibility import approval_eligibility_summary
+
+    preview = approval_eligibility_summary(db, proj.id, case_ids=["AUTO-UI-9998"])
+    assert "AUTO-UI-9998" not in preview["draft_ready_for_approval_case_ids"]
+    assert preview["counts"]["technical_blocker"] >= 1
 
 
 def test_app3_hardware_permission_app(tmp_path: Path):

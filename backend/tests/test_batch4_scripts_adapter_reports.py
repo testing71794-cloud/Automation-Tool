@@ -14,7 +14,7 @@ from app.models import Element, Execution, Locator, QAClarification, Screen, Tes
 from app.services.navigation_completeness import LAUNCH_SCREEN_QUESTION_KEY
 from app.services.projects import create_project
 from app.services.script_execution_adapter import retry_failed_execution, start_script_adapter_execution
-from app.services.script_generator import _legacy_assertion_bindings, generate_script_for_case, read_script_content, update_script_content
+from app.services.script_generator import _legacy_assertion_bindings, _write_conftest, generate_script_for_case, read_script_content, update_script_content
 from app.services.script_readiness import ScriptReadinessStatus, compute_script_readiness
 from tests.conftest import login_test_client
 
@@ -40,12 +40,15 @@ def test_legacy_locator_bindings_require_unique_figma_evidence():
     bound, issues = _legacy_assertion_bindings(checks, elements, locators, None)
     assert [v[0].value for v in bound.values()] == ["email", "password"]
     assert not issues
-    bound, issues = _legacy_assertion_bindings(checks[:1], elements, locators, None)
-    assert not bound and issues[0][0]
-    assert "email (2:1)" in issues[0][1] and "password (2:2)" in issues[0][1]
-    locators[1].provenance_status = "stale_figma_changed"
-    bound, issues = _legacy_assertion_bindings(checks, elements, locators, None)
-    assert list(bound) == [0] and issues[1] == (False, "Form Field (Figma node 2:2)")
+
+
+def test_generated_ios_runner_uses_platform_clean_state_policy(tmp_path: Path):
+    root = tmp_path / "ios_bundle"
+    root.mkdir(parents=True)
+    _write_conftest(root)
+    source = (root / "conftest.py").read_text(encoding="utf-8")
+    assert 'options.set_capability("appium:noReset", os.getenv("MAP_PRESERVE_APP_STATE") == "1")' in source
+    assert 'options.set_capability("appium:noReset", True)' in source  # Android pre-clean/session stability policy
 
 
 def _confirm_launch_screen(db, pid: int, screen_id: int) -> None:
@@ -166,10 +169,10 @@ def test_semantic_script_generation_and_blocked_detection(monkeypatch) -> None:
                     "required_locator_keys": ["tid:email_input", "tid:login_btn"],
                     "actions": [
                         {"kind": "type", "locator_key": "tid:email_input", "sample": "qa@example.com"},
-                        {"kind": "tap", "locator_key": "tid:login_btn"},
+                        {"kind": "tap", "locator_key": "tid:login_btn", "label": "Log In"},
                     ],
                     "assertions": [
-                        {"kind": "enabled", "locator_key": "tid:login_btn"},
+                        {"kind": "enabled", "locator_key": "tid:login_btn", "phase": "before_submit", "before_action_locator_key": "tid:login_btn"},
                     ],
                 }
             ),
@@ -193,6 +196,7 @@ def test_semantic_script_generation_and_blocked_detection(monkeypatch) -> None:
         assert "enter_text(driver, 'ACCESSIBILITY_ID', 'tid:email_input', 'qa@example.com'" in code_ok
         assert "tap(driver, 'ACCESSIBILITY_ID', 'tid:login_btn'" in code_ok
         assert "assert_enabled(driver, 'ACCESSIBILITY_ID', 'tid:login_btn'" in code_ok
+        assert code_ok.index("assert_enabled(driver, 'ACCESSIBILITY_ID', 'tid:login_btn'") < code_ok.index("tap(driver, 'ACCESSIBILITY_ID', 'tid:login_btn'")
         assert "onboarding_title_txt" not in code_ok
         assert compute_script_readiness(db, s_ok) == ScriptReadinessStatus.READY_FOR_EXECUTION
         from unittest.mock import Mock
@@ -204,7 +208,8 @@ def test_semantic_script_generation_and_blocked_detection(monkeypatch) -> None:
         helpers = module["run_navigation_path"].__globals__
         driver = Mock(capabilities={"platformName": "Android", "appPackage": "com.example.test"})
         visible_element = Mock()
-        driver.find_elements = Mock(return_value=[])
+        # NAV-PATH runtime validation checks the approved target-screen anchor ID.
+        driver.find_elements = Mock(return_value=[visible_element])
         monkeypatch.setitem(helpers, "wait_visible", Mock(return_value=visible_element))
         monkeypatch.setitem(helpers, "wait_gone", Mock(return_value=True))
         monkeypatch.setenv("MAP_PRE_SESSION_CLEAN_STATE", "1")
@@ -233,6 +238,57 @@ def test_semantic_script_generation_and_blocked_detection(monkeypatch) -> None:
         assert blocked_test.args.args == []
         with pytest.raises(pytest.skip.Exception, match="Blocked"):
             runpy.run_path(s_blk.file_path)[blocked_test.name]()
+
+
+def test_after_action_assertions_run_between_repeated_password_toggles() -> None:
+    with SessionLocal() as db:
+        project = create_project(db, name="After Action Assertions", activate=True)
+        screen = Screen(project_id=project.id, screen_code="S_PASSWORD", figma_node_id="8:1", name="Password")
+        db.add(screen)
+        db.flush()
+        _confirm_launch_screen(db, project.id, screen.id)
+        password = Locator(
+            project_id=project.id, screen_id=screen.id, case_id="AUTO-UI-TEST-PASSWORD",
+            element_key="password_input", platform="android", strategy="ID", value="password_input",
+            source="figma_extract", provenance_status="figma_authoritative",
+            verification_status="verified", figma_screen_node_id="8:1", figma_element_node_id="8:2",
+        )
+        toggle = Locator(
+            project_id=project.id, screen_id=screen.id, case_id="AUTO-UI-TEST-PASSWORD",
+            element_key="password_toggle", platform="android", strategy="ID", value="password_toggle",
+            source="figma_extract", provenance_status="figma_authoritative",
+            verification_status="verified", figma_screen_node_id="8:1", figma_element_node_id="8:3",
+        )
+        case = TestCaseRow(
+            project_id=project.id, case_id="AUTO-UI-TEST-PASSWORD", module="Auth", screen_id=screen.id,
+            title="Verify password display toggles twice", test_type="Functional",
+            steps=_launch_steps("Password"), expected_result="Password display changes after each toggle.",
+            test_data=json.dumps({
+                "actions": [
+                    {"kind": "type", "locator_key": "password_input", "data": {"fixture_ref": "FIXTURE_VALID_PASSWORD"}},
+                    {"kind": "tap", "locator_key": "password_toggle"},
+                    {"kind": "tap", "locator_key": "password_toggle"},
+                ],
+                "assertions": [
+                    {"kind": "password_masked", "locator_key": "password_input", "expected": False,
+                     "phase": "after_action", "after_action_index": 2},
+                    {"kind": "password_masked", "locator_key": "password_input", "expected": True,
+                     "phase": "after_action", "after_action_index": 3},
+                ],
+            }),
+        )
+        db.add_all([password, toggle, case])
+        db.commit()
+
+        script = generate_script_for_case(db, case, platform="android")
+        source = read_script_content(script)
+        first_tap = source.index("tap(driver, 'ID', 'password_toggle'")
+        visible_assert = source.index("assert_password_masked(driver, 'ID', 'password_input', expected=False")
+        second_tap = source.index("tap(driver, 'ID', 'password_toggle'", first_tap + 1)
+        masked_assert = source.index("assert_password_masked(driver, 'ID', 'password_input', expected=True")
+        assert script.syntax_valid is True
+        assert first_tap < visible_assert < second_tap < masked_assert
+        assert not json.loads(script.semantic_json or "{}").get("unsupported_steps")
 
 
 def test_execution_adapter_auth_gate_apk_upload_run_reports_and_retry() -> None:

@@ -25,9 +25,14 @@ SUPPLEMENT_NOTE_PREFIX = "supplement:"
 def primary_version_clause():
     return or_(FigmaVersion.notes.is_(None), FigmaVersion.notes.not_like(f"{SUPPLEMENT_NOTE_PREFIX}%"))
 
-DEFAULT_FIGMA_EXPORT = Path(
-    r"C:\Users\HP\Downloads\HP_Sprocket_Sense_Figma_all_Export_2026-12-03.json"
-)
+# Optional legacy fallback via MAP_LEGACY_FIGMA_EXPORT (never a hardcoded Windows path).
+def _legacy_figma_export() -> Path | None:
+    from app.services.host_platform import legacy_figma_export_path
+
+    return legacy_figma_export_path()
+
+
+DEFAULT_FIGMA_EXPORT = _legacy_figma_export()  # Path | None — may be absent on any host
 SUITE_BUILD_DIR = DATA_DIR / "suite_build"
 COVERAGE_LEDGER = SUITE_BUILD_DIR / "coverage_ledger.json"
 FIGMA_SCREENS_SUMMARY = SUITE_BUILD_DIR / "figma_screens_summary.json"
@@ -101,8 +106,9 @@ def resolve_export_path(
                 "or confirm loading the shared legacy source (data/suite_build / Downloads export)."
             )
 
-    if DEFAULT_FIGMA_EXPORT.is_file():
-        return DEFAULT_FIGMA_EXPORT, "downloads_export"
+    legacy = DEFAULT_FIGMA_EXPORT if DEFAULT_FIGMA_EXPORT is not None else _legacy_figma_export()
+    if legacy is not None and legacy.is_file():
+        return legacy, "downloads_export"
 
     if FIGMA_SCREENS_SUMMARY.is_file():
         return FIGMA_SCREENS_SUMMARY, "suite_build_summary"

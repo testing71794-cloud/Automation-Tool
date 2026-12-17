@@ -31,7 +31,17 @@ All portal data is stored **project-wise**: test cases, element checks, requirem
 - API: every data endpoint accepts an optional `?project_id=`; without it the active project is used. Project endpoints: `GET /api/projects`, `GET /api/projects/active`, `POST /api/projects`, `POST /api/projects/{id}/activate`.
 - Legacy databases are migrated automatically on backend startup (`backend/app/migrations.py`): tables are rebuilt with `project_id` and per-project unique keys, every existing row is kept and assigned to HP Sprocket Sense, and a backup is written to `data/backups/` first.
 
-## Windows setup
+## Preferred: dedicated macOS portal host
+
+Local Android + iOS USB execution (ADB, Appium, Xcode, XCUITest, WDA) on one Mac:
+
+1. Follow [`docs/MAC_MIGRATION_CHECKLIST.md`](docs/MAC_MIGRATION_CHECKLIST.md) when migrating from Windows (preserve `data/portal.db` and assets).
+2. Run `./scripts/macos/setup_portal_host.sh`
+3. Sign WebDriverAgent with your Apple Developer team; trust connected phones
+4. Start with `./Start_Portal.sh` — Stop with `./Stop_Portal.sh`
+5. Settings → iOS Appium Host: leave empty or `http://127.0.0.1:4723` (remote Mac URL is optional)
+
+## Windows setup (optional)
 
 1. Install/reuse: Python 3.11+, Node.js 20+, JDK, Android platform-tools (`adb`), Appium 2.11.x
 2. Run `Setup_Windows.bat`
@@ -39,6 +49,7 @@ All portal data is stored **project-wise**: test cases, element checks, requirem
 4. Place APK/IPA files in `data/apps` when needed
 5. Start with `Start_Portal.bat`
 6. Stop with `Stop_Portal.bat`
+7. For iOS from Windows: configure portal-wide Mac Appium URL (Tailscale/LAN) in Settings
 
 Portal URLs:
 
@@ -46,9 +57,9 @@ Portal URLs:
 - Frontend dev server: http://127.0.0.1:5173
 - Default Appium: http://127.0.0.1:4723
 
-## iOS host (macOS)
+## iOS-only remote Mac host (optional)
 
-Physical iOS execution requires a configured Mac:
+When the portal stays on Windows and only Appium/iOS runs on a Mac:
 
 ```bash
 chmod +x scripts/macos/*.sh
@@ -56,7 +67,7 @@ chmod +x scripts/macos/*.sh
 ./scripts/macos/start_ios_appium.sh
 ```
 
-Then set `IOS_APPIUM_URL` in `data/config/.env` to the Mac host URL. Xcode signing and WebDriverAgent trust are manual.
+Then set the portal-wide Mac Appium URL (Settings) or `IOS_APPIUM_URL` to that Mac’s Tailscale/LAN address. Xcode signing and WebDriverAgent trust are manual. On a dedicated Mac portal host this remote URL is not required.
 
 ## Import the HP Sprocket Sense suite
 

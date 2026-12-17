@@ -32,9 +32,9 @@ export function statusBadge(status?: string | null) {
     case 'ready for execution':
     case 'runtime verified':
     case 'ready':
-      return 'bg-emerald-50 text-pass border-emerald-200 dark:bg-emerald-950/40 dark:border-emerald-800'
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
     case 'failed':
-      return 'bg-red-50 text-fail border-red-200 dark:bg-red-950/40 dark:border-red-800'
+      return 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/40 dark:text-red-300 dark:border-red-800'
     case 'error':
     case 'error_infra':
     case 'infra error':
@@ -48,7 +48,7 @@ export function statusBadge(status?: string | null) {
     case 'unauthorized':
     case 'screen locked':
     case 'application missing':
-      return 'bg-amber-50 text-blocked border-amber-200 dark:bg-amber-950/40 dark:border-amber-800'
+      return 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
     case 'no automated ui coverage':
     case 'not_executed':
       return 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800/70 dark:text-slate-300 dark:border-slate-600'
@@ -58,8 +58,8 @@ export function statusBadge(status?: string | null) {
     case 'checking':
     case 'executing':
     case 'recovering':
-      return 'bg-blue-50 text-accent border-blue-200 dark:bg-blue-950/40 dark:border-blue-800'
+      return 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/40 dark:text-blue-300 dark:border-blue-800'
     default:
-      return 'bg-slate-50 text-skipped border-slate-200 dark:bg-slate-900 dark:border-slate-700'
+      return 'bg-slate-50 text-slate-600 border-slate-200 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700'
   }
 }

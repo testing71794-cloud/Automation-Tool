@@ -161,6 +161,32 @@ def _case_locator_requirements(
     seen_keys: set[tuple[str, int | None]] = set()
     seen_elements: set[int] = set()
 
+    # Reuse the NAV context's project-scoped screen rows to resolve outcome
+    # assertions on a different screen without issuing per-assertion queries.
+    if nav_ctx is None:
+        cache = db.info.setdefault("_platform_eligibility_nav_ctx", {})
+        cache_key = (int(case.project_id), platform)
+        nav_ctx = cache.get(cache_key)
+        if nav_ctx is None:
+            from app.services.navigation_completeness import build_nav_path_context
+
+            nav_ctx = build_nav_path_context(db, case.project_id, platform=platform)
+            cache[cache_key] = nav_ctx
+
+    screens_by_code: dict[str, int] = {}
+    for screen_row in (nav_ctx.get("screens") or {}).values():
+        code = str(getattr(screen_row, "screen_code", "") or "").strip().casefold()
+        if code:
+            screens_by_code[code] = int(screen_row.id)
+            # Canonical source labels can omit a Figma node suffix kept in
+            # screen_code (for example CR_01A vs CR_01A__26:16263).
+            base_code = code.split("__", 1)[0]
+            screens_by_code.setdefault(base_code, int(screen_row.id))
+
+    def screen_id_for_code(value: Any, fallback: int | None) -> int | None:
+        code = str(value or "").strip().casefold()
+        return screens_by_code.get(code) or screens_by_code.get(code.split("__", 1)[0]) or fallback
+
     def add_key(value: Any, screen_id: int | None = None, *, reason: str = "case objective") -> None:
         key = str(value or "").strip()
         if not key:
@@ -179,8 +205,10 @@ def _case_locator_requirements(
             seen_elements.add(element_id)
             element_targets.append({"element_id": element_id, "reason": reason})
 
+    required_screens = td.get("required_locator_screen_codes")
+    required_screens = required_screens if isinstance(required_screens, dict) else {}
     for item in td.get("required_locator_keys") or []:
-        add_key(item, case.screen_id)
+        add_key(item, screen_id_for_code(required_screens.get(str(item)), case.screen_id))
     for item in [*(td.get("required_element_ids") or []), *(metadata.get("required_element_ids") or [])]:
         add_element(item)
     for ref in td.get("locator_refs") or []:
@@ -192,24 +220,23 @@ def _case_locator_requirements(
         kind = str(action.get("kind") or "").lower()
         if kind in {"swipe", "wait", "auto", "launch", "clean_state_init"}:
             continue
-        add_key(action.get("locator_key") or action.get("automation_id"), case.screen_id)
+        add_key(
+            action.get("locator_key") or action.get("automation_id"),
+            screen_id_for_code(action.get("screen_code") or action.get("target_screen_code"), case.screen_id),
+        )
         add_element(action.get("element_id"))
     for assertion in td.get("assertions") or []:
         if not isinstance(assertion, dict) or assertion.get("mandatory") is False:
             continue
-        add_key(assertion.get("locator_key") or assertion.get("automation_id"), case.screen_id)
+        add_key(
+            assertion.get("locator_key") or assertion.get("automation_id"),
+            screen_id_for_code(assertion.get("screen_code") or assertion.get("target_screen_code"), case.screen_id),
+        )
         add_element(assertion.get("element_id"))
 
     # Navigation actions are required; intermediate-screen anchors are intentionally not.
-    from app.services.navigation_completeness import build_nav_path_context, validate_case
+    from app.services.navigation_completeness import validate_case
 
-    if nav_ctx is None:
-        cache = db.info.setdefault("_platform_eligibility_nav_ctx", {})
-        cache_key = (int(case.project_id), platform)
-        nav_ctx = cache.get(cache_key)
-        if nav_ctx is None:
-            nav_ctx = build_nav_path_context(db, case.project_id, platform=platform)
-            cache[cache_key] = nav_ctx
     if nav_validation is None:
         nav_validation = validate_case(nav_ctx, case)
     for step in nav_validation.get("expected_path_steps") or []:
@@ -265,6 +292,23 @@ def evaluate_platform_locator_eligibility(
             "platform": plat, "status": "Not Applicable", "eligible": False,
             "reason": applicability.get("reason"), "missing_locator_targets": [],
             "required_locator_count": 0, "available_locator_count": 0,
+        })
+
+    # A case-scoped QA dependency is a real behavioral gate, not a locator gap.
+    # Keep it distinct so adding locators cannot make an unresolved objective runnable.
+    structured = _loads(case.test_data)
+    metadata = structured.get("metadata") if isinstance(structured.get("metadata"), dict) else {}
+    qa_blocking_ids = sorted({int(value) for value in (metadata.get("qa_blocking_ids") or [])
+                              if str(value).isdigit()})
+    if qa_blocking_ids or "blocked by qa" in str(case.automation_tag or "").lower():
+        reason = "Behavior is unresolved by approved evidence; resolve only the referenced QA clarification(s)."
+        if qa_blocking_ids:
+            reason += " " + ", ".join(f"QA-{qid}" for qid in qa_blocking_ids)
+        return finish({
+            "platform": plat, "status": "Blocked by QA", "eligible": False,
+            "reason": reason,
+            "qa_blocking_ids": qa_blocking_ids,
+            "missing_locator_targets": [], "required_locator_count": 0, "available_locator_count": 0,
         })
 
     if _is_genuinely_hardware_only(case, scr):
@@ -393,9 +437,54 @@ def evaluate_platform_locator_eligibility(
 
     structured = _loads(case.test_data)
     metadata = structured.get("metadata") if isinstance(structured.get("metadata"), dict) else {}
+
+    # The final destination is the objective for a Transition case, and the
+    # target screen is the objective for consolidated UI verification. Require
+    # at least one approved platform locator there so navigation-only scripts
+    # with no observable target cannot be counted as automatable. Intermediate
+    # screens remain action-only and do not receive this gate.
+    # QA may approve hyperlink-open verification with no destination Automation IDs
+    # (destination_verification=hyperlink_open_success).
+    destination_verification = str(
+        metadata.get("destination_verification")
+        or structured.get("destination_verification")
+        or ""
+    ).strip().casefold()
+    skip_target_anchor = destination_verification in {
+        "hyperlink_open_success",
+        "hyperlink_opened",
+        "no_target_screen_ids",
+        "link_opens_page",
+    }
+    objective_type = (case.test_type or "").strip().casefold().replace("_", " ")
+    if (
+        scr is not None
+        and objective_type in {"transition", "ui", "ui verification"}
+        and not skip_target_anchor
+    ):
+        target_screen_has_locator = any(
+            locator.screen_id == scr.id and _approved_platform_locator(locator)
+            for locator in approved
+        )
+        already_reported = any(
+            item.get("classification") == "required_target_screen_anchor"
+            for item in missing
+        )
+        if not target_screen_has_locator and not already_reported:
+            missing.append({
+                "target": f"final_screen:{scr.screen_code or scr.name or scr.id}",
+                "screen_id": scr.id,
+                "figma_node_id": scr.figma_node_id,
+                "reason": "The final target screen has no approved locator for the transition/UI objective.",
+                "classification": "required_target_screen_anchor",
+            })
+
     locator_mode = str(structured.get("locator_mapping_status") or metadata.get("locator_mapping_status") or "").strip().lower()
     feasibility = str(structured.get("automation_feasible") or metadata.get("automation_feasibility") or "").strip().lower()
-    no_supported_recipe = feasibility in {"manual only", "manual-only", "manual"} and metadata.get("automation_recipe_available") is False
+    no_supported_recipe = (
+        metadata.get("automation_recipe_available") is False
+        and metadata.get("manual_execution_required") is not True
+    )
     # An absent recipe says that automation work is incomplete; it does not prove
     # that the scenario itself requires a human. Keep those states distinct.
     explicit_manual = locator_mode == "manual_or_gesture_no_locator_required" or metadata.get("manual_execution_required") is True or (
@@ -476,7 +565,11 @@ def classify_case_eligibility(
             "recommended_resolution": None,
             "platform_automation": {platform: platform_locator_status},
         }
-    if _is_genuinely_hardware_only(case, scr):
+    qa_blocked = platform_locator_status["status"] == "Blocked by QA"
+    if qa_blocked:
+        capability = "Partially Automatable"
+        cap_reason = platform_locator_status.get("reason") or "Approved QA clarification is required before execution."
+    elif _is_genuinely_hardware_only(case, scr):
         capability = "Manual-only"
         cap_reason = "Requires physical printer hardware or external Bluetooth/print fixture not automatable via Appium alone."
     elif platform_locator_status["status"] == "Manual Only":
@@ -505,7 +598,14 @@ def classify_case_eligibility(
     recommended_resolution: str | None = None
     blocker_reasons: list[str] = []
 
-    if capability == "Manual-only":
+    if qa_blocked:
+        readiness = "Blocked"
+        missing_dependency = "Approved QA clarification(s): " + ", ".join(
+            f"QA-{qid}" for qid in platform_locator_status.get("qa_blocking_ids", [])
+        )
+        recommended_resolution = "Resolve the cited behavior question; independent supported cases remain eligible."
+        blocker_reasons = [cap_reason]
+    elif capability == "Manual-only":
         readiness = "Blocked"
         missing_dependency = "Physical hardware / printer fixture"
         recommended_resolution = "Execute manually on physical printer fixture or keep excluded from Appium-only runs."

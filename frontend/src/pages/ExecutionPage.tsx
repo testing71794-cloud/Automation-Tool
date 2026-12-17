@@ -2,6 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
 import {
+  ExecutionDownloadActions,
+  MultiDeviceExecutionPanel,
+} from '@/components/MultiDeviceExecutionPanel'
+import {
   CheckCircle2,
   Cpu,
   Download,
@@ -38,9 +42,24 @@ import {
 } from '@/lib/workflowContext'
 
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'pending', 'running', 'cancelling'])
+const DEFAULT_ANDROID_APPIUM_URL = 'http://127.0.0.1:4723'
+/** Apple UDID pattern (8-16 hex with dash) — never treat as an Android serial. */
+const IOS_UDID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}$/
 
 function isActiveRunStatus(status?: string | null) {
   return ACTIVE_RUN_STATUSES.has(String(status || '').toLowerCase())
+}
+
+function looksLikeIosUdid(udid: string | null | undefined): boolean {
+  return IOS_UDID_RE.test(String(udid || '').trim())
+}
+
+function deviceMatchesPlatform(device: { udid?: string; platform?: string } | null | undefined, plat: 'android' | 'ios') {
+  if (!device?.udid) return false
+  const declared = String(device.platform || '').toLowerCase()
+  if (declared === 'android' || declared === 'ios') return declared === plat
+  // Fall back to UDID shape when inventory omitted platform.
+  return plat === 'ios' ? looksLikeIosUdid(device.udid) : !looksLikeIosUdid(device.udid)
 }
 
 function formatProgressLogs(progress: { logs?: Array<{ ts?: string; message?: string }> } | null | undefined) {
@@ -100,7 +119,11 @@ export function ExecutionPage() {
   const [execPlan, setExecPlan] = useState<any | null>(null)
   const [planBusy, setPlanBusy] = useState(false)
   const [preflightByDevice, setPreflightByDevice] = useState<Record<string, any> | null>(null)
-  const [batchRuns, setBatchRuns] = useState<Array<{ run_id: string; device_udid?: string | null; status?: string }>>([])
+  const [batchRuns, setBatchRuns] = useState<
+    Array<{ run_id: string; device_udid?: string | null; status?: string; batch_id?: string | null; platform?: string }>
+  >([])
+  const [activeRuns, setActiveRuns] = useState<any[]>([])
+  const [activeBatchId, setActiveBatchId] = useState<string | null>(null)
   const [run, setRun] = useState<any>(null)
   const [detail, setDetail] = useState<any>(null)
   const [logs, setLogs] = useState<string[]>([])
@@ -110,6 +133,7 @@ export function ExecutionPage() {
   const [artifactLoading, setArtifactLoading] = useState(false)
   const [starting, setStarting] = useState(false)
   const [cancelling, setCancelling] = useState(false)
+  const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [connectivity, setConnectivity] = useState<Record<string, unknown> | null>(null)
   const [connectivityState, setConnectivityState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [connectivityError, setConnectivityError] = useState<string | null>(null)
@@ -121,6 +145,8 @@ export function ExecutionPage() {
 
   const pendingHandoffRef = useRef<ExecutionHandoffState | null>(null)
   const lastConsumedNonceRef = useRef<number>(0)
+  const connectivityAbortRef = useRef<AbortController | null>(null)
+  const connectivityReadyRef = useRef(false)
 
   const openFailLogs = async (caseId: string) => {
     const rid = run?.run_id || detail?.execution?.run_id
@@ -139,6 +165,19 @@ export function ExecutionPage() {
   const runStatus = String(detail?.execution?.status || run?.status || '').toLowerCase()
   const runId = detail?.execution?.run_id || run?.run_id || ''
   const isRunActive = Boolean(runId) && isActiveRunStatus(runStatus)
+  // Parallel execution: form stays editable so Android/iOS can be started on free devices
+  // while other runs continue. Only the focused run's Stop/log panel is tied to isRunActive.
+  const busyUdids = useMemo(
+    () =>
+      new Set(
+        activeRuns
+          .filter((r) => isActiveRunStatus(r?.status) && r?.device_udid)
+          .map((r) => String(r.device_udid)),
+      ),
+    [activeRuns],
+  )
+  const selectedDevicesBusy = selectedDeviceUdids.filter((u) => busyUdids.has(u))
+  const hasPortalActiveRuns = activeRuns.some((r) => isActiveRunStatus(r?.status))
 
   // Merge scripts + cases into one sequence-ordered selectable catalog
   const selectableItems = useMemo(() => {
@@ -282,6 +321,8 @@ export function ExecutionPage() {
 
   const toggleDeviceUdid = (udid: string) => {
     setSelectedDeviceUdids((prev) => (prev.includes(udid) ? prev.filter((x) => x !== udid) : [...prev, udid]))
+    // Stale Verify results must not gate a different device selection.
+    setSmokeResult((prev: any) => (prev?.device_udid && prev.device_udid !== udid ? null : prev))
   }
 
   const selectAllConnectedDevices = () => {
@@ -301,7 +342,13 @@ export function ExecutionPage() {
       })
       setAppPackage(cfg.app_package || '')
       setAppActivity(cfg.app_activity || '')
-      setBundleId(cfg.bundle_id || '')
+      // Never display Android package reuse as the iOS Bundle ID.
+      const rawBundle = cfg.bundle_id || ''
+      const androidPkg = cfg.app_package || project?.app_package || ''
+      const collision =
+        Boolean((cfg as { android_package_collision?: boolean }).android_package_collision) ||
+        (plat === 'ios' && Boolean(rawBundle) && Boolean(androidPkg) && rawBundle === androidPkg)
+      setBundleId(plat === 'ios' && collision ? '' : rawBundle)
       setAppConfigSources(cfg.sources || {})
       if (cfg.appium_url) setAppiumUrl(cfg.appium_url)
       // iOS: preferred UDID is only a hint — prefer live connected inventory in refreshConnectivity.
@@ -321,32 +368,57 @@ export function ExecutionPage() {
     opts?: { silent?: boolean; force?: boolean; appiumUrl?: string | null; deviceUdid?: string | null },
   ) => {
     if (!opts?.silent && !connectivity) setConnectivityState('loading')
+    // Cancel any in-flight probe so Rapid Retry / polling never surfaces raw AbortError noise.
+    if (connectivityAbortRef.current) {
+      try {
+        connectivityAbortRef.current.abort('superseded')
+      } catch {
+        connectivityAbortRef.current.abort()
+      }
+    }
+    const controller = new AbortController()
+    connectivityAbortRef.current = controller
     try {
       const snap = await api.deviceConnectivity({
         platform: plat,
         appium_url: opts?.appiumUrl || appiumUrl,
         app_package: plat === 'android' ? (pkgOverride ?? appPackage) || undefined : undefined,
         force: opts?.force,
+        signal: controller.signal,
+        timeoutMs: 25_000,
       })
+      if (controller.signal.aborted) return null
       setConnectivity(snap)
       setConnectivityState('ready')
+      connectivityReadyRef.current = true
       setConnectivityError(null)
       setLastCheckedAt(String((snap as any)?.checked_at || new Date().toISOString()))
-      const unifiedDevices = Array.isArray((snap as any)?.devices) ? (snap as any).devices : []
+      const unifiedDevices = (Array.isArray((snap as any)?.devices) ? (snap as any).devices : []).filter((d: any) =>
+        deviceMatchesPlatform(d, plat),
+      )
       setDevices(unifiedDevices)
-      // Preserve explicit user device selection across transient USB drops — never silently switch devices
+      // Preserve same-platform selection across transient USB drops — never keep cross-platform UDIDs
       setSelectedDeviceUdids((prev) => {
+        const platformPrev = prev.filter((udid) =>
+          plat === 'android' ? !looksLikeIosUdid(udid) : looksLikeIosUdid(udid) || unifiedDevices.some((d: any) => d.udid === udid),
+        )
         const connected = unifiedDevices.filter((d: any) => d.status === 'connected')
-        // If the previous selection is still connected, keep it; otherwise prefer any connected iPhone.
-        if (prev.length > 0) {
-          const stillConnected = prev.filter((udid) => connected.some((d: any) => d.udid === udid))
+        if (platformPrev.length > 0) {
+          const stillPresent = platformPrev.filter((udid) => unifiedDevices.some((d: any) => d.udid === udid))
+          const stillConnected = stillPresent.filter((udid) => connected.some((d: any) => d.udid === udid))
           if (stillConnected.length > 0) return stillConnected
+          // Transient USB drop: keep same-platform selection if still listed (offline/unauthorized)
+          if (stillPresent.length > 0) return stillPresent
           if (plat === 'ios' && connected.length > 0) return [connected[0].udid]
-          return prev
+          // Never retain a UDID that is not in the current platform inventory (e.g. iPhone on Android)
+          return []
         }
+        // Prefer app-confirmed devices, but never leave selection empty when exactly one
+        // physical device is connected (app_installed may be Unknown right after a run).
         const preferred =
           connected.find((d: any) => !String(d.udid).startsWith('emulator-') && d.app_installed === true) ||
           connected.find((d: any) => d.app_installed === true) ||
+          connected.find((d: any) => !String(d.udid).startsWith('emulator-')) ||
           connected[0]
         const hintUdid = plat === 'ios' ? opts?.deviceUdid : undefined
         const hintedConnected = hintUdid
@@ -379,9 +451,35 @@ export function ExecutionPage() {
       return snap
     } catch (e: unknown) {
       const msg = String((e as Error)?.message || e || 'Connectivity probe failed')
+      const status = Number((e as { status?: number })?.status || 0)
+      const superseded =
+        status === 499 ||
+        /Request superseded|Request cancelled|signal is aborted|aborted without reason/i.test(msg)
+      // Silent background polls / superseded probes must not wipe a known-good Ready snapshot.
+      if (opts?.silent || superseded) {
+        if (!connectivityReadyRef.current) {
+          // Still loading first probe — only show a clear timeout, never raw abort text.
+          if (!superseded) {
+            setConnectivityState('error')
+            setConnectivityError(
+              /timed out/i.test(msg)
+                ? msg
+                : 'Connectivity check did not complete. Click Retry Probe.',
+            )
+          }
+        }
+        return null
+      }
       setConnectivityState('error')
-      setConnectivityError(msg)
+      connectivityReadyRef.current = false
+      setConnectivityError(
+        /signal is aborted|aborted without reason/i.test(msg)
+          ? 'Connectivity check was interrupted. Click Retry Probe — Appium/ADB may still be healthy.'
+          : msg,
+      )
       return null
+    } finally {
+      if (connectivityAbortRef.current === controller) connectivityAbortRef.current = null
     }
   }
 
@@ -494,16 +592,61 @@ export function ExecutionPage() {
     }
   }
 
+  const refreshActiveRuns = async () => {
+    try {
+      const res = await api.activeExecutions(true)
+      const items = Array.isArray(res?.items) ? res.items : []
+      setActiveRuns(items)
+      return items
+    } catch {
+      return null
+    }
+  }
+
   const hydrateActiveRun = async () => {
     try {
-      const rows = await api.executions()
-      const active = (rows || []).find((r: any) => isActiveRunStatus(r?.status))
-      if (!active?.run_id) return
-      setRun(active)
-      const d = await api.execution(active.run_id)
-      applyExecutionDetail(d, setDetail, setRun, setLogs)
+      const items = (await refreshActiveRuns()) || []
+      // Prefer a run matching the current platform/project when focusing the detail pane.
+      const preferred =
+        items.find((r: any) => r?.project_id === project?.id && String(r?.platform || '').toLowerCase() === platform) ||
+        items.find((r: any) => r?.project_id === project?.id) ||
+        items[0]
+      if (!preferred?.run_id) return
+      if (!run?.run_id || isActiveRunStatus(preferred.status)) {
+        setRun(preferred)
+        const d = await api.execution(preferred.run_id)
+        applyExecutionDetail(d, setDetail, setRun, setLogs)
+        if (preferred.batch_id) setActiveBatchId(String(preferred.batch_id))
+      }
     } catch {
       /* ignore */
+    }
+  }
+
+  const formatElapsed = (seconds?: number | null) => {
+    const s = Math.max(0, Math.floor(Number(seconds) || 0))
+    const m = Math.floor(s / 60)
+    const rem = s % 60
+    return m > 0 ? `${m}m ${rem}s` : `${rem}s`
+  }
+
+  const stopActiveRun = async (targetRunId: string) => {
+    if (!targetRunId || cancellingRunId) return
+    setCancellingRunId(targetRunId)
+    try {
+      const execution = await api.cancelExecution(targetRunId)
+      if (runId === targetRunId) {
+        setRun(execution)
+        setDetail((prev: any) =>
+          prev ? { ...prev, execution } : { execution, results: prev?.results || [], progress: prev?.progress || {} },
+        )
+      }
+      setMessage(`Stop requested for ${targetRunId}.`)
+      await refreshActiveRuns()
+    } catch (e: unknown) {
+      setError(String((e as Error).message || e))
+    } finally {
+      setCancellingRunId(null)
     }
   }
 
@@ -560,16 +703,30 @@ export function ExecutionPage() {
     setExecPlan(null)
     setPreflightByDevice(null)
     setSelectedDeviceUdids([])
-    setBatchRuns([])
-    setRun(null)
-    setDetail(null)
-    setLogs([])
+    setDevices([])
+    setConnectivity(null)
+    setConnectivityState('loading')
+    setConnectivityError(null)
+    connectivityReadyRef.current = false
+    if (connectivityAbortRef.current) {
+      try {
+        connectivityAbortRef.current.abort('cancelled')
+      } catch {
+        connectivityAbortRef.current.abort()
+      }
+      connectivityAbortRef.current = null
+    }
+    // Do NOT clear activeRuns / focused run on platform switch — parallel workers keep running.
+    // Only reset form selection + connectivity for the new platform target.
+    setBatchRuns((prev) => prev.filter((br) => isActiveRunStatus(br.status)))
     setError(null)
     setAppPath('')
     setAppPackage('')
     setAppActivity('')
     setBundleId('')
     setAppConfigSources({})
+    // Reset Appium URL to platform default until loadAppConfig resolves (avoid iOS Tailscale URL on Android).
+    setAppiumUrl(platform === 'android' ? DEFAULT_ANDROID_APPIUM_URL : '')
 
     let cancelled = false
     const bootstrap = async () => {
@@ -577,38 +734,54 @@ export function ExecutionPage() {
       const cfgPromise = loadAppConfig(platform)
       cfgPromise.then((cfg) => {
         if (!cancelled) {
+          // Always apply platform-resolved Appium URL (Android local vs iOS remote).
+          if (cfg?.appium_url) setAppiumUrl(cfg.appium_url)
+          else if (platform === 'android') setAppiumUrl(DEFAULT_ANDROID_APPIUM_URL)
           refreshDevices(platform, cfg?.app_package || undefined, {
-            appiumUrl: cfg?.appium_url,
-            deviceUdid: cfg?.device_udid,
+            appiumUrl: cfg?.appium_url || (platform === 'android' ? DEFAULT_ANDROID_APPIUM_URL : undefined),
+            deviceUdid: platform === 'ios' ? cfg?.device_udid : undefined,
           }).catch((e) =>
             setError(String(e.message || e)),
           )
         }
       })
 
-      api
-        .testCases({ page: 1, page_size: 500 })
-        .then((tcResp) => {
-          if (!cancelled) setAvailableCases(tcResp?.items || [])
-        })
-        .catch((e) => {
-          if (!cancelled) {
-            setAvailableCases([])
-            setError(`Failed to load test cases: ${String((e as Error)?.message || e)}`)
+      // Catalog load is retryable and independent per source. Never wipe a previously good
+      // list on timeout/contention (common right after a device run). Empty catalog ⇒ Start disabled.
+      const loadWithRetry = async <T,>(
+        label: string,
+        loader: () => Promise<T>,
+        apply: (value: T) => void,
+      ) => {
+        let lastErr: unknown = null
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (cancelled) return
+          try {
+            const value = await loader()
+            if (!cancelled) {
+              apply(value)
+              setError((prev) =>
+                prev && new RegExp(`Failed to load ${label}`, 'i').test(prev) ? null : prev,
+              )
+            }
+            return
+          } catch (e) {
+            lastErr = e
+            await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)))
           }
-        })
-
-      api
-        .scripts({ platform })
-        .then((scriptRows) => {
-          if (!cancelled) setAvailableScripts(scriptRows || [])
-        })
-        .catch((e) => {
-          if (!cancelled) {
-            setAvailableScripts([])
-            setError(`Failed to load scripts: ${String((e as Error)?.message || e)}`)
-          }
-        })
+        }
+        if (!cancelled && lastErr) {
+          setError(
+            `Failed to load ${label} (kept previous list if any): ${String((lastErr as Error)?.message || lastErr)}`,
+          )
+        }
+      }
+      void loadWithRetry('test cases', () => api.testCases({ page: 1, page_size: 500 }), (tcResp) =>
+        setAvailableCases(tcResp?.items || []),
+      )
+      void loadWithRetry('scripts', () => api.scripts({ platform }), (scriptRows) =>
+        setAvailableScripts(scriptRows || []),
+      )
 
       Promise.all([
         api.apps().catch(() => ({ items: [] })),
@@ -634,15 +807,72 @@ export function ExecutionPage() {
     }
   }, [project?.id, platform])
 
-  // Lightweight background connectivity polling (12s) — auto-detects USB attach/detach & Appium restarts
+  // Lightweight background connectivity polling — paused while focused run is active.
+  // Interval > probe timeout so polls do not stack AbortControllers under slow ADB.
   useEffect(() => {
     if (!project?.id || isRunActive) return
     const timer = window.setInterval(() => {
       if (document.visibilityState !== 'visible') return
       refreshConnectivity(platform, appPackage || undefined, { silent: true })
-    }, 12000)
+    }, 20000)
     return () => window.clearInterval(timer)
   }, [project?.id, platform, appPackage, appiumUrl, isRunActive])
+
+  // After a focused run finishes: refresh connectivity (re-select device) AND reload
+  // scripts/cases. Post-run SQLite contention often times out the catalog GETs; wiping
+  // them left Start disabled with "0 execution-eligible cases".
+  const prevRunActiveRef = useRef(false)
+  useEffect(() => {
+    const wasActive = prevRunActiveRef.current
+    prevRunActiveRef.current = isRunActive
+    if (!wasActive || isRunActive || !project?.id) return
+    void refreshConnectivity(platform, appPackage || undefined, { silent: true })
+    const reloadCatalog = async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const [tcResp, scriptRows] = await Promise.all([
+            api.testCases({ page: 1, page_size: 500 }),
+            api.scripts({ platform }),
+          ])
+          setAvailableCases(tcResp?.items || [])
+          setAvailableScripts(scriptRows || [])
+          setError((prev) =>
+            prev && /Failed to load (test cases|scripts)/i.test(prev) ? null : prev,
+          )
+          return
+        } catch {
+          await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)))
+        }
+      }
+    }
+    void reloadCatalog()
+  }, [isRunActive, project?.id, platform, appPackage])
+
+  // Lightweight active-runs snapshot (4s) — independent of selected platform/project form state
+  useEffect(() => {
+    if (!project?.id) return
+    let cancelled = false
+    const tick = () => {
+      if (document.visibilityState !== 'visible') return
+      refreshActiveRuns().then((items) => {
+        if (cancelled || !items) return
+        setBatchRuns((prev) => {
+          if (!prev.length) return prev
+          const byId = new Map(items.map((r: any) => [r.run_id, r]))
+          return prev.map((br) => {
+            const live = byId.get(br.run_id)
+            return live ? { ...br, status: live.status, device_udid: live.device_udid ?? br.device_udid } : br
+          })
+        })
+      })
+    }
+    tick()
+    const timer = window.setInterval(tick, 4000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [project?.id])
 
   // Stream live execution logs via WebSocket + 2s polling
   useEffect(() => {
@@ -715,21 +945,60 @@ export function ExecutionPage() {
     }
   }
 
-  // Unified single execution flow: auto-generates missing/stale scripts + automatic preflight + multi-device dispatch
+  // Unified execution flow: auto-generates missing/stale scripts + automatic preflight + multi-device dispatch.
+  // Other-platform / other-device runs may already be active — only block when selected UDIDs are busy.
   const startUnified = async () => {
-    if (isRunActive || starting) return
+    if (starting) return
+    // Recover empty selection when exactly one connected device is available (common after a
+    // completed run: selection cleared while connectivity polling was paused).
+    let effectiveUdids = selectedDeviceUdids
+    if (effectiveUdids.length === 0) {
+      const connected = platformDevices.filter((d) => d.status === 'connected')
+      const auto =
+        connected.find((d) => (platform === 'android' ? !looksLikeIosUdid(d.udid) : true)) ||
+        connected[0]
+      if (auto?.udid) {
+        effectiveUdids = [auto.udid]
+        setSelectedDeviceUdids(effectiveUdids)
+      }
+    }
+    const busySelected = effectiveUdids.filter((udid) =>
+      activeRuns.some(
+        (r) =>
+          String(r.device_udid || '') === udid &&
+          isActiveRunStatus(r.status) &&
+          String(r.platform || '').toLowerCase() === platform,
+      ),
+    )
+    if (busySelected.length) {
+      setError(
+        `Selected device(s) already have an active run: ${busySelected.join(', ')}. Stop that run or choose another device.`,
+      )
+      return
+    }
     setStarting(true)
     setMessage(null)
     setError(null)
     try {
+      const platformUdids = effectiveUdids.filter((udid) =>
+        platform === 'android' ? !looksLikeIosUdid(udid) : true,
+      )
+      if (platform === 'android' && platformUdids.length === 0) {
+        setError(
+          effectiveUdids.some(looksLikeIosUdid)
+            ? 'Selected device is an iPhone UDID. Switch stayed on Android — select the connected Android serial (e.g. from ADB) before Start Execution.'
+            : 'Select at least one connected Android device before starting execution.',
+        )
+        return
+      }
       const reqBase = {
         platform,
         case_ids: selectedCaseIds.length ? selectedCaseIds : undefined,
         module: !selectedCaseIds.length && selectedModule ? selectedModule : undefined,
         run_all: selectedCaseIds.length === 0 && !selectedModule,
-        device_udid: selectedDeviceUdids.length === 1 ? selectedDeviceUdids[0] : undefined,
-        device_udids: selectedDeviceUdids.length > 0 ? selectedDeviceUdids : undefined,
-        appium_url: appiumUrl || undefined,
+        device_udid: platformUdids.length === 1 ? platformUdids[0] : undefined,
+        device_udids: platformUdids.length > 0 ? platformUdids : undefined,
+        appium_url: (platform === 'android' ? appiumUrl || DEFAULT_ANDROID_APPIUM_URL : appiumUrl) || undefined,
         app_package: platform === 'android' ? appPackage || undefined : undefined,
         app_activity: platform === 'android' ? appActivity || undefined : undefined,
         app_build_path: appPath || undefined,
@@ -745,7 +1014,13 @@ export function ExecutionPage() {
       if (preview.app_config) {
         if (!appPackage && preview.app_config.app_package) setAppPackage(preview.app_config.app_package)
         if (!appActivity && preview.app_config.app_activity) setAppActivity(preview.app_config.app_activity)
-        if (!bundleId && preview.app_config.bundle_id) setBundleId(preview.app_config.bundle_id)
+        const previewBundle = preview.app_config.bundle_id || ''
+        const previewAndroid = preview.app_config.app_package || appPackage || project?.app_package || ''
+        const previewCollision =
+          Boolean(preview.app_config.android_package_collision) ||
+          (platform === 'ios' && Boolean(previewBundle) && Boolean(previewAndroid) && previewBundle === previewAndroid)
+        if (!bundleId && previewBundle && !previewCollision) setBundleId(previewBundle)
+        if (platform === 'ios' && previewCollision) setBundleId('')
       }
 
       const plan = preview.plan || {}
@@ -757,8 +1032,21 @@ export function ExecutionPage() {
         return
       }
       if (!preview.preflight_ok) {
+        const failedChecks: string[] = []
+        const byDev = preview.preflight_by_device || {}
+        for (const pf of Object.values(byDev) as any[]) {
+          for (const c of pf?.checks || []) {
+            if (c?.ok === true) continue
+            const rem = c?.remediation ? ` Remediation: ${c.remediation}` : ''
+            failedChecks.push(`${c?.name || 'Check'}: ${c?.detail || 'failed'}${rem}`)
+          }
+        }
+        const detail =
+          failedChecks.length > 0
+            ? failedChecks.slice(0, 3).join(' · ')
+            : preview.message || 'one or more preflight checks failed'
         setError(
-          `Automatic preflight found environment issues (${preview.message}). Review Preflight Results below before starting.`,
+          `Automatic preflight blocked start — ${detail}. Review Preflight Results below.`,
         )
         return
       }
@@ -772,6 +1060,10 @@ export function ExecutionPage() {
       const manualNote = preview.handoff?.excluded_manual_count
         ? `\n• Manual-only excluded: ${preview.handoff.excluded_manual_count}`
         : ''
+      const iosSessionNote =
+        platform === 'ios'
+          ? '\n• XCUITest/WDA session will be verified automatically on start (manual Verify is optional).'
+          : ''
       const ok = window.confirm(
         `Start unified ${platform.toUpperCase()} Appium Python execution?\n` +
           `• Target device(s): ${targets}\n` +
@@ -779,6 +1071,7 @@ export function ExecutionPage() {
           `• Executable scripts: ${plan.executable_count} (${plan.blocked_count || 0} blocked skipped)` +
           autoGenNote +
           manualNote +
+          iosSessionNote +
           `\n• Locators validated automatically during execution.`,
       )
       if (!ok) {
@@ -786,19 +1079,43 @@ export function ExecutionPage() {
         return
       }
 
-      // Step 2: Authorized unified launch (supports simultaneous multi-device runs)
+      // Step 2: Authorized unified launch. For iOS the backend opens a real XCUITest/WDA
+      // session smoke as part of start — no separate manual Verify hard-gate.
+      if (platform === 'ios') {
+        setError(null)
+        setMessage(
+          `Verifying XCUITest/WDA session on ${selectedDeviceUdids[0] || 'selected iPhone'} before execution…`,
+        )
+      }
       setLogs([])
       const started = await api.startUnifiedExecution({ ...reqBase, authorize_device: true })
+      // Clear in-progress verifying banner as soon as the authorize call returns.
+      if (platform === 'ios') setMessage(null)
       if (started.run_id) {
-        const runsList = Array.isArray(started.runs) ? started.runs : [{ run_id: started.run_id, status: started.status }]
+        const runsList = Array.isArray(started.runs)
+          ? started.runs
+          : [{ run_id: started.run_id, status: started.status, platform, batch_id: started.batch_id }]
         setBatchRuns(runsList)
+        if (started.batch_id) setActiveBatchId(String(started.batch_id))
         saveWorkflowContext(project?.id, {
           runId: started.run_id,
           deviceUdid: selectedDeviceUdids[0] || '',
         })
-        setRun({ run_id: started.run_id, status: started.status })
+        setRun({ run_id: started.run_id, status: started.status, batch_id: started.batch_id })
+        // Mark session verified for the selected UDID once authorize start succeeds
+        // (backend already ran XCUITest/WDA smoke for iOS).
+        if (platform === 'ios' && selectedDeviceUdids[0]) {
+          setSmokeResult({
+            ok: true,
+            platform: 'ios',
+            device_udid: selectedDeviceUdids[0],
+            detail: 'XCUITest/WDA session verified automatically on Start Execution.',
+            runs: [{ duration_s: null }],
+          })
+        }
         const d = await api.execution(started.run_id)
         applyExecutionDetail(d, setDetail, setRun, setLogs)
+        await refreshActiveRuns()
         setMessage(
           runsList.length > 1
             ? `Started simultaneous execution across ${runsList.length} devices (Batch ${started.batch_id}).`
@@ -806,7 +1123,25 @@ export function ExecutionPage() {
         )
       }
     } catch (e: unknown) {
-      setError(String((e as Error).message || e))
+      const raw = String((e as Error).message || e)
+      // Never leave a stale "Verifying…" message alongside a red failure.
+      setMessage(null)
+      const isIosSessionFail =
+        platform === 'ios' &&
+        /session preflight|xcuitest|wda|runtime session|smoke|bundle|app validation|not installed/i.test(raw)
+      if (isIosSessionFail && selectedDeviceUdids[0]) {
+        setSmokeResult({
+          ok: false,
+          platform: 'ios',
+          device_udid: selectedDeviceUdids[0],
+          detail: raw,
+          error: raw,
+          runs: [],
+        })
+        setError(`iOS session verification failed: ${raw}`)
+      } else {
+        setError(raw)
+      }
     } finally {
       setStarting(false)
     }
@@ -942,8 +1277,13 @@ export function ExecutionPage() {
       ? Number(unifiedCounts.connected)
       : devices.filter((d) => d.status === 'connected').length
   const totalDeviceCount = unifiedCounts?.total != null ? Number(unifiedCounts.total) : devices.length
+  const selectedConnectedIos = platform === 'ios' && selectedDeviceUdids.some((udid) =>
+    devices.some((d) => d.udid === udid && d.status === 'connected'),
+  )
   const selectedConfiguredIosDevice = platform === 'ios' && Boolean(
-    selectedDeviceUdids[0] && devices.some((d) => d.udid === selectedDeviceUdids[0] && d.status === 'configured'),
+    selectedDeviceUdids[0] &&
+      devices.some((d) => d.udid === selectedDeviceUdids[0] && d.status === 'configured') &&
+      !selectedConnectedIos,
   )
   const iosSessionVerified = platform === 'ios' && Boolean(
     smokeResult?.ok && smokeResult?.platform === 'ios' && smokeResult?.device_udid === selectedDeviceUdids[0],
@@ -952,10 +1292,16 @@ export function ExecutionPage() {
     (connectivity as any)?.execution_mode?.summary || 'Local USB & multi-device execution supported',
   )
 
-  const selectedPrimaryDevice = useMemo(
-    () => devices.find((d) => selectedDeviceUdids.includes(d.udid)) || devices.find((d) => d.status === 'connected') || devices[0] || null,
-    [devices, selectedDeviceUdids],
+  const platformDevices = useMemo(
+    () => devices.filter((d) => deviceMatchesPlatform(d, platform)),
+    [devices, platform],
   )
+  const selectedPrimaryDevice = useMemo(() => {
+    const selected = platformDevices.find((d) => selectedDeviceUdids.includes(d.udid))
+    if (selected) return selected
+    if (connectivityState !== 'ready') return null
+    return platformDevices.find((d) => d.status === 'connected') || null
+  }, [platformDevices, selectedDeviceUdids, connectivityState])
   const selectedDevHealth = (selectedPrimaryDevice as any)?.health || null
   const runtimeHealthState = String(
     isRunActive
@@ -972,36 +1318,41 @@ export function ExecutionPage() {
                 ? 'XCUITest Session Verified'
               : (connectivity as any)?.runtime_health_state || (connectedCount > 0 && appiumOk ? 'Ready' : 'Device Disconnected'),
   )
+  // Android keeps hard device-health gates. iOS session smoke is performed on Start
+  // (not a connectivity-tile hard block) so pending/unknown WDA must not disable Start.
   const mandatoryPreflightBlocked =
+    platform === 'android' &&
     connectivityState === 'ready' &&
     Boolean(connectivity) &&
     ((connectivity as any)?.preflight_ready === false || (selectedDevHealth && selectedDevHealth.ok === false))
 
-  const startDisabledReason = isRunActive
-    ? 'An execution run is currently active.'
-    : starting
-      ? 'Preparing execution and running preflight checks…'
+  // iOS: do NOT hard-gate Start on a prior manual Verify. Backend opens a real
+  // XCUITest/WDA session as part of authorized start and returns the actual error.
+  // Parallel runs: never block Start solely because another device/platform is running.
+  const startDisabledReason = starting
+    ? 'Preparing execution and running preflight checks…'
+    : selectedDevicesBusy.length > 0
+      ? `Selected device(s) already busy: ${selectedDevicesBusy.join(', ')}. Stop that run or pick another device.`
       : connectivityState === 'error'
         ? `Connectivity check failed: ${connectivityError || 'backend unreachable'}`
         : platform === 'android' && connectivityState === 'ready' && !adbOk
           ? 'ADB executable not found on PATH.'
           : connectivityState === 'ready' && !appiumOk
             ? `Appium server is offline at ${appiumUrl}. Start Appium first.`
-            : platform === 'ios' && connectivityState === 'ready' && !selectedDeviceUdids[0]
-              ? 'Select a connected iPhone in the device list, then click Verify Appium Session (XCUITest/WDA).'
-              : platform === 'ios' && connectivityState === 'ready' && !iosSessionVerified
-              ? (
-                  smokeResult && smokeResult.ok === false
-                    ? `iOS session verification failed: ${smokeResult.detail || smokeResult.error || 'XCUITest/WDA smoke probe failed'}. Fix Appium/WDA on the Mac host, then Verify again.`
-                    : 'Select the iPhone checkbox, then click Verify Appium Session to open a real XCUITest/WDA session before Start Execution.'
-                )
-              : connectivityState === 'ready' && connectedCount === 0 && !(platform === 'ios' && iosSessionVerified)
+            : platform === 'ios' && connectivityState === 'ready' && !selectedConnectedIos
+              ? selectedDeviceUdids[0]
+                ? 'Selected iPhone is not connected. Select a connected iPhone in the device list.'
+                : 'Select a connected iPhone in the device list before Start Execution. XCUITest/WDA session verification runs automatically on start.'
+              : connectivityState === 'ready' && connectedCount === 0 && platform !== 'ios'
               ? 'No connected devices detected. Connect a USB device with USB debugging enabled.'
               : mandatoryPreflightBlocked
                 ? String(selectedDevHealth?.detail || connectivityDiagnostics[0] || 'Mandatory runtime health check failed.')
+                : platform === 'ios' && !String(bundleId || '').trim()
+                  ? 'iOS Bundle ID is required. Enter the verified iOS bundle identifier (not the Android package) before Start Execution.'
                 : eligibleCount === 0
                   ? '0 execution-eligible cases. Resolve blocked scripts or generate missing scripts first.'
-                  : selectedDeviceUdids.length === 0
+                  : selectedDeviceUdids.length === 0 &&
+                      platformDevices.filter((d) => d.status === 'connected').length === 0
                     ? 'Select at least one connected device before starting execution.'
                   : null
 
@@ -1011,33 +1362,97 @@ export function ExecutionPage() {
 
   return (
     <div className="space-y-6">
+      {hasPortalActiveRuns && (
+        <SectionCard
+          title={`Active Parallel Runs (${activeRuns.filter((r) => isActiveRunStatus(r?.status)).length})`}
+          subtitle="Independent workers — switching platform, page, or project does not stop these runs. Device-level lock only."
+          actions={
+            activeBatchId ? <ExecutionDownloadActions batchId={activeBatchId} /> : null
+          }
+        >
+          <div className="space-y-2">
+            {activeRuns
+              .filter((r) => isActiveRunStatus(r?.status))
+              .map((r) => (
+                <div
+                  key={r.run_id}
+                  className={cn(
+                    'flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-slate-50/70 px-3 py-2.5 dark:bg-slate-900/40',
+                    r.run_id === runId && 'border-accent/50 ring-1 ring-accent/30',
+                  )}
+                >
+                  <button
+                    type="button"
+                    className="min-w-0 flex-1 text-left"
+                    onClick={() => switchToBatchRun(r.run_id)}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Badge className={statusBadge(r.status)}>{String(r.platform || '').toUpperCase()}</Badge>
+                      <Badge className={statusBadge(r.status)}>{r.status}</Badge>
+                      <span className="truncate text-sm font-semibold">{r.device_name || r.device_udid || 'device'}</span>
+                      <span className="font-mono text-[11px] text-muted">{r.run_id}</span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-muted">
+                      <span>
+                        Progress {r.completed ?? 0}/{r.total ?? 0}
+                        {typeof r.progress_pct === 'number' ? ` (${r.progress_pct}%)` : ''}
+                      </span>
+                      <span>Elapsed {formatElapsed(r.elapsed_s)}</span>
+                      {r.current_case ? <span>Case {r.current_case}</span> : null}
+                      {r.slot_port ? <span>Port {r.slot_port}</span> : null}
+                    </div>
+                  </button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    onClick={() => stopActiveRun(r.run_id)}
+                    disabled={cancellingRunId === r.run_id || Boolean(r.cancel_requested)}
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    {cancellingRunId === r.run_id || r.cancel_requested ? 'Stopping…' : 'Stop'}
+                  </Button>
+                </div>
+              ))}
+          </div>
+        </SectionCard>
+      )}
+
       <PageHeader
         title="Automation Execution"
         subtitle={
           <>
             Unified Appium Python execution for{' '}
-            <span className="font-semibold text-navy-950 dark:text-white">{project?.name}</span> · automatic
-            preflight, simultaneous multi-device runs, in-execution locator validation, live logs, and 10-sheet reports.
+            <span className="font-semibold text-navy-950 dark:text-white">{project?.name}</span> · parallel
+            Android/iOS and multi-device runs with device-level locks, live logs, and per-run + consolidated reports.
           </>
         }
-        badge={runId ? <Badge className={statusBadge(runStatus || 'queued')}>Run: {runStatus || 'queued'}</Badge> : null}
+        badge={
+          hasPortalActiveRuns ? (
+            <Badge className="bg-blue-50 text-blue-800 dark:bg-blue-950/40 dark:text-blue-200">
+              {activeRuns.filter((r) => isActiveRunStatus(r?.status)).length} active run(s)
+            </Badge>
+          ) : runId ? (
+            <Badge className={statusBadge(runStatus || 'queued')}>Run: {runStatus || 'queued'}</Badge>
+          ) : null
+        }
         actions={
           <>
             <ClearModuleDataButton module="automation_execution" />
             <div className="inline-flex rounded-lg border border-border bg-surface p-0.5 text-xs">
               <button
                 type="button"
-                disabled={isRunActive}
                 onClick={() => {
                   setSmokeResult(null)
                   setSelectedDeviceUdids([])
+                  setDevices([])
+                  setConnectivity(null)
+                  setConnectivityState('loading')
+                  setConnectivityError(null)
                   setPreflightByDevice(null)
-                  setRun(null)
-                  setDetail(null)
-                  setLogs([])
-                  setBatchRuns([])
+                  // Keep activeRuns / batchRuns — parallel workers continue while switching platforms.
                   setError(null)
                   setMessage(null)
+                  setAppiumUrl(DEFAULT_ANDROID_APPIUM_URL)
                   setPlatform('android')
                 }}
                 className={cn(
@@ -1049,17 +1464,17 @@ export function ExecutionPage() {
               </button>
               <button
                 type="button"
-                disabled={isRunActive}
                 onClick={() => {
                   setSmokeResult(null)
                   setSelectedDeviceUdids([])
+                  setDevices([])
+                  setConnectivity(null)
+                  setConnectivityState('loading')
+                  setConnectivityError(null)
                   setPreflightByDevice(null)
-                  setRun(null)
-                  setDetail(null)
-                  setLogs([])
-                  setBatchRuns([])
                   setError(null)
                   setMessage(null)
+                  setAppiumUrl('')
                   setPlatform('ios')
                 }}
                 className={cn(
@@ -1171,7 +1586,7 @@ export function ExecutionPage() {
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={isRunActive || reconnectBusy}
+                disabled={ reconnectBusy}
                 onClick={onReconnectAndroidDevice}
                 title="Wait for USB/ADB to recover on the selected device (does not restart adb server)"
               >
@@ -1181,7 +1596,7 @@ export function ExecutionPage() {
             <Button
               size="sm"
               variant="secondary"
-              disabled={isRunActive || preflightRetryBusy}
+              disabled={ preflightRetryBusy}
               onClick={onRetryPreflight}
               title="Run fresh serialized device health & preflight check (preserves selected device, tests & plan)"
             >
@@ -1190,7 +1605,7 @@ export function ExecutionPage() {
             <Button
               size="sm"
               variant="secondary"
-              disabled={isRunActive || smokeBusy || !appiumOk || (platform === 'android' ? connectedCount === 0 : !selectedDeviceUdids[0])}
+              disabled={ smokeBusy || !appiumOk || (platform === 'android' ? connectedCount === 0 : !selectedDeviceUdids[0])}
               onClick={runRuntimeSmokeCheck}
               title="Run a non-destructive real Appium session smoke probe on the selected device"
             >
@@ -1224,7 +1639,13 @@ export function ExecutionPage() {
             <div className="text-[11px] text-muted">{platform === 'ios' ? 'XCUITest / WDA' : 'Screen & ADB Shell'}</div>
             <div className="font-semibold">
               {platform === 'ios'
-                ? (iosSessionVerified ? 'Responsive — session verified' : 'Pending session verification')
+                ? (iosSessionVerified
+                    ? 'Responsive — session verified'
+                    : smokeResult && smokeResult.ok === false
+                      ? 'Session verification failed'
+                      : selectedConnectedIos
+                        ? 'Connected — verifies on Start'
+                        : 'Pending device selection')
                 : selectedDevHealth?.checks?.responsive === false
                 ? 'Unresponsive'
                 : selectedDevHealth?.checks?.screen_locked === true
@@ -1249,7 +1670,7 @@ export function ExecutionPage() {
                   : selectedPrimaryDevice?.app_installed === false
                     ? 'Missing'
                     : platform === 'ios'
-                      ? 'Unknown until Verify'
+                      ? 'Unknown until session start'
                       : 'Unchecked'}
             </div>
             <div className="text-[11px] text-muted font-mono truncate" title={appPackage || bundleId || ''}>
@@ -1263,10 +1684,17 @@ export function ExecutionPage() {
                 ? (smokeResult.ok ? `Verified (${smokeResult.runs?.[0]?.duration_s ?? 0}s)` : 'Failed')
                 : detail?.execution?.error_infra > 0
                   ? `${detail.execution.error_infra} Infra Error(s)`
-                  : (mandatoryPreflightBlocked ? 'Blocked' : 'Ready to Verify')}
+                  : platform === 'ios' && selectedConnectedIos
+                    ? 'Auto on Start'
+                    : (mandatoryPreflightBlocked ? 'Blocked' : 'Ready to Verify')}
             </div>
             <div className="text-[11px] text-muted truncate" title={smokeResult?.detail || selectedDevHealth?.detail || ''}>
-              {smokeResult?.detail || (selectedDevHealth?.ok === false ? selectedDevHealth.detail : 'Click Verify Appium Session')}
+              {smokeResult?.detail ||
+                (selectedDevHealth?.ok === false
+                  ? selectedDevHealth.detail
+                  : platform === 'ios'
+                    ? 'XCUITest/WDA verified automatically on Start Execution'
+                    : 'Click Verify Appium Session')}
             </div>
           </div>
         </div>
@@ -1308,10 +1736,10 @@ export function ExecutionPage() {
           subtitle="Package, launch activity, and connected devices auto-populate per project. Preflight runs automatically when you click Start Execution."
           actions={
             <div className="flex items-center gap-2">
-              <Button size="sm" variant="secondary" onClick={saveAppConfigToProject} disabled={isRunActive}>
+              <Button size="sm" variant="secondary" onClick={saveAppConfigToProject} disabled={false}>
                 Save App Config
               </Button>
-              <Button size="sm" variant="secondary" onClick={() => refreshDevices()} disabled={isRunActive}>
+              <Button size="sm" variant="secondary" onClick={() => refreshDevices()} disabled={false}>
                 <RefreshCw className="h-3.5 w-3.5" />
                 Refresh Devices
               </Button>
@@ -1322,7 +1750,7 @@ export function ExecutionPage() {
             <div className="grid md:grid-cols-2 gap-3">
               <div className="space-y-1">
                 <label className="text-xs font-semibold text-muted">Appium Server URL</label>
-                <Input value={appiumUrl} onChange={(e) => setAppiumUrl(e.target.value)} disabled={isRunActive} />
+                <Input value={appiumUrl} onChange={(e) => setAppiumUrl(e.target.value)} disabled={false} />
               </div>
               <div className="space-y-1">
                 <label className="text-xs font-semibold text-muted">Clean-State Reset Strategy</label>
@@ -1331,7 +1759,7 @@ export function ExecutionPage() {
                   className="h-9 w-full rounded-lg border border-border bg-surface px-3 text-sm disabled:opacity-50"
                   value={resetStrategy}
                   onChange={(e) => setResetStrategy(e.target.value as any)}
-                  disabled={isRunActive}
+                  disabled={false}
                 >
                   <option value="clean_run_start">Clean State at Run Start — Default</option>
                   <option value="clean_per_journey">Clean State per Independent Journey</option>
@@ -1364,7 +1792,7 @@ export function ExecutionPage() {
                       value={appPackage}
                       onChange={(e) => setAppPackage(e.target.value)}
                       placeholder="Auto-populated from project, APK, or device"
-                      disabled={isRunActive}
+                      disabled={false}
                     />
                   </div>
                   <div className="space-y-1">
@@ -1380,7 +1808,7 @@ export function ExecutionPage() {
                       value={appActivity}
                       onChange={(e) => setAppActivity(e.target.value)}
                       placeholder="Auto-resolved from APK, device, or package"
-                      disabled={isRunActive}
+                      disabled={false}
                     />
                   </div>
                 </>
@@ -1397,9 +1825,14 @@ export function ExecutionPage() {
                   <Input
                     value={bundleId}
                     onChange={(e) => setBundleId(e.target.value)}
-                    placeholder="Auto-populated from project config or IPA"
-                    disabled={isRunActive}
+                    placeholder="Verified iOS bundle ID (not Android package)"
+                    disabled={false}
                   />
+                  {project?.app_package && bundleId && bundleId === project.app_package && (
+                    <p className="text-[11px] text-red-700 dark:text-red-300">
+                      This value matches the Android package. iOS requires a separate installed bundle ID.
+                    </p>
+                  )}
                 </div>
               )}
 
@@ -1414,7 +1847,7 @@ export function ExecutionPage() {
                       setAppPath(nextPath)
                       if (nextPath) await loadAppConfig(platform, { buildPath: nextPath })
                     }}
-                    disabled={isRunActive}
+                    disabled={false}
                   >
                     <option value="">Use already installed app</option>
                     {apps.map((a) => (
@@ -1460,7 +1893,7 @@ export function ExecutionPage() {
                   <Button
                     size="sm"
                     variant="secondary"
-                    disabled={isRunActive || filteredCatalog.length === 0}
+                    disabled={ filteredCatalog.length === 0}
                     onClick={selectAllVisibleEligible}
                   >
                     Select Eligible ({filteredCatalog.filter((i) => i.eligible).length})
@@ -1468,7 +1901,7 @@ export function ExecutionPage() {
                   <Button
                     size="sm"
                     variant="ghost"
-                    disabled={isRunActive || (selectedCaseIds.length === 0 && !selectedModule && !caseSearch)}
+                    disabled={ (selectedCaseIds.length === 0 && !selectedModule && !caseSearch)}
                     onClick={clearSelection}
                   >
                     Clear Selection
@@ -1484,7 +1917,7 @@ export function ExecutionPage() {
                     placeholder="Search Case ID, title, or module…"
                     value={caseSearch}
                     onChange={(e) => setCaseSearch(e.target.value)}
-                    disabled={isRunActive}
+                    disabled={false}
                   />
                 </div>
                 <select
@@ -1492,7 +1925,7 @@ export function ExecutionPage() {
                   className="h-8 rounded-lg border border-border bg-surface px-2.5 text-xs disabled:opacity-50"
                   value={selectedModule}
                   onChange={(e) => setSelectedModule(e.target.value)}
-                  disabled={isRunActive}
+                  disabled={false}
                 >
                   <option value="">All modules ({modules.length})</option>
                   {modules.map((m) => (
@@ -1513,7 +1946,7 @@ export function ExecutionPage() {
                       {cid}
                       <button
                         type="button"
-                        disabled={isRunActive}
+                        disabled={false}
                         onClick={() => toggleCaseId(cid)}
                         aria-label={`Remove ${cid}`}
                         className="hover:text-fail"
@@ -1544,7 +1977,7 @@ export function ExecutionPage() {
                           <input
                             type="checkbox"
                             checked={checked}
-                            disabled={isRunActive || !item.eligible}
+                            disabled={ !item.eligible}
                             onChange={() => toggleCaseId(item.case_id)}
                           />
                           {item.sequence_index != null && (
@@ -1596,7 +2029,7 @@ export function ExecutionPage() {
 
             {/* Unified Execution Actions */}
             <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-border/70">
-              <Button variant="secondary" onClick={previewExecutionPlan} disabled={isRunActive || planBusy}>
+              <Button variant="secondary" onClick={previewExecutionPlan} disabled={ planBusy}>
                 <ShieldCheck className="h-4 w-4" />
                 {planBusy ? 'Building Plan…' : 'Preview Execution Plan'}
               </Button>
@@ -1607,15 +2040,15 @@ export function ExecutionPage() {
                 title={startDisabledReason || 'Run automatic preflight and start execution'}
               >
                 <Play className="h-4 w-4" />
-                {isRunActive
-                  ? 'Execution Running…'
-                  : starting
-                    ? 'Preparing & Running Preflight…'
-                    : selectedDeviceUdids.length > 1
-                      ? `Start Execution (${selectedDeviceUdids.length} Devices)`
+                {starting
+                  ? 'Preparing & Running Preflight…'
+                  : selectedDeviceUdids.length > 1
+                    ? `Start Execution (${selectedDeviceUdids.length} Devices)`
+                    : hasPortalActiveRuns
+                      ? 'Start Another Run'
                       : 'Start Execution'}
               </Button>
-              {startDisabledReason && !isRunActive && !starting && (
+              {startDisabledReason && !starting && (
                 <span className="text-[11px] text-blocked">{startDisabledReason}</span>
               )}
               {runId && !isRunActive && (
@@ -1631,7 +2064,7 @@ export function ExecutionPage() {
                   disabled={!isRunActive || cancelling || run?.status === 'cancelling' || Boolean(run?.cancel_requested)}
                 >
                   <Square className="h-3.5 w-3.5" />
-                  {cancelling || run?.status === 'cancelling' || Boolean(run?.cancel_requested) ? 'Stopping…' : 'Stop Run'}
+                  {cancelling || run?.status === 'cancelling' || Boolean(run?.cancel_requested) ? 'Stopping…' : 'Stop Focused Run'}
                 </Button>
               )}
               {detail?.execution?.report_excel && (
@@ -1654,6 +2087,10 @@ export function ExecutionPage() {
                   HTML Report
                 </a>
               )}
+              <ExecutionDownloadActions
+                runId={runId || detail?.execution?.run_id}
+                batchId={activeBatchId || detail?.execution?.batch_id}
+              />
             </div>
           </div>
         </SectionCard>
@@ -1663,14 +2100,14 @@ export function ExecutionPage() {
           className="xl:col-span-4"
           title={`${platform === 'ios' ? 'Connected iOS Devices' : 'Detected Android Devices'} (${devices.length})`}
           subtitle={platform === 'ios'
-            ? 'Portal-wide Mac Appium host. Select any connected iPhone for this run — XCUITest/WDA session verifies the device.'
+            ? 'Portal-wide Mac Appium host. Select any connected iPhone — XCUITest/WDA session verification runs automatically on Start Execution (manual Verify is optional).'
             : 'Select one or multiple connected Android devices for simultaneous execution'}
           actions={
             devices.length > 0 && (
               <div className="flex items-center gap-1.5 text-[11px]">
                 <button
                   type="button"
-                  disabled={isRunActive}
+                  disabled={false}
                   onClick={selectAllConnectedDevices}
                   className="font-semibold text-accent hover:underline"
                 >
@@ -1679,7 +2116,7 @@ export function ExecutionPage() {
                 {selectedDeviceUdids.length > 0 && (
                   <button
                     type="button"
-                    disabled={isRunActive}
+                    disabled={false}
                     onClick={() => setSelectedDeviceUdids([])}
                     className="text-muted hover:text-navy-950"
                   >
@@ -1706,7 +2143,7 @@ export function ExecutionPage() {
                   <button
                     key={d.udid}
                     type="button"
-                    disabled={isRunActive}
+                    disabled={false}
                     onClick={() => toggleDeviceUdid(d.udid)}
                     className={cn(
                       'w-full rounded-xl border p-3.5 text-left transition space-y-1.5',
@@ -1889,6 +2326,17 @@ export function ExecutionPage() {
           </div>
         </SectionCard>
       )}
+
+      <MultiDeviceExecutionPanel
+        batchId={activeBatchId || detail?.execution?.batch_id || null}
+        runId={runId || detail?.execution?.run_id || null}
+        activeRuns={activeRuns}
+        onFocusRun={(id) => switchToBatchRun(id)}
+        onOpenCaseArtifacts={(rid, cid) => {
+          if (rid !== runId) switchToBatchRun(rid)
+          openFailLogs(cid)
+        }}
+      />
 
       {/* Live Progress & Case Results */}
       <div className="grid lg:grid-cols-2 gap-4">

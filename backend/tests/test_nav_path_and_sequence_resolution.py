@@ -249,3 +249,54 @@ def test_generic_unactionable_nav_clarifications_not_generated_and_dismissed(db)
     hist = json.loads(legacy_q.history_json)
     assert len(hist) == 2 and hist[-1]["action"] == "auto_dismissed"
     assert db.get(NavFlow, f_meta.id) is not None
+
+
+def test_required_navigation_waypoints_force_detour_and_support_back_action(db):
+    p = Project(name="Nav Required Waypoint Probe", slug="nav-required-waypoint-probe")
+    db.add(p)
+    db.flush()
+    start = Screen(project_id=p.id, screen_code="ON_06A", name="ON_06A Splash", figma_node_id="201:1")
+    privacy = Screen(project_id=p.id, screen_code="ON_02G", name="ON_02G Privacy Policy", figma_node_id="201:2")
+    returned = Screen(project_id=p.id, screen_code="ON_06E", name="ON_06E Onboarding", figma_node_id="201:3")
+    target = Screen(project_id=p.id, screen_code="ON_02C", name="ON_02C Sign Up with Email", figma_node_id="201:4")
+    db.add_all([start, privacy, returned, target])
+    db.flush()
+    db.add_all([
+        NavFlow(project_id=p.id, flow_key="probe.start", from_screen_id=start.id, to_screen_id=start.id,
+                steps_json=json.dumps({"kind": "flow_starting_point"})),
+        NavFlow(project_id=p.id, flow_key="probe.shortcut", from_screen_id=start.id, to_screen_id=target.id,
+                steps_json=json.dumps({"kind": "resolved_edge", "evidence": "approved_dfd",
+                                       "trigger": {"type": "AFTER_TIMEOUT"}, "dfd_action": "auto"})),
+        NavFlow(project_id=p.id, flow_key="probe.to_privacy", from_screen_id=start.id, to_screen_id=privacy.id,
+                steps_json=json.dumps({"kind": "resolved_edge", "evidence": "approved_dfd",
+                                       "trigger": {"type": "AFTER_TIMEOUT"}, "dfd_action": "auto"})),
+        NavFlow(project_id=p.id, flow_key="probe.back", from_screen_id=privacy.id, to_screen_id=returned.id,
+                steps_json=json.dumps({"kind": "resolved_edge", "evidence": "qa_clarification",
+                                       "resolution_source": "Manual QA Approval",
+                                       "trigger": {"type": "DFD_ACTION", "label": "Back"}, "dfd_action": "back"})),
+        NavFlow(project_id=p.id, flow_key="probe.continue", from_screen_id=returned.id, to_screen_id=target.id,
+                steps_json=json.dumps({"kind": "resolved_edge", "evidence": "approved_dfd",
+                                       "trigger": {"type": "SWIPE", "direction": "left"}, "dfd_action": "swipe"})),
+    ])
+    tc = TestCase(
+        project_id=p.id,
+        case_id="AUTO-UI-WAYPOINT-PROBE",
+        screen_id=target.id,
+        title="Confirmed Privacy Policy return flow",
+        test_type="Functional",
+        approval_status="draft",
+        test_data=json.dumps({"metadata": {"required_navigation_screen_ids": [privacy.id, returned.id]}}),
+        steps="",
+    )
+    db.add(tc)
+    db.flush()
+
+    ctx = build_nav_path_context(db, p.id, platform="android")
+    first = validate_case(ctx, tc)
+    assert first["path_screen_ids"] == [start.id, privacy.id, returned.id, target.id]
+    assert [step["kind"] for step in first["expected_path_steps"]].count("back") == 1
+    nav_lines = [step["text"] for step in first["expected_path_steps"]]
+    tc.steps = "Navigation:\n" + "\n".join(f"{i}. {line}" for i, line in enumerate(nav_lines, 1))
+    final = validate_case(ctx, tc)
+    assert final["status"] == "complete"
+    assert "press Back" in next(step["text"] for step in final["expected_path_steps"] if step["kind"] == "back")

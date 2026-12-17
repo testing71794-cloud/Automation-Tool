@@ -1,3 +1,113 @@
+## Current Project 7 handoff — 2026-12-17 (supersedes older Project 7 notes below)
+
+- Current state: 151 active + 70 historical = 221 cases; 134 Android and 126 iOS scripts. Eleven new Draft cases are present; do not auto-approve. Windows-to-Mac plan: `docs/MAC_MIGRATION_CHECKLIST.md`.
+- Latest 235-reference coverage: 28 Fully Covered, 138 Partially Covered, 62 Possible Overlap, 7 Missing, 0 Out of Scope. Full case-wise mapping: `data/backups/coverage_gap_mapping_project_7_20261217T075812Z.csv` and companion JSON.
+- Remaining evidence gaps: E2E-007 rapid swipes (no approved outcome), E2E-014 relaunch during onboarding, E2E-130 reused reset link, E2E-131 expiry behavior, E2E-175 authenticated relaunch (QA-1815 unresolved), E2E-200 Home feature transitions, E2E-201 bottom-tab transitions. Do not block supported edge cases for missing locators; do not invent outcomes.
+- Open portal clarifications: QA-1927 (controlled provider authorization-failure fixture), QA-1929 (separate post-input privacy/persistence route). Neither blocks AUTO-UI-0357 or independent supported scenarios.
+- Physical execution is not requested. Targeted offline regressions passed (57); DB integrity is clean. One preserved AUTO-UI-0100 Android script has a file/registry hash discrepancy and needs review before regeneration.
+## Pending — Project 7 evidence-backed cases — 2026-12-17
+
+- Review and approve Draft cases `AUTO-UI-0406`–`AUTO-UI-0412`. The generated scripts for `0406` Android and `0407` iOS are offline-valid but not eligible for execution until case approval.
+- Answer QA-1927 with a reproducible provider authorization-failure test fixture/trigger. Then update and validate `AUTO-UI-0410`; do not substitute a network failure.
+- Reconcile pre-existing `AUTO-UI-0357`: its title maps to the confirmed Privacy Policy → Back → email-sign-up path, but persisted steps/expected result still include an unrelated registration submission and CR01A result. The case was not duplicated or edited in this batch. Regenerate its platform scripts after correction.
+- Perform physical Android/iOS validation only after approval and when the corresponding device/WDA is available. No runtime result was claimed.
+
+## Pending — Physical Mac cutover validation — 2026-12-16
+
+- Migration prep shipped (host detection, local iOS inventory, Start_Portal.sh, checklist). After copying `data/` to the dedicated Mac: run `docs/MAC_MIGRATION_CHECKLIST.md` sections C–D with physical Android + iOS USB devices; capture `run_id`s; WDA Apple team signing still required for iOS smoke.
+- Do not claim Runtime Verified from prep alone.
+
+## Completed — Project 7 coverage and generation continuation — 2026-12-17
+
+- 133 active portal cases and 133 exported cases were compared with 235 reference cases. Coverage statuses: 14 full, 94 partial, 58 possible overlap, 69 missing. 92 rows carry a reference workbook QA-review flag; portal open QA count is 0.
+- Offline universal-generation preview produced no new candidate or clarification. Evidence-derived candidates were duplicates/already covered or lacked an approved, specific behavior. No case, script, approval, or execution-history data was changed.
+- AUTO-UI-0347 is approved and valid for Android+iOS; both current scripts passed offline syntax/hash/staleness checks and remain scoped to ON_02C. No physical device run was requested or performed.
+- Remaining product decision: approve requirement evidence/expected outcomes for reference cases classified Missing or Possible Overlap before creating cases. See matching artifacts and details in `docs/CHECKPOINT.md` and `docs/HANDOVER.md`.
+
+## Pending — AUTO-UI-0095 Terms Automation ID in APK — 2026-12-16
+
+- Re-confirmed live after ON_06E hyperlink batch (`on06e_live_probe_20261216T142407Z`): `onboarding_link_terms` still absent (ID+ACCESSIBILITY_ID=0); privacy ID present. Android readiness **PENDING_DEVELOPER_ID**. App team must ship clickable Terms with exact ID; then re-verify + regen 0095. No invented XPath/text fallbacks.
+- **Done this batch:** `AUTO-UI-0025`/`0357` Android 3× pass + Runtime Verified; spot `0086`/`0084` pass. iOS Mac Appium/SSH timed out — retry when Tailscale/WDA available.
+
+## Pending — Project 7 remaining after user fixtures — 2026-12-16
+
+- Only remaining product ask: **`FIXTURE_CONTROLLED_BACKEND_FAILURE`** for Android Blocked **14** / iOS Blocked **12**: `0066–0068`, `0072–0074`, `0370–0375`, `0400`, `0402`. Need an approved way to force controlled signup/login failure (test flag, mock account, or backend hook) — not network interruption.
+- Unregistered email + login credentials applied locally. ON_02G (`0025`) Ready via hyperlink-open verification (no destination IDs). Manual Only remain: `0354`, `0377`, `0356`.
+- iOS WDA/Mac signing still on hold separately. `AUTO-UI-0095` blocked on APK Terms ID (above).
+
+## Pending — Project 7 remaining blocked after sheet audit — 2026-12-16
+
+- Superseded by blocked-21 section above (`0095` already Ready; manuals separated; fixtures still required).
+
+## Pending — after parallel suite execution — 2026-12-16
+
+- Parallel architecture shipped (device-level locks, active runs API/UI, port/`derivedDataPath` isolation, consolidated batch reports). Restart backend + Vite to load.
+- Optional live proof: simultaneous Android+iOS or two Android UDIDs when hardware allows. Offline dual-start API evidence already in `test_parallel_suite_execution.py`.
+- iOS WDA / iPhone X / Mac signing remains on hold (below) — not required for parallel architecture.
+
+## Pending — Mac WDA / Appium UDID for portal iOS runs — 2026-12-16
+
+- Portal preflight false-positive + actionable banner fixes shipped; refresh Vite/backend to load them.
+- Connected **iPhone X** UDID `1ec84fbd1b24c8ff03b16aeb2026f68ed6772cbe` — portal preview OK for `AUTO-UI-0083/0081/0084` with bundle `com.sprocket.panoramas` (product ID; enter in Execution Bundle ID field).
+- **Genuine Mac blockers (no portal bypass / no run_id yet):** (1) WDA activity log — *Signing for WebDriverAgentRunner requires a development team*; (2) iPhone X UDID absent from `xcodebuild -showdestinations` for WebDriverAgentRunner (xctrace online ≠ WDA destination); (3) confirm Sprocket IPA install via successful session/`activate_app` once WDA works (`devicectl` app listing remains inconclusive).
+- After WDA team + destination recognition: Start 3+ cases and capture `run_id`. Android path OK (`run-7177094bc530`). Project 7 blocked-case fixture audit remains paused separately.
+
+## Pending — after Android connectivity + 4-case pass — 2026-12-16
+
+- Connectivity / cross-platform device selection fix shipped; live Android run `run-7177094bc530` **4/4 passed**.
+- Refresh Execution page (Vite) so UI picks up platform-clear + 12s connectivity abort.
+- iOS Mac/WDA blockers supersede the older “0 apps hard block” note — see section above.
+
+## Pending — iOS bundle install + WDA signing — 2026-12-16
+
+- Superseded by Mac WDA / Appium UDID pending above (portal empty-listing false positive fixed; Bundle ID path clear).
+
+## Pending — iOS Start Execution after gate fix — 2026-12-16
+
+- UI/backend gate fixed: Start no longer requires a prior manual Verify when a connected iPhone is selected.
+- Superseded by bundle-install + WDA signing pending above.
+
+## Pending — Project 7 Android blocked-case audit — 2026-12-16
+
+- User paused work for Cursor continuation. No application code, DB, case, locator, or generated script was changed; no regression suite was run.
+- Read-only baseline: 129 approved of 133 active cases; 132 Android scripts; 105 case-level eligible; 20 case-level blocked; 3 Manual Only; 4 Android Not Applicable; 1 Pending Locators. Two manual-only scripts (`AUTO-UI-0354`, `AUTO-UI-0377`) explain why script-only readiness shows 22 blocked.
+- Remaining: verify the locator classification for ON_06E `Disclaimer` / `AUTO-UI-0095`; determine whether `AUTO-UI-0370/0373` can be compiled from their approved steps without assumptions; verify fixture and QA evidence for the 12 backend-failure and 4 unregistered-email cases; then fix confirmed false blockers and regenerate only affected scripts.
+- Exact case list and provisional evidence are in the top section of `docs/HANDOVER.md` and `docs/CHECKPOINT.md`.
+
+## Android Start Execution repeat — 2026-12-16
+
+- The prior live portal click reached the unified-start API and created `run-96512102adc3`. I reran one existing Android case through the same backend adapter used by that route: `AUTO-UI-0084`, run `run-82a812c93fcc`.
+- Result: 1 case started, 0 passed, 0 failed, 1 infrastructure error. The test body did not run. Fresh `logs/appium.log` shows Appium `POST /session` returned 500 after 97.345 seconds: `am instrument ... AndroidJUnitRunner` never brought up UiAutomator2 on forwarded port 8201 (`ECONNREFUSED`); instrumentation exited 255 and Appium hit the 90-second launch timeout. The automatic retry then received `adb: device 'ZA222RFQ75' not found`.
+- Afterward, ADB showed the phone online again (Android API 36); Appium 2.11.5 `/status` was ready, UiAutomator2 3.5.7 was installed, and `appium driver doctor uiautomator2` reported 0 required fixes. The old `appium_hub.log` is stale; the diagnosis uses current `logs/appium.log` and run artifacts.
+- No source-code changes. The generated test script hash is unchanged; adapter startup refreshed the generated Android `conftest.py` helper. One intended execution record was added (Project 7 count 47 → 48); no case, locator, approval, iOS or history data was edited. No full-suite run.
+- Conclusion: the Start Execution dispatch works; this repeat is blocked before test steps by a UiAutomator2 instrumentation startup failure and a transient ADB device disappearance. The captured logs do not identify the underlying Android process crash, so no code workaround or timeout increase is justified. Device-level UIA2/ADB stability remains the blocker. This follow-up supersedes the earlier no-new-run note below.
+
+## Android execution-start diagnosis — 2026-12-16
+
+- In the current frontend, the execution control is labelled **Start Execution**. Its `startUnified` handler posts a non-authorized plan/preflight request to `/api/execution/unified/start`, requires the browser confirmation, then posts the authorized request. The backend route dispatches `start_unified_execution` → `start_script_adapter_execution` → asynchronous Appium worker.
+- Live request logs show both portal POSTs returned HTTP 200. The latest Project 7 execution is `run-96512102adc3` (`completed`, Android, `ZA222RFQ75`): 5 scripts started, 3 passed, 2 failed, 0 infrastructure errors. `AUTO-UI-0083` and `AUTO-UI-0081` failed after worker start because the transient splash anchor `launch_splash_logo_sense` was not observed before the downstream screen appeared. `AUTO-UI-0084`, `AUTO-UI-0089`, and `AUTO-UI-0087` passed. This is runtime case failure, not a button/ADB/Appium session-init failure.
+- ADB lists `ZA222RFQ75` connected; Appium `/status` returns ready (2.11.5); UiAutomator2 and installed package `com.caglobal.hp.sprocket` pass. A non-launching readiness check for `AUTO-UI-0084` reports 1 executable, 0 blocked, and preflight OK.
+- No code or application records were changed; no new duplicate run was launched. The user asked to preserve cases, locators, navigation, scripts, database history, and iOS behavior. The UI computer-use capture was inconsistent (accessibility state identified Chrome but screenshot showed another app), so no new click was sent. The live portal logs and completed DB execution verify that the authorized button flow did start execution.
+- No source/test changes. No fresh physical execution was run in this diagnostic; the existing completed device run is the runtime evidence. Do not change the two failing navigation assertions under this task's scope.
+
+## Project 7 — execution blocker repair and locator reconciliation — 2026-12-16
+
+- Root cause: many generated scripts were stale (`outdated:case_revised` / `outdated:p7_latest_source_reconciliation`) after approved case/source changes, so readiness rejected otherwise supported cases. The locator workbook importer also failed to restore an exact-match developer mapping after a runtime diagnostic downgraded its provenance. Fixed the generic reconcile/sync behavior and regenerated only stale eligible Android/iOS scripts.
+- Readiness fix: stale scripts whose only remaining semantic issue is a missing required approved ID now remain **Pending Developer ID**; NAV/SEQ, fixture, QA, stale-content and approval gates remain enforced.
+- Backup: `data/backups/portal_pre_p7_exec_blocker_repair_20261215T222707Z.db`; DB and backup integrity `ok`. Case/history totals preserved: 203 records = 133 active (129 approved) + 70 superseded. Executions 47 and results 5 unchanged.
+- Current offline counts: Android 132 active scripts = 102 Ready + 3 Runtime Verified + 1 Pending Developer ID + 22 Blocked + 4 Not Applicable. iOS 124 active scripts = 101 Ready + 1 Pending Developer ID + 22 Blocked. Eligible coverage: Android has 122 approved eligible cases; iOS has 118 approved eligible cases plus 4 draft eligible cases (pending approval). Every active eligible case on both platforms has a script row. All 256 active platform script files parse offline; 2 historical script rows remain excluded.
+- Pending Dev ID: `AUTO-UI-0025` (required ON_02G Privacy Policy action mapping remains incomplete per platform). Blockers: controlled-backend-failure fixture needed by `AUTO-UI-0066, 0067, 0068, 0072, 0073, 0074, 0370, 0371, 0372, 0373, 0374, 0375, 0400, 0402`; unregistered-email fixture needed by `AUTO-UI-0075, 0076, 0077, 0403`; `AUTO-UI-0095` needs approved case review for the newly mapped ON_06E Disclaimer element; `AUTO-UI-0356` awaits QA-1925; `AUTO-UI-0354` (native notification permission variants) and `AUTO-UI-0377` (ON_02G text UI check without a usable approved locator) remain manual-only; iOS drafts `AUTO-UI-0007, 0009, 0027, 0029` remain unapproved.
+- Live portal check: the selected execution page displayed 118 eligible / 118 Ready, 5 Blocked, 3 Manual Only and 132 Android scripts, which does not match the current direct DB readiness counts above (122 eligible cases/platform; 22 blocked Android). A backend restart was needed to reconcile the running process, but the process-stop action was rejected by the execution policy (“blocked by policy”); no alternate process-control action was attempted. Live aggregate counters therefore remain unverified until the existing portal is restarted.
+- Validation: focused pytest batch **25 passed**; Android/iOS offline AST check **256/256 passed**; 122/122 eligible cases have scripts on each platform. No physical test execution or full suite run. Android and iOS existing run history was preserved.
+- Changed implementation/tests: `excel_locator_reconcile.py`, `figma_locator_sync.py`, `script_readiness.py`; `test_excel_locator_reconcile.py`, `test_locator_failure_recovery.py`, `test_design_time_pipeline.py`. Generated script content/manifests were refreshed only for affected eligible scripts.
+
+## Project 7 — current follow-up after AUTO-UI-0357 — 2026-12-16
+
+- AUTO-UI-0357 is resolved, approved and Ready for Execution on Android/iOS. Android script 116 and iOS script 340 are generated. No physical execution was performed; run statuses remain pending.
+- QA-1926 remains open only for the separate Figma-backed persistence behavior: confirm which approved post-input path opens ON_02G. It does not block AUTO-UI-0357.
+- QA-1925 remains open for ON_02G presentation mode and continues to affect AUTO-UI-0356. No ON_02G content or container-mode assertion was added to 0357.
+- The original inferred DFD edge 1215 is preserved. Do not treat QA-1926 as a blocker for the confirmed onboarding-to-signup flow.
+
 ## Project 7 — post readiness/iOS parity fix — 2026-12-15
 
 - Live **Verify Appium Session** on a selected connected iPhone (Mac Appium + WDA signing) to enable Start Execution — inventory alone is insufficient.
@@ -143,3 +253,25 @@ Updated **2026-12-06** after Master Agent safe takeover & Phase 1–3 completion
 - Finish the partial audit in `docs/PROJECT7_QA_1768_1831_AUDIT.md`; leave the nine evidence gaps open until QA supplies product decisions. Do not rerun the one-time helper or regenerate the suite.
 - Fix/verify the two confirmed framework defects and investigate the three policy/API-contract test mismatches listed in the audit report. Re-run focused tests, integrity/idempotency, project isolation, performance and current Android/iOS script coverage.
 - Verify Project 8's concurrent audit trail before further DB operations. Current P7 counts and backup are in the report; refresh all live counts before completion.
+
+## Android UIAutomator2 recovery — pending live reload approval — 2026-12-16
+
+- Recovery source and targeted tests are complete; 11 focused tests pass. Portal run `run-b72b0e0a4701` passed AUTO-UI-0084 and reached the generated test body.
+- The live port-8000 backend still runs old startup code (`session_smoke_probe` present, `android_start_precheck` absent). Approval is required because computer-use policy rejected Task Manager and process termination command execution. After approval, restart only the verified :8000 portal backend, leave :8001/Vite untouched, then run AUTO-UI-0084 once and verify the persisted new preflight details.
+
+
+## Project 7 AUTO-UI-0104 positive login flow — 2026-12-16
+
+- Root defects fixed at framework level: positive auth generation used the wrong form/navigation target and duplicated form-entry steps; success was weakly asserted using generic top-bar chrome; and Approve All preview and approval used mismatched quality gates. The shared quality gate now requires an approved, Figma-backed semantic destination-state locator and evidence, without weakening TC-GEN-UNIV-001.
+- Verified evidence: QA-1458 and approved DFD v3 edge 1256 support ON_03C email login → CR_01A. The common master case retains separately resolved Android and iOS launch paths. `home_username` is the approved logged-in state indicator.
+- Project 7 case AUTO-UI-0104 remains a single common, Positive case; it ends Navigation at ON_03C and performs valid registered credential entry, pre-submit enabled assertion, submit, conditional OS permission handling, CR_01A synchronization and `home_username` assertion during execution. Case approved after review; no form-entry path is duplicated in Navigation.
+- GeneratedScript 67 (Android) and 252 (iOS) were regenerated and are current, syntax-valid, NAV/sequence complete and `Ready for Execution`. Android flow IDs: 8870, 9048, 9050, 9052, 8931, 8882, 9068. iOS: 8870, 9048, 9050, 9052, 8930, 8881, 8899. Offline pytest collection: 1 test per platform. No physical device or Appium session was run; runtime status is not claimed.
+- Validation: `test_universal_tc_gen_rules.py` + `test_batch4_scripts_adapter_reports.py`: 11 passed; changed Python modules and generated scripts compile; Android/iOS collection each 1 passed; DB `integrity_check=ok`, FK violations 0. Combined collection across both platform roots is not supported because each root registers the same `--platform` pytest option; separate collection succeeds.
+- Backup before the DB case/script update: `data/backups/portal_pre_auto_ui_0104_commit_20261215T215725Z.db` (integrity ok). Existing unrelated cases, approvals and execution history were preserved.
+- Source changes: `backend/app/services/{case_quality.py,test_case_review_eligibility.py,test_generator.py,script_generator.py,navigation_completeness.py,test_case_locator_mapper.py,test_case_repair.py,requirement_scenario_resolver.py}`; regression tests `backend/tests/{test_universal_tc_gen_rules.py,test_batch4_scripts_adapter_reports.py}`. Data updates are limited to AUTO-UI-0104 and its two platform script records/artifacts.
+
+## Live Test Cases and Scripts page recovery — 2026-12-17
+- Reproduced authenticated Android/iOS `GET /api/test-cases` failures as HTTP 500. Exact traceback: `ImportError: cannot import name '_is_pre_submit_control_state_case' from app.services.test_case_rule_reconcile` while `evaluate_case_quality` was invoked by approval summary. `case_quality.py` had been loaded with a newer import while the long-running Uvicorn process retained an older cached `test_case_rule_reconcile` module; the backend had not been restarted after source edits.
+- Scripts page errors were downstream: its loader also requests `/api/test-cases`; `/api/scripts` itself was 200. No UI, script, case, locator or DB code was changed. No active execution runs were present before restart.
+- Restarted only the verified Project portal backend on `127.0.0.1:8000`; Vite on `:5173` stayed running. Authenticated live checks: Android cases 200 (140 total), iOS cases 200 (140 total), Android scripts 200 (133), iOS scripts 200 (125), scripts summary 200 (258 files). `/test-cases` and `/scripts` SPA routes both return 200.
+- Validation: `test_universal_tc_gen_rules.py` — 7 passed; SQLite integrity `ok`, FK violations 0. Existing browser tabs need refresh to clear their prior API error. Browser DOM inspection was unavailable in this session.

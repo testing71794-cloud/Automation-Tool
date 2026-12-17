@@ -81,6 +81,10 @@ def test_android_adapter_resets_before_pytest_and_blocks_failed_reset(monkeypatc
 
     monkeypatch.setattr(clean_state_lifecycle, "prepare_clean_app_state", reset)
     monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(
+        "app.services.adb_transport.verify_android_device_transport_stable",
+        lambda *a, **k: {"ok": True, "detail": "mocked stable"},
+    )
     args = {
         "platform": "android", "appium_url": "http://localhost:4723", "device_udid": "test-device",
         "app_package": "com.example.test", "app_activity": None, "app_build_path": None, "bundle_id": None,

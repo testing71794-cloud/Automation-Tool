@@ -10,6 +10,7 @@ from app.services.adb_transport import (
     pinned_adb_path,
     probe_android_device_health_with_recovery,
     run_adb,
+    verify_android_device_transport_stable,
 )
 from app.services.appium_session_manager import probe_android_device_health
 from app.services.preflight_reconcile import reconcile_preflight_result
@@ -70,6 +71,63 @@ def test_genuine_unauthorized_never_bypassed_or_switched() -> None:
     assert res["ok"] is False
     assert res["state"] == "unauthorized"
     assert m_probe.call_count == 1  # Fails closed immediately on unauthorized without waiting or switching UDID
+
+
+def test_stable_transport_requires_consecutive_round_trips() -> None:
+    def _fake_run(args, **kwargs):
+        if args == ["get-state"]:
+            return subprocess.CompletedProcess(args, 0, stdout="device\n", stderr="")
+        if args == ["shell", "echo", "__map_transport_ready__"]:
+            return subprocess.CompletedProcess(args, 0, stdout="__map_transport_ready__\n", stderr="")
+        raise AssertionError(args)
+
+    with (
+        patch(
+            "app.services.adb_transport.probe_android_device_health_with_recovery",
+            return_value={"ok": True, "state": "ready", "checks": {"device_state": "device"}},
+        ),
+        patch("app.services.adb_transport.run_adb", side_effect=_fake_run) as adb,
+        patch("app.services.adb_transport.time.sleep"),
+    ):
+        result = verify_android_device_transport_stable("DEVICE-A", samples=3)
+
+    assert result["ok"] is True
+    assert result["checks"]["adb_stability_samples"] == 3
+    assert "3 consecutive" in result["detail"]
+    assert adb.call_count == 6
+
+
+def test_stable_transport_waits_for_same_udid_after_transient_drop() -> None:
+    sample_round = {"n": 0}
+
+    def _fake_run(args, **kwargs):
+        if args == ["get-state"]:
+            return subprocess.CompletedProcess(args, 0, stdout="device\n", stderr="")
+        if args == ["shell", "echo", "__map_transport_ready__"]:
+            sample_round["n"] += 1
+            if sample_round["n"] == 1:
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="device 'DEVICE-A' not found")
+            return subprocess.CompletedProcess(args, 0, stdout="__map_transport_ready__\n", stderr="")
+        raise AssertionError(args)
+
+    with (
+        patch(
+            "app.services.adb_transport.probe_android_device_health_with_recovery",
+            return_value={"ok": True, "state": "ready", "checks": {}},
+        ),
+        patch("app.services.adb_transport.run_adb", side_effect=_fake_run),
+        patch(
+            "app.services.adb_transport.wait_for_device_reconnect",
+            return_value={"ok": True, "state": "ready", "detail": "same UDID reconnected"},
+        ) as reconnect,
+        patch("app.services.adb_transport.time.sleep"),
+    ):
+        result = verify_android_device_transport_stable("DEVICE-A", samples=2)
+
+    assert result["ok"] is True
+    assert result["recovered"] is True
+    reconnect.assert_called_once()
+    assert reconnect.call_args.args[0] == "DEVICE-A"
 
 
 def test_reconcile_preflight_clears_stale_failure_when_recovery_succeeds() -> None:

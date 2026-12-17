@@ -578,7 +578,10 @@ def record_runtime_verification_result(
         from app.services.locator_failure_recovery import close_clarifications_for_verified_locator
 
         locator.verification_status = "verified"
-        locator.provenance_status = "figma_authoritative"
+        if locator.source in FIGMA_PROVENANCE_SOURCES:
+            locator.provenance_status = "figma_authoritative"
+        elif locator.source == "developer_provided":
+            locator.provenance_status = "developer_provided"
         locator.last_verified_at = _utcnow()
         ev = LocatorEvidence(
             project_id=locator.project_id,
@@ -626,14 +629,18 @@ def record_runtime_verification_result(
         "android_bare_id_autocompletion",
     }:
         # Technical/infrastructure/strategy failure: never mark invalid or spam QA!
-        if diag["root_cause"] in {"strategy_mismatch", "android_bare_id_autocompletion"}:
-            locator.strategy = diag.get("recommended_strategy") or locator.strategy
-            notes = locator.notes or ""
-            if diag.get("disable_id_locator_autocompletion") and "disable_id_autocompletion=1" not in notes:
-                locator.notes = f"{notes.rstrip(';')};disable_id_autocompletion=1".lstrip(";")
-            locator.verification_status = "figma_extracted"
-        else:
-            locator.verification_status = "unverified"
+        # Runtime diagnosis is observational. It must not rewrite the approved
+        # developer mapping or demote its provenance/status; genuine app mismatches
+        # still follow the QA clarification path below.
+        if locator.source != "developer_provided":
+            if diag["root_cause"] in {"strategy_mismatch", "android_bare_id_autocompletion"}:
+                locator.strategy = diag.get("recommended_strategy") or locator.strategy
+                notes = locator.notes or ""
+                if diag.get("disable_id_locator_autocompletion") and "disable_id_autocompletion=1" not in notes:
+                    locator.notes = f"{notes.rstrip(';')};disable_id_autocompletion=1".lstrip(";")
+                locator.verification_status = "figma_extracted"
+            else:
+                locator.verification_status = "unverified"
         ev = LocatorEvidence(
             project_id=locator.project_id,
             locator_id=locator.id,

@@ -23,6 +23,7 @@ from app.models import (
 from app.services.universal_tc_rules import (
     FEASIBILITY_AUTOMATABLE,
     FEASIBILITY_MANUAL,
+    FEASIBILITY_PARTIAL,
     RULE_ID,
     is_active_case,
     SCENARIO_TYPES as ALL_SCENARIO_TYPES,
@@ -55,6 +56,7 @@ _SUPPORTED_ASSERTIONS = {
     "text_contains", "text_equals", "enabled", "editable", "not_visible", "input_state",
     "visible_and_disabled", "focused", "keyboard_visible", "password_masked",
 }
+SUPPORTED_ASSERTION_KINDS = frozenset(_SUPPORTED_ASSERTIONS)
 
 
 def _loads(value: Any) -> Any:
@@ -80,7 +82,11 @@ def _scenario_specs(raw: Any) -> tuple[list[dict[str, Any]], list[str]]:
     if not isinstance(payload, dict):
         return [], []
     specs: Any = payload.get("scenario_cases") or payload.get("functional_scenarios") or payload.get("test_scenarios")
-    if specs is None and any(k in payload for k in ("scenario_type", "category", "scenario_id")):
+    # A QA/KB evidence wrapper may carry a category and prose answer without being a
+    # structured scenario. Do not turn that ordinary evidence into an incomplete-spec
+    # clarification; interpret its prose and ask only when an explicit case is partial.
+    explicit_case_fields = {"scenario_id", "title", "steps", "expected_results", "expected"}
+    if specs is None and any(k in payload for k in ("scenario_type", "category")) and explicit_case_fields.intersection(payload):
         specs = [payload]
     if isinstance(specs, dict):
         specs = [specs]
@@ -110,10 +116,44 @@ def _active_enabled_state_conflict(db: Session, project_id: int, screen_id: int,
     subject = re.sub(r"\s+", " ", subject).strip().lower()
     compact_subject = re.sub(r"[^a-z0-9]", "", subject)
     terms = [x for x in re.findall(r"[a-z0-9]+", subject) if len(x) >= 4]
+    source_context = " ".join([
+        *[str(x) for x in (spec.get("source_quotes") or []) if x],
+        *[str(x) for x in (spec.get("source_refs") or []) if x],
+    ])
+    for ref in spec.get("source_refs") or []:
+        prefix = "qa_clarification:"
+        if str(ref).startswith(prefix):
+            qa_key = str(ref)[len(prefix):]
+            qa = db.scalar(select(QAClarification).where(
+                QAClarification.project_id == project_id,
+                QAClarification.question_key == qa_key,
+                QAClarification.status == "approved",
+            ))
+            if qa:
+                source_context += f" {qa.question or ''} {qa.answer or ''}"
+    source_empty = bool(re.search(r"\b(empty|blank|left empty|without input|no input|not entered)\b", source_context, re.I))
+    source_filled = bool(re.search(r"\b(all (?:required )?fields? (?:are )?filled|fields? (?:are )?filled|valid info|valid input|completed fields?)\b", source_context, re.I))
     for case in db.scalars(select(TestCase).where(TestCase.project_id == project_id, TestCase.screen_id == screen_id)).all():
         if not is_active_case(case):
             continue
         data = _loads(case.test_data)
+        # Consolidated screen/UI coverage uses enabled as a control-interactability
+        # check, not as a business-state assertion tied to the source condition.
+        # Treating it as a conflicting business oracle created false QA blockers for
+        # empty-state rules on filled/interactive Figma frames.
+        case_type = (case.test_type or "").strip().casefold().replace("_", " ")
+        if case_type in {"ui", "ui verification", "ui validation", "screen verification"}:
+            continue
+        case_data = data if isinstance(data, dict) else {}
+        case_meta = case_data.get("metadata") if isinstance(case_data.get("metadata"), dict) else {}
+        case_context = " ".join(str(value or "") for value in (
+            case.title, case.scenario, case.expected_result, case.steps,
+            case_data.get("objective"), case_meta.get("objective"),
+        ))
+        case_empty = bool(re.search(r"\b(empty|blank|left empty|without input|no input|not entered)\b", case_context, re.I))
+        case_filled = bool(re.search(r"\b(all (?:required )?fields? (?:are )?filled|fields? (?:are )?filled|valid info|valid input|completed fields?)\b", case_context, re.I))
+        if (source_empty and case_filled) or (source_filled and case_empty):
+            continue
         assertions = data.get("assertions", []) if isinstance(data, dict) else []
         for assertion in assertions if isinstance(assertions, list) else []:
             if not isinstance(assertion, dict) or str(assertion.get("kind") or "").lower() != "visible_and_enabled":
@@ -131,6 +171,25 @@ def _screen_code_base(value: str | None) -> str:
     return str(value or "").strip().split("__", 1)[0].strip()
 
 
+def _scenario_applies_to_screen(spec: dict[str, Any], screen: Screen) -> bool:
+    """Honor explicit source-screen scope inside a multi-screen evidence payload."""
+    scope = spec.get("applicability") or spec.get("source_scope") or {}
+    source_id = spec.get("source_screen_id")
+    source_code = spec.get("source_screen_code")
+    source_node = spec.get("source_figma_node_id")
+    if isinstance(scope, dict):
+        source_id = source_id if source_id is not None else scope.get("screen_id")
+        source_code = source_code or scope.get("screen_code")
+        source_node = source_node or scope.get("figma_node_id")
+    if source_id is not None and str(source_id) != str(screen.id):
+        return False
+    if source_node and str(source_node) != str(screen.figma_node_id or ""):
+        return False
+    if source_code:
+        return _screen_code_base(str(source_code)).casefold() == _screen_code_base(screen.screen_code).casefold()
+    return True
+
+
 def _active_destination_conflict(db: Session, project_id: int, screen: Screen, spec: dict[str, Any]) -> tuple[str, str] | None:
     target = _screen_code_base(spec.get("target_screen_code"))
     if not target or str(spec.get("scenario_type") or "") != "functional":
@@ -146,6 +205,44 @@ def _active_destination_conflict(db: Session, project_id: int, screen: Screen, s
         if existing_screen is None or canonical_logical_form_key(existing_screen) != current_form:
             continue
         data = _loads(case.test_data)
+        # A form-screen destination is not a conflicting submission outcome by
+        # itself. Cases such as a navigation journey that ends at ON_02C have no
+        # submit action and must not block an independent, evidence-backed
+        # successful-registration scenario to CR_01A.
+        actions = data.get("actions") if isinstance(data, dict) else []
+        has_submit_action = False
+        for item in actions if isinstance(actions, list) else []:
+            if not isinstance(item, dict):
+                continue
+            kind = re.sub(r"[^a-z]", "", str(item.get("kind") or "").casefold())
+            action_text = " ".join(
+                str(item.get(key) or "")
+                for key in ("locator_key", "automation_id", "element_key", "label", "name", "text")
+            )
+            action_text = re.sub(r"[_-]+", " ", action_text)
+            is_input_action = kind in {"input", "type", "fill", "enter", "sendkeys"} or bool(
+                re.search(r"\b(?:input|textfield|text field|form field)\b", action_text, re.I)
+            )
+            is_non_submit_control = bool(
+                re.search(r"\b(?:toggle|show|hide|visibility|mask|reveal|focus|keyboard)\b", action_text, re.I)
+            )
+            if kind in {"submit", "signup", "register", "login", "authenticate"} or (
+                kind in {"tap", "click", "press"}
+                and not is_input_action
+                and not is_non_submit_control
+                and (
+                    re.search(r"\b(?:submit|register)\b", action_text, re.I)
+                    or re.search(
+                        r"\b(?:sign\s*up|signup|log\s*in|login)\b.*\b(?:button|btn|submit)\b",
+                        action_text,
+                        re.I,
+                    )
+                )
+            ):
+                has_submit_action = True
+                break
+        if not has_submit_action:
+            continue
         expected_screens = data.get("expected_screens", []) if isinstance(data, dict) else []
         expected_bases = {_screen_code_base(x) for x in expected_screens if x} if isinstance(expected_screens, list) else set()
         if expected_bases and target not in expected_bases:
@@ -453,6 +550,18 @@ def _evidence_sources(
     )).all()
     for row in qa_rows:
         meta = _loads(row.answer_meta_json)
+        if isinstance(meta, dict) and meta.get("revalidation_required"):
+            continue
+        # Conflict clarifications reconcile an existing case/transition; they are not
+        # standalone scenario specifications. Re-interpreting their answer as a new
+        # scenario can duplicate the corrected flow (for example, turning a successful
+        # destination answer into a second permission case on the source form). Keep an
+        # explicitly structured scenario payload eligible for generation.
+        has_structured_scenarios = isinstance(meta, dict) and any(
+            key in meta for key in ("scenario_cases", "functional_scenarios", "test_scenarios")
+        )
+        if str(row.question_key or "").startswith("scenario-evidence-conflict:") and not has_structured_scenarios:
+            continue
         payload = meta if isinstance(meta, dict) and any(k in meta for k in ("scenario_cases", "functional_scenarios", "test_scenarios")) else {
             "question": row.question, "answer": row.answer or _loads(row.answer_meta_json),
             "question_key": row.question_key, "category": row.category,
@@ -474,6 +583,8 @@ def _evidence_sources(
     )).all()
     for row in kb_rows:
         seed_key = str(row.seed_key or "")
+        if row.revalidation_status == "needs_revalidation":
+            continue
         # Global KB rules are consumed by their policy services. Global application
         # behavior is not evidence for a project-specific scenario or AI prompt.
         if row.project_id is None:
@@ -494,10 +605,11 @@ def _evidence_sources(
             continue
         evidence_payload = _loads(row.evidence_json)
         if isinstance(evidence_payload, dict) and any(k in evidence_payload for k in ("scenario_cases", "functional_scenarios", "test_scenarios")):
-            payload = evidence_payload
+            payload = {**evidence_payload, "_source_applicability": applicable} if isinstance(applicable, dict) else evidence_payload
         else:
             payload = {"title": row.title, "body": row.body, "summary": row.summary,
-                "evidence_ref": row.evidence_ref, "evidence": evidence_payload}
+                "evidence_ref": row.evidence_ref, "evidence": evidence_payload,
+                "_source_applicability": applicable if isinstance(applicable, dict) else {}}
         out.append(("approved_kb", _source_ref("knowledge", row.seed_key or row.title), payload, _family(row.category)))
 
     latest = db.scalar(select(DfdVersion).where(
@@ -554,15 +666,19 @@ def _source_applies_to_screen(
     """
     if not isinstance(raw, dict):
         raw = {"evidence": raw}
-    scope = raw.get("applicability") or raw.get("scope") or {}
+    scope = raw.get("applicability") or raw.get("scope") or raw.get("_source_applicability") or {}
     if isinstance(scope, dict):
         scoped_ids = scope.get("screen_ids") or ([scope["screen_id"]] if scope.get("screen_id") is not None else [])
         scoped_codes = scope.get("screen_codes") or ([scope["screen_code"]] if scope.get("screen_code") else [])
-        scoped_nodes = scope.get("figma_node_ids") or ([scope["figma_node_id"]] if scope.get("figma_node_id") else [])
+        scoped_nodes = (scope.get("figma_node_ids") or scope.get("screen_nodes")
+            or ([scope["figma_node_id"]] if scope.get("figma_node_id") else []))
         if scoped_ids or scoped_codes or scoped_nodes:
+            screen_codes = {str(screen.screen_code or "")}
+            if _screen_code_base(screen.screen_code):
+                screen_codes.add(_screen_code_base(screen.screen_code))
             return (
                 screen.id in {int(x) for x in scoped_ids if str(x).isdigit()}
-                or screen.screen_code in {str(x) for x in scoped_codes}
+                or bool(screen_codes.intersection({str(x) for x in scoped_codes}))
                 or screen.figma_node_id in {str(x) for x in scoped_nodes}
             )
 
@@ -682,7 +798,10 @@ def build_requirement_driven_non_input_candidates(
     sources = scoped_sources
     from app.services.scenario_interpretation import derive_deterministic_scenarios, interpret_with_ai_if_needed
 
-    interpreted = derive_deterministic_scenarios(sources)
+    interpreted = derive_deterministic_scenarios(
+        sources, screen_platforms=screen_platform_scope(screen),
+        screen_name=screen.name, screen_code=screen.screen_code,
+    )
     ai_interpreted, ai_questions = interpret_with_ai_if_needed(db, project_id, sources, interpreted, screen.screen_code)
     interpreted.extend(ai_interpreted)
     for question in ai_questions:
@@ -734,6 +853,8 @@ def build_requirement_driven_non_input_candidates(
                 continue
             continue
         for spec in specs:
+            if not _scenario_applies_to_screen(spec, screen):
+                continue
             category = _family(spec.get("scenario_type") or spec.get("category") or default_family)
             if not category or category in EXCLUDED_SCENARIO_FAMILIES or category not in requested:
                 continue
@@ -744,6 +865,60 @@ def build_requirement_driven_non_input_candidates(
             if missing:
                 clarifs.append(_incomplete_spec_clarification(screen, category, source_ref, missing))
                 continue
+            if spec.get("requires_prior_form_entry"):
+                path_screen_ids = {int(screen.id)}
+                for step in nav_struct if isinstance(nav_struct, list) else []:
+                    if not isinstance(step, dict):
+                        continue
+                    for key in ("from_screen_id", "to_screen_id", "screen_id"):
+                        value = step.get(key)
+                        if value is not None and str(value).isdigit():
+                            path_screen_ids.add(int(value))
+                path_elements = db.scalars(
+                    select(Element).where(
+                        Element.project_id == project_id,
+                        Element.screen_id.in_(sorted(path_screen_ids)),
+                    )
+                ).all()
+                has_prior_editable_form = any(
+                    str(element.type or "").strip().lower() in {"input", "text_input", "textfield", "form_field"}
+                    for element in path_elements
+                )
+                if not has_prior_editable_form:
+                    refs = spec.get("source_refs") if isinstance(spec.get("source_refs"), list) else [source_ref]
+                    quotes = spec.get("source_quotes") if isinstance(spec.get("source_quotes"), list) else []
+                    source_quote = str(quotes[0] if quotes else "").strip()
+                    path_codes = []
+                    for sid in sorted(path_screen_ids):
+                        path_screen = db.get(Screen, sid)
+                        if path_screen is not None and path_screen.screen_code:
+                            path_codes.append(str(path_screen.screen_code))
+                    clarification_hash = hashlib.sha256(
+                        f"{project_id}|{screen.id}|{source_ref}|{','.join(path_codes)}".encode("utf-8")
+                    ).hexdigest()[:24]
+                    clarifs.append({
+                        "question_key": f"scenario-prerequisite-route:{clarification_hash}",
+                        "screen_id": screen.id,
+                        "figma_node_id": screen.figma_node_id,
+                        "requirement_ref": refs[0] if refs else source_ref,
+                        "category": category,
+                        "priority": "medium",
+                        "question": (
+                            f"Approved evidence says Back from {screen.screen_code} returns to "
+                            f"{spec.get('return_screen_code') or 'the prior sign-up screen'} with previously entered fields. "
+                            f"The approved launch path reaches {screen.screen_code} without first visiting an editable form "
+                            f"({', '.join(path_codes)}). Which approved route opens this screen after fields are entered, "
+                            "and which platform-specific return screen should be verified?"
+                        ),
+                        "reason": "The form-persistence outcome is documented, but the prerequisite form-to-policy navigation path is not approved.",
+                        "evidence": {
+                            "source_ref": refs[0] if refs else source_ref,
+                            "source_quote": source_quote,
+                            "confirmed_launch_path_screen_codes": path_codes,
+                            "return_screen_code": spec.get("return_screen_code"),
+                        },
+                    })
+                    continue
             if spec.get("generation_method") in {"deterministic_evidence_interpretation", "validated_ai_evidence_interpretation"}:
                 conflict = _active_enabled_state_conflict(db, project_id, screen.id, spec)
                 if conflict:
@@ -818,7 +993,7 @@ def build_requirement_driven_non_input_candidates(
             }, sort_keys=True, ensure_ascii=False)
             fingerprint = hashlib.sha256(fingerprint_src.encode("utf-8")).hexdigest()[:24]
             scenario_id = str(spec.get("scenario_id") or f"scenario:{fingerprint}")
-            definition_key = f"{platform_variant}|{category}|{scenario_id}"
+            definition_key = f"{screen.id}|{platform_variant}|{category}|{scenario_id}"
             prior = definitions.get(definition_key)
             if prior is not None and prior != fingerprint:
                 conflict_key = hashlib.sha256(f"{screen.id}|{definition_key}|{source_ref}".encode()).hexdigest()[:24]
@@ -839,17 +1014,41 @@ def build_requirement_driven_non_input_candidates(
             seen.add(inventory_id)
 
             requires_failure_fixture = bool(spec.get("requires_controlled_failure_fixture"))
+            requires_manual_execution = bool(spec.get("requires_manual_execution"))
             required_fixtures = list(spec.get("required_fixtures") or [])
             raw_recipe = spec.get("automation_recipe")
-            if not isinstance(raw_recipe, dict):
+            if not isinstance(raw_recipe, dict) and not requires_manual_execution:
                 raw_recipe = _derive_observable_state_recipe(db, project_id, screen, platforms, spec)
-            recipe = _locator_recipe(db, project_id, screen.id, platforms, raw_recipe)
+            recipe = None if requires_manual_execution else _locator_recipe(db, project_id, screen.id, platforms, raw_recipe)
             actions, assertions, loc_keys = recipe if recipe else ([], [], [])
-            if requires_failure_fixture:
-                feasible = "Requires Controlled Fixture"
-                readiness = "draft|blocked_missing_fixture"
-                fixture_blocked_reason = blocked_reason or "Controlled backend failure fixture unavailable"
-                automation_tag = "Blocked (Missing Fixture)"
+            assertion_kinds = {str(a.get("kind") or "").strip().lower() for a in assertions if isinstance(a, dict)}
+            state_only = (
+                assertion_kinds
+                and assertion_kinds.issubset(
+                    {"visible_and_disabled", "visible_and_enabled", "disabled", "enabled", "focused", "keyboard_visible"}
+                )
+                and not actions
+            )
+            if state_only:
+                target_code = screen.screen_code
+                expected = [
+                    line
+                    for line in expected
+                    if not re.search(r"\bnavigat(?:e|es|ion)\b.{0,40}\bCR_\d", line, re.I)
+                    and "permission popup" not in line.lower()
+                ] or expected
+            if requires_manual_execution:
+                feasible = FEASIBILITY_MANUAL
+                readiness = "draft|manual_only"
+                fixture_blocked_reason = None
+                automation_tag = "Manual Only"
+            elif requires_failure_fixture:
+                # A missing controlled fixture affects automation execution, not the
+                # validity or generation of this evidence-backed manual test case.
+                feasible = FEASIBILITY_PARTIAL if has_nav else FEASIBILITY_MANUAL
+                readiness = "draft|pending_fixture" if has_nav else "draft|needs_nav_clarification"
+                fixture_blocked_reason = None
+                automation_tag = None
             else:
                 feasible = FEASIBILITY_AUTOMATABLE if recipe and has_nav and not blocked_reason else FEASIBILITY_MANUAL
                 readiness = "draft|locators_available" if feasible == FEASIBILITY_AUTOMATABLE else (
@@ -857,9 +1056,9 @@ def build_requirement_driven_non_input_candidates(
                 )
                 fixture_blocked_reason = blocked_reason
                 automation_tag = None
-            test_type = "Negative" if category in {"negative", "error_handling"} else (
+            test_type = str(spec.get("test_type_override") or ("Negative" if category in {"negative", "error_handling"} else (
                 "Field Validation" if category in {"boundary", "edge"} else "Functional"
-            )
+            )))
             source_refs = spec.get("source_refs") if isinstance(spec.get("source_refs"), list) else [source_ref]
             source_quotes = spec.get("source_quotes") if isinstance(spec.get("source_quotes"), list) else []
             def evidence_kind(ref: str) -> str:
@@ -881,13 +1080,15 @@ def build_requirement_driven_non_input_candidates(
                 "manual_validity": "valid" if has_nav else "needs_clarification",
                 "locator_availability": "available" if loc_keys else "missing",
                 "runtime_readiness": (
-                    "blocked_missing_fixture"
+                    "pending_fixture"
                     if requires_failure_fixture
                     else ("pending_runtime_verification" if feasible == FEASIBILITY_AUTOMATABLE else "not_automatable_without_recipe")
                 ),
                 "objective": str(spec.get("objective") or title),
                 "automation_recipe_available": bool(recipe),
+                **({"manual_execution_required": True, "manual_execution_reason": str(spec.get("manual_execution_reason") or "Approved evidence requires a manual third-party interaction.")} if requires_manual_execution else {}),
                 **({"requires_controlled_failure_fixture": True, "required_fixtures": required_fixtures} if requires_failure_fixture else {}),
+                **({"required_navigation_screen_ids_by_platform": spec.get("required_navigation_screen_ids_by_platform")} if isinstance(spec.get("required_navigation_screen_ids_by_platform"), dict) else {}),
             }
             if fixture_blocked_reason:
                 meta["hardware_dependency"] = fixture_blocked_reason

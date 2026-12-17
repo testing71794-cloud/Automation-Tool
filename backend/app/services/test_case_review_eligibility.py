@@ -133,6 +133,25 @@ def evaluate_test_case_review(
             "validation": {"nav_path": nav_v, "sequence": seq_v},
         }
 
+    from app.services.case_quality import evaluate_case_quality
+
+    quality = evaluate_case_quality(db, project_id, case, platform=plat)
+    if not quality["eligible"]:
+        blocked_by_qa = quality.get("status") == "blocked_by_qa"
+        return {
+            "case_id": case.case_id,
+            "review_status": REVIEW_BLOCKED_QA if blocked_by_qa else REVIEW_TECHNICAL,
+            "platform": plat,
+            "can_approve": False,
+            "can_resolve_qa": False,
+            "can_revalidate": True,
+            "rule_ids": [quality.get("rule") or "TC-GEN-UNIV-001"],
+            "reasons": [quality.get("reason") or "Test-case quality validation failed."],
+            "blocking_clarification_ids": [],
+            "qa_clarifications": [],
+            "validation": {"nav_path": nav_v, "sequence": seq_v, "quality": quality},
+        }
+
     if _is_ui_case(case):
         meta = _loads(case.test_data).get("metadata") or {}
         cov = meta.get("coverage_status")

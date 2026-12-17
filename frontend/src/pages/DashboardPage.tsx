@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ClearModuleDataButton } from '@/components/ClearModuleDataButton'
 import { DfdNavigationMetricsCard } from '@/components/DfdNavigationMetricsCard'
+import { ExecutionDownloadActions } from '@/components/MultiDeviceExecutionPanel'
 import { useNavigate } from 'react-router-dom'
 import {
   Cell,
@@ -219,6 +220,8 @@ export function DashboardPage() {
   }
 
   const total = data.total_cases ?? data.total
+  const deviceInventoryPending = ['checking', 'refreshing'].includes(data.meta?.device_inventory?.status || '')
+  const deviceInventoryFailed = data.meta?.device_inventory?.status === 'check_failed'
   const eligible = data.automation_eligible ?? total
   const wf = (data.meta as any)?.workflow_counts || {}
   const activeProjectCount = projects.filter((p) => (p.counts?.archived ?? 0) === 0).length
@@ -373,7 +376,7 @@ export function DashboardPage() {
         <KpiCard
           label="Devices"
           value={data.connected_devices.length}
-          hint={data.connected_devices.length ? 'Physical device(s) online' : 'No USB/iOS device detected'}
+          hint={data.connected_devices.length ? 'Physical device(s) online' : deviceInventoryPending ? 'Checking device inventory…' : deviceInventoryFailed ? 'Device inventory unavailable' : 'No device returned by last check'}
           icon={<Smartphone className="h-4 w-4" />}
           tone={data.connected_devices.length > 0 ? 'pass' : 'default'}
           onClick={() => navigate('/execution')}
@@ -760,9 +763,9 @@ export function DashboardPage() {
           {data.connected_devices.length === 0 ? (
             <div className="rounded-lg border border-dashed border-border p-5 text-center space-y-2">
               <Smartphone className="h-6 w-6 mx-auto text-muted" />
-              <div className="text-xs font-medium">No physical devices detected</div>
+              <div className="text-xs font-medium">{deviceInventoryPending ? 'Checking device inventory' : deviceInventoryFailed ? 'Device inventory unavailable' : 'No device returned by last check'}</div>
               <p className="text-[11px] text-muted">
-                Connect an Android device with USB debugging enabled or configure an iOS Appium host in Execution.
+                {deviceInventoryPending ? 'ADB and the configured remote iOS host are being checked in the background.' : 'Connect an Android device with USB debugging enabled or configure an iOS Appium host in Execution.'}
               </p>
             </div>
           ) : (
@@ -840,16 +843,21 @@ export function DashboardPage() {
                   <th className="py-2.5 px-3">Status</th>
                   <th className="py-2.5 px-3">P / F / B / S / I</th>
                   <th className="py-2.5 px-4">Device</th>
+                  <th className="py-2.5 px-4">Reports</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/70">
                 {data.recent_executions.map((e) => (
                   <tr
                     key={e.run_id}
-                    className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40 cursor-pointer transition"
-                    onClick={() => navigate(`/reports?run=${e.run_id}`)}
+                    className="hover:bg-slate-50/70 dark:hover:bg-slate-900/40 transition"
                   >
-                    <td className="py-2.5 px-4 font-mono text-xs font-semibold">{e.run_id}</td>
+                    <td
+                      className="py-2.5 px-4 font-mono text-xs font-semibold cursor-pointer"
+                      onClick={() => navigate(`/reports?run=${e.run_id}`)}
+                    >
+                      {e.run_id}
+                    </td>
                     <td className="py-2.5 px-3 capitalize text-xs">{e.platform}</td>
                     <td className="py-2.5 px-3">
                       <Badge className={statusBadge(e.status)}>{e.status}</Badge>
@@ -862,11 +870,14 @@ export function DashboardPage() {
                     <td className="py-2.5 px-4 text-xs text-muted truncate max-w-[180px]">
                       {e.device_name || e.device_udid || '—'}
                     </td>
+                    <td className="py-2.5 px-4" onClick={(ev) => ev.stopPropagation()}>
+                      <ExecutionDownloadActions runId={e.run_id} batchId={(e as any).batch_id} />
+                    </td>
                   </tr>
                 ))}
                 {data.recent_executions.length === 0 && (
                   <tr>
-                    <td colSpan={5} className="py-8 px-4 text-center text-xs text-muted">
+                    <td colSpan={6} className="py-8 px-4 text-center text-xs text-muted">
                       No device executions recorded for this project yet.
                     </td>
                   </tr>

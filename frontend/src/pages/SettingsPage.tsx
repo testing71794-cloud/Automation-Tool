@@ -203,7 +203,9 @@ export function SettingsPage() {
       setIosPreferredUdid(cfg.preferred_device_udid || cfg.device_udid || '')
       setIosSshUser(cfg.ssh_user || '')
       setMsg(
-        'Saved portal-wide remote Mac Appium URL. Select any connected iPhone on Automation Execution for each run.',
+        cfg.global_appium_url
+          ? 'Saved portal-wide Mac Appium URL. Select any connected iPhone on Automation Execution for each run.'
+          : 'Cleared portal-wide Mac Appium override — using local/process default (typically http://127.0.0.1:4723). Select any connected iPhone on Automation Execution.',
       )
     } catch (ex: unknown) {
       setErr(String((ex as Error).message || ex))
@@ -432,8 +434,8 @@ export function SettingsPage() {
           {err && <AlertBanner tone="error" message={err} />}
           {isAdmin && (
             <SectionCard
-              title="Remote iOS Execution (Portal-wide)"
-              subtitle="One Mac Appium host for every project. On Automation Execution, select any connected iPhone from the live inventory — a fixed project UDID is not required."
+              title="iOS Appium Host (Portal-wide)"
+              subtitle="On a dedicated Mac portal host, leave the URL empty or use http://127.0.0.1:4723 for local Appium/XCUITest/WDA. From Windows, set a Tailscale/LAN Mac URL. Select any connected iPhone on Automation Execution — a fixed project UDID is not required."
               actions={
                 <Button size="sm" variant="secondary" asChild>
                   <Link to="/execution">Open Execution</Link>
@@ -442,16 +444,15 @@ export function SettingsPage() {
             >
               <form onSubmit={onSaveIosExecutionConfig} className="grid md:grid-cols-2 gap-3">
                 <div className="space-y-1 md:col-span-2">
-                  <label className="text-xs font-semibold text-muted">Remote Mac Appium URL</label>
+                  <label className="text-xs font-semibold text-muted">Mac Appium URL (optional on local macOS)</label>
                   <Input
                     value={iosAppiumUrl}
                     onChange={(e) => setIosAppiumUrl(e.target.value)}
-                    placeholder="http://100.x.x.x:4723/wd/hub"
+                    placeholder="http://127.0.0.1:4723 or http://100.x.x.x:4723/wd/hub"
                     disabled={iosConfigBusy}
-                    required
                   />
                   <div className="text-[11px] text-muted">
-                    Portal-wide Tailscale or LAN IP (not Windows localhost). Keep any path prefix such as <code>/wd/hub</code>. Applies to all projects.
+                    Local Mac: <code>http://127.0.0.1:4723</code> (or leave empty to use the process default). Remote Mac from Windows: Tailscale/LAN IP — keep any path such as <code>/wd/hub</code>. Clearing the URL removes the portal-wide override.
                   </div>
                 </div>
                 <div className="space-y-1">
@@ -464,7 +465,7 @@ export function SettingsPage() {
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-xs font-semibold text-muted">Mac SSH user (optional inventory)</label>
+                  <label className="text-xs font-semibold text-muted">Mac SSH user (optional — remote Mac only)</label>
                   <Input
                     value={iosSshUser}
                     onChange={(e) => setIosSshUser(e.target.value)}
@@ -472,11 +473,11 @@ export function SettingsPage() {
                     disabled={iosConfigBusy}
                   />
                   <div className="text-[11px] text-muted">
-                    When set, the portal inventories UDIDs via <code>idevice_id -l</code> / <code>xcrun xctrace</code> on the Appium host.
+                    Remote Mac only: inventories UDIDs via SSH <code>idevice_id</code> / <code>xctrace</code>. On a local Mac portal host, USB inventory runs without SSH.
                   </div>
                 </div>
                 <div className="md:col-span-2 flex justify-end">
-                  <Button type="submit" disabled={iosConfigBusy || !iosAppiumUrl.trim()}>
+                  <Button type="submit" disabled={iosConfigBusy}>
                     {iosConfigBusy ? 'Saving…' : 'Save Portal-wide Remote iOS Settings'}
                   </Button>
                 </div>

@@ -121,6 +121,7 @@ def _transition_spec(
 
     exec_steps: list[str] = []
     expected: list[str] = []
+    assertions: list[dict[str, Any]] = []
     case_td: dict[str, Any] = {}
     clarification_reason = None
 
@@ -164,7 +165,21 @@ def _transition_spec(
         expected.append(f"Error state '{dst_name}' is displayed")
         if val_msg:
             expected.append(f"Validation message '{val_msg}' is displayed")
+            exec_steps.append(f"Verify documented validation message '{val_msg}' is displayed")
             case_td["expected_validation_message"] = val_msg
+        else:
+            exec_steps.append(f"Verify the documented error state '{dst_name}' is displayed")
+        assertions.append(
+            {
+                "kind": "validation_error_displayed",
+                "screen_code": tr.get("to_screen_code"),
+                "target_screen_id": tr.get("to_screen_id"),
+                "expected_copy": val_msg or dst_name,
+                "method": "manual_missing_locator",
+                "evidence_refs": [f"nav_flow:{tr.get('flow_id')}"],
+                "mandatory": True,
+            }
+        )
         for rule in dst_summary.get("expected_button_states") or []:
             expected.append(f"Button state matches design note: {rule}")
             case_td.setdefault("expected_button_states", []).append(rule)
@@ -190,6 +205,7 @@ def _transition_spec(
         "test_type": test_type,
         "execution_steps": exec_steps,
         "expected_results": expected,
+        "assertions": assertions,
         "case_specific_test_data": case_td or None,
         "action_meta": {
             "kind": "verify_figma_transition",
@@ -336,6 +352,8 @@ def _apply_spec_to_case(
     td["metadata"] = meta
     td["clarification_required"] = bool(clarification_reason)
     td["actions"] = [spec["action_meta"]]
+    if spec.get("assertions"):
+        td["assertions"] = list(spec["assertions"])
     td["case_specific_test_data"] = spec.get("case_specific_test_data")
     td["automation_feasible"] = (
         "Manual-ready; Automation IDs pending in Figma"

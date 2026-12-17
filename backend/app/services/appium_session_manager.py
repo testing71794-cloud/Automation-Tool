@@ -30,6 +30,16 @@ class PortExhaustedError(RuntimeError):
     """Raised when no free systemPort / wdaLocalPort is available."""
 
 
+def ios_derived_data_path(udid: str, run_id: str) -> str:
+    """Unique XCUITest derivedDataPath per UDID+run to avoid WDA build conflicts across parallel iOS sessions."""
+    safe_udid = "".join(ch if ch.isalnum() else "_" for ch in (udid or "unknown"))[:40]
+    safe_run = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (run_id or "run"))[:48]
+    root = Path(os.getenv("MAP_IOS_DERIVED_DATA_ROOT") or (Path.cwd() / "data" / "wda_derived"))
+    path = root / f"{safe_udid}_{safe_run}"
+    path.mkdir(parents=True, exist_ok=True)
+    return str(path.resolve())
+
+
 @dataclass
 class DeviceSlot:
     udid: str
@@ -37,11 +47,12 @@ class DeviceSlot:
     platform: str
     worker_id: str
     port: int
+    derived_data_path: str | None = None
     acquired_at: float = field(default_factory=time.time)
     last_heartbeat: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "udid": self.udid,
             "run_id": self.run_id,
             "platform": self.platform,
@@ -51,10 +62,15 @@ class DeviceSlot:
             "acquired_at": self.acquired_at,
             "last_heartbeat": self.last_heartbeat,
         }
+        if self.derived_data_path:
+            payload["derived_data_path"] = self.derived_data_path
+        return payload
 
 
 def resolve_adb_binary() -> dict[str, Any]:
     """Resolve one consistent ADB executable and detect conflicting installations."""
+    from app.services.host_platform import android_sdk_adb_candidates
+
     candidates: list[str] = []
     env_adb = os.getenv("MAP_ADB_PATH") or os.getenv("ADB_PATH")
     if env_adb and Path(env_adb).exists():
@@ -66,13 +82,7 @@ def resolve_adb_binary() -> dict[str, Any]:
         if resolved not in candidates:
             candidates.append(resolved)
 
-    for common in (
-        r"C:\android\platform-tools\adb.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"),
-        os.path.expandvars(r"%ANDROID_HOME%\platform-tools\adb.exe"),
-        "/usr/local/bin/adb",
-        "/opt/homebrew/bin/adb",
-    ):
+    for common in android_sdk_adb_candidates():
         if common and Path(common).exists():
             resolved = str(Path(common).resolve())
             if resolved not in candidates:
@@ -337,6 +347,22 @@ class DeviceSlotManager:
         self._lock = threading.Lock()
         self._slots: dict[str, DeviceSlot] = {}
         self._used_ports: set[int] = set()
+        # run_ids that must not be stale-reaped (active adapter workers).
+        self._protected_runs: set[str] = set()
+
+    def protect_run(self, run_id: str) -> None:
+        rid = (run_id or "").strip()
+        if not rid:
+            return
+        with self._lock:
+            self._protected_runs.add(rid)
+
+    def unprotect_run(self, run_id: str) -> None:
+        rid = (run_id or "").strip()
+        if not rid:
+            return
+        with self._lock:
+            self._protected_runs.discard(rid)
 
     def _allocate_port_locked(self, platform: str) -> int:
         lo, hi = ANDROID_SYSTEM_PORT_RANGE if platform.lower() == "android" else IOS_WDA_PORT_RANGE
@@ -360,8 +386,10 @@ class DeviceSlotManager:
         with self._lock:
             existing = self._slots.get(udid)
             if existing is not None:
-                if (now - existing.last_heartbeat) > stale_ttl_s:
-                    # Reap stale slot automatically
+                protected = existing.run_id in self._protected_runs
+                stale = (now - existing.last_heartbeat) > stale_ttl_s
+                if stale and not protected:
+                    # Reap stale slot automatically (never steal a protected active run).
                     self._used_ports.discard(existing.port)
                     del self._slots[udid]
                 else:
@@ -370,16 +398,20 @@ class DeviceSlotManager:
                         f"(worker '{existing.worker_id}', port {existing.port})."
                     )
             port = self._allocate_port_locked(platform)
+            plat = platform.lower()
+            derived = ios_derived_data_path(udid, run_id) if plat == "ios" else None
             slot = DeviceSlot(
                 udid=udid,
                 run_id=run_id,
-                platform=platform.lower(),
+                platform=plat,
                 worker_id=worker_id,
                 port=port,
+                derived_data_path=derived,
                 acquired_at=now,
                 last_heartbeat=now,
             )
             self._slots[udid] = slot
+            self._protected_runs.add(run_id)
             return slot
 
     def heartbeat(self, udid: str, run_id: str) -> bool:
@@ -388,6 +420,7 @@ class DeviceSlotManager:
             if slot is None or slot.run_id != run_id:
                 return False
             slot.last_heartbeat = time.time()
+            self._protected_runs.add(run_id)
             return True
 
     def release_slot(self, udid: str, run_id: str | None = None) -> DeviceSlot | None:
@@ -399,6 +432,10 @@ class DeviceSlotManager:
                 return None
             del self._slots[udid]
             self._used_ports.discard(slot.port)
+            if run_id:
+                self._protected_runs.discard(run_id)
+            else:
+                self._protected_runs.discard(slot.run_id)
             return slot
 
     def reap_stale_slots(self, *, stale_ttl_s: float = 120.0) -> list[DeviceSlot]:
@@ -406,6 +443,8 @@ class DeviceSlotManager:
         reaped: list[DeviceSlot] = []
         with self._lock:
             for udid, slot in list(self._slots.items()):
+                if slot.run_id in self._protected_runs:
+                    continue
                 if (now - slot.last_heartbeat) > stale_ttl_s:
                     del self._slots[udid]
                     self._used_ports.discard(slot.port)

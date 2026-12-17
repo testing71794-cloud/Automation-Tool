@@ -56,18 +56,18 @@ export function LoginPage() {
   }
 
   return (
-    <div className="min-h-screen grid lg:grid-cols-12 bg-slate-50 dark:bg-navy-950">
+    <div className="min-h-screen grid lg:grid-cols-12 bg-[#f8fafc] dark:bg-[#0b1220]">
       {/* Left Enterprise Brand Panel */}
-      <div className="hidden lg:flex lg:col-span-6 xl:col-span-7 flex-col justify-between p-12 bg-navy-900 text-white relative overflow-hidden">
+      <div className="hidden lg:flex lg:col-span-6 xl:col-span-7 flex-col justify-between p-12 bg-[#0b132b] text-white relative overflow-hidden">
         <div
-          className="pointer-events-none absolute inset-0 opacity-20"
+          className="pointer-events-none absolute inset-0 opacity-25"
           style={{
             backgroundImage:
-              'radial-gradient(circle at 20% 20%, #2f6fed 0%, transparent 45%), radial-gradient(circle at 80% 80%, #10b981 0%, transparent 45%)',
+              'radial-gradient(circle at 18% 22%, #2d5bff 0%, transparent 42%), radial-gradient(circle at 82% 78%, #10b981 0%, transparent 40%)',
           }}
         />
         <div className="relative z-10 flex items-center gap-3">
-          <div className="grid h-10 w-10 place-items-center rounded-xl bg-accent font-display text-base font-bold text-white shadow-sm">
+          <div className="grid h-10 w-10 place-items-center rounded-[10px] bg-accent font-display text-base font-bold text-white shadow-[0_4px_14px_rgba(45,91,255,0.4)]">
             MA
           </div>
           <div>
@@ -111,10 +111,10 @@ export function LoginPage() {
               return (
                 <div
                   key={item.title}
-                  className="rounded-xl border border-white/10 bg-white/5 p-4 backdrop-blur-xs space-y-1.5"
+                  className="rounded-[12px] border border-white/10 bg-white/[0.05] p-4 backdrop-blur-xs space-y-1.5"
                 >
                   <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                    <Icon className="h-4 w-4 text-blue-400 shrink-0" />
+                    <Icon className="h-4 w-4 text-[#7a95ff] shrink-0" />
                     <span>{item.title}</span>
                   </div>
                   <p className="text-xs text-slate-300 leading-relaxed">{item.desc}</p>
@@ -146,7 +146,7 @@ export function LoginPage() {
             </div>
           </div>
 
-          <div className="rounded-2xl border border-border bg-surface p-7 sm:p-8 shadow-sm space-y-6">
+          <div className="rounded-[16px] border border-border bg-surface p-7 sm:p-8 shadow-[var(--shadow-card)] space-y-6">
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h2 className="font-display text-2xl font-bold tracking-tight text-navy-950 dark:text-white">
@@ -184,7 +184,7 @@ export function LoginPage() {
                 title="Backend API Unavailable"
                 message={
                   authError ||
-                  'Cannot reach the FastAPI backend on http://127.0.0.1:8000. Start or restart the portal using Start_Portal.bat.'
+                  'Cannot reach the FastAPI backend on http://127.0.0.1:8000. Start or restart the portal using Start_Portal.sh (macOS) or Start_Portal.bat (Windows).'
                 }
                 action={
                   <Button

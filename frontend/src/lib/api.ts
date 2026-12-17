@@ -364,6 +364,7 @@ export type DashboardStats = {
     definitions?: Record<string, string>
     denominators?: Record<string, string>
     warnings?: string[]
+    device_inventory?: { status?: string; checked_at?: string | null }
   }
   connected_devices: any[]
   recent_executions: any[]
@@ -895,7 +896,7 @@ function apiErrorMessage(status: number, body: string): string {
   if (status === 401) return 'Authentication required — please sign in.'
   if (status === 403) return 'Insufficient permissions for this action.'
   if (status === 502 || status === 503 || status === 504) {
-    return `Backend API is unreachable (HTTP ${status}). Verify the FastAPI server is running on http://127.0.0.1:8000 or restart via Start_Portal.bat.`
+    return `Backend API is unreachable (HTTP ${status}). Verify the FastAPI server is running on http://127.0.0.1:8000 or restart via Start_Portal.sh (macOS) / Start_Portal.bat (Windows).`
   }
   return trimmed || `Request failed (HTTP ${status})`
 }
@@ -1032,22 +1033,72 @@ export class ApiError extends Error {
 const _inflightGets = new Map<string, Promise<unknown>>()
 const DEFAULT_GET_TIMEOUT_MS = 30_000
 
-async function _executeFetch<T>(url: string, path: string, init?: RequestInit): Promise<T> {
+function _isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const name = String((err as { name?: string }).name || '')
+  if (name === 'AbortError') return true
+  const msg = String((err as { message?: string }).message || err)
+  // Chromium abort() without reason: "signal is aborted without reason"
+  return /signal is aborted|aborted without reason|The operation was aborted/i.test(msg)
+}
+
+function _normalizeAbortReason(reason: unknown): string | null {
+  if (typeof reason === 'string' && reason.trim()) return reason.trim()
+  if (reason && typeof reason === 'object' && 'message' in reason) {
+    const nested = String((reason as { message?: string }).message || '').trim()
+    if (nested) return nested
+  }
+  return null
+}
+
+function _abortReasonMessage(err: unknown, signal?: AbortSignal | null): string | null {
+  if (!_isAbortError(err)) return null
+  const fromSignal = _normalizeAbortReason(
+    signal && 'reason' in signal ? (signal as AbortSignal & { reason?: unknown }).reason : undefined,
+  )
+  if (fromSignal) return fromSignal
+  const fromCause = _normalizeAbortReason((err as { cause?: unknown }).cause)
+  if (fromCause) return fromCause
+  const msg = String((err as { message?: string }).message || '').trim()
+  if (/^(superseded|cancelled|timeout:\d+)$/i.test(msg)) return msg
+  return null
+}
+
+async function _executeFetch<T>(
+  url: string,
+  path: string,
+  init?: RequestInit,
+  timeoutMs: number = DEFAULT_GET_TIMEOUT_MS,
+): Promise<T> {
   const method = (init?.method || 'GET').toUpperCase()
   const useTimeout = method === 'GET' && !init?.signal
   const controller = useTimeout ? new AbortController() : null
-  const timer = controller ? window.setTimeout(() => controller.abort(), DEFAULT_GET_TIMEOUT_MS) : null
+  const activeSignal = init?.signal ?? controller?.signal ?? null
+  const timer = controller
+    ? window.setTimeout(() => {
+        try {
+          controller.abort(`timeout:${timeoutMs}`)
+        } catch {
+          controller.abort()
+        }
+      }, timeoutMs)
+    : null
   let res: Response
   try {
     res = await fetch(url, {
       credentials: 'include',
       ...init,
-      signal: init?.signal ?? controller?.signal,
+      signal: activeSignal ?? undefined,
     })
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
+    if (_isAbortError(err)) {
+      const reason = _abortReasonMessage(err, activeSignal)
+      if (reason === 'superseded' || reason === 'cancelled') {
+        throw new ApiError(`Request ${reason} (${path}).`, 499)
+      }
+      const secs = Math.round(timeoutMs / 1000)
       throw new ApiError(
-        `Request timed out after ${Math.round(DEFAULT_GET_TIMEOUT_MS / 1000)}s (${path}). Please retry.`,
+        `Request timed out after ${secs}s (${path}). Please retry.`,
         408,
       )
     }
@@ -1316,7 +1367,23 @@ export const api = {
     Object.entries(params).forEach(([k, v]) => {
       if (v !== undefined && v !== null && v !== '') q.set(k, String(v))
     })
-    return request<{
+    const path = `/api/test-cases?${q}`
+    // Large projects (P7 readiness join) can exceed the default 30s GET abort.
+    if (signal) {
+      return request<{
+        project_id: number
+        project_name: string
+        total: number
+        page?: number
+        page_size?: number
+        items: TestCase[]
+        modules: string[]
+        summary?: TestCasesSummary
+      }>(path, { cache: 'no-store', signal })
+    }
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), 60_000)
+    return _executeFetch<{
       project_id: number
       project_name: string
       total: number
@@ -1325,9 +1392,8 @@ export const api = {
       items: TestCase[]
       modules: string[]
       summary?: TestCasesSummary
-    }>(
-      `/api/test-cases?${q}`,
-      { cache: 'no-store', signal },
+    }>(withProject(path), path, { cache: 'no-store', signal: controller.signal }, 60_000).finally(() =>
+      window.clearTimeout(timer),
     )
   },
   caseSequence: (caseId: string) =>
@@ -1651,7 +1717,16 @@ export const api = {
   scripts: (params: { platform?: string; case_id?: string; module?: string; signal?: AbortSignal } = {}) => {
     const q = new URLSearchParams()
     Object.entries(params).forEach(([k, v]) => typeof v === 'string' && v && q.set(k, v))
-    return request<any[]>(`/api/scripts?${q}`, { cache: 'no-store', signal: params.signal })
+    // Script list computes readiness for every row; allow longer than default 30s GET timeout
+    // so Execution page bootstrap does not fail under SQLite contention with connectivity probes.
+    const path = `/api/scripts?${q}`
+    if (params.signal) {
+      return request<any[]>(path, { cache: 'no-store', signal: params.signal })
+    }
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), 60_000)
+    return _executeFetch<any[]>(withProject(path), path, { cache: 'no-store', signal: controller.signal }, 60_000)
+      .finally(() => window.clearTimeout(timer))
   },
   script: (id: number, signal?: AbortSignal) =>
     request<any>(`/api/scripts/${id}`, { cache: 'no-store', signal }),
@@ -1843,8 +1918,22 @@ export const api = {
     return request<any>('/api/execution/apps/upload', { method: 'POST', body: fd })
   },
   executions: () => request<any[]>('/api/execution'),
+  activeExecutions: (includeAllProjects = true) =>
+    request<{ total_active: number; items: any[]; active_device_slots: any[] }>(
+      `/api/execution/active?include_all_projects=${includeAllProjects ? 'true' : 'false'}`,
+    ),
   execution: (runId: string) => request<any>(`/api/execution/${runId}`),
   cancelExecution: (runId: string) => request(`/api/execution/${runId}/cancel`, { method: 'POST' }),
+  batchReportUrl: (batchId: string, kind: 'excel' | 'html' | 'pdf' | 'zip') =>
+    withProject(`/api/execution/batch/${encodeURIComponent(batchId)}/report/${kind}`),
+  batchSummary: (batchId: string) =>
+    request<any>(`/api/execution/batch/${encodeURIComponent(batchId)}/summary`),
+  executionSummary: (runId: string) =>
+    request<any>(`/api/execution/${encodeURIComponent(runId)}/summary`),
+  executionReportUrl: (
+    runId: string,
+    kind: 'excel' | 'html' | 'junit' | 'pdf' | 'zip' | 'professional-html' | 'professional-excel',
+  ) => withProject(`/api/execution/${encodeURIComponent(runId)}/report/${kind}`),
   caseArtifacts: (runId: string, caseId: string) =>
     request<any>(`/api/execution/${runId}/cases/${encodeURIComponent(caseId)}/artifacts`),
   caseArtifactUrl: (runId: string, caseId: string, filename: string) =>
@@ -1882,14 +1971,68 @@ export const api = {
     request<Record<string, unknown>>(
       `/api/figma/connection-status${ping ? '?ping=true' : ''}`,
     ),
-  deviceConnectivity: (params: { platform?: string; appium_url?: string; app_package?: string; force?: boolean } = {}) => {
+  deviceConnectivity: (
+    params: {
+      platform?: string
+      appium_url?: string
+      app_package?: string
+      force?: boolean
+      signal?: AbortSignal
+      timeoutMs?: number
+    } = {},
+  ) => {
     const q = new URLSearchParams()
     if (params.platform) q.set('platform', params.platform)
     if (params.appium_url) q.set('appium_url', params.appium_url)
     if (params.app_package) q.set('app_package', params.app_package)
     if (params.force) q.set('force', 'true')
     const qs = q.toString()
-    return request<Record<string, unknown>>(`/api/devices/connectivity${qs ? `?${qs}` : ''}`)
+    const path = `/api/devices/connectivity${qs ? `?${qs}` : ''}`
+    // Allow enough time for ADB + Appium health; map raw AbortError to a clear timeout message.
+    // Always enforce timeout even when the caller passes an AbortSignal (compose signals).
+    const timeoutMs = Math.max(5_000, Number(params.timeoutMs) || 25_000)
+    const controller = new AbortController()
+    const onExternalAbort = () => {
+      const externalReason =
+        params.signal && 'reason' in params.signal
+          ? (params.signal as AbortSignal & { reason?: unknown }).reason
+          : 'cancelled'
+      try {
+        controller.abort(externalReason ?? 'cancelled')
+      } catch {
+        controller.abort()
+      }
+    }
+    if (params.signal) {
+      if (params.signal.aborted) onExternalAbort()
+      else params.signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+    const timer = window.setTimeout(() => {
+      try {
+        controller.abort(`timeout:${timeoutMs}`)
+      } catch {
+        controller.abort()
+      }
+    }, timeoutMs)
+    return _executeFetch<Record<string, unknown>>(
+      withProject(path),
+      path,
+      { signal: controller.signal },
+      timeoutMs,
+    )
+      .catch((err) => {
+        if (err instanceof ApiError && err.status === 408) {
+          throw new ApiError(
+            `Connectivity check timed out after ${Math.round(timeoutMs / 1000)}s. Check Appium on port 4723, run adb devices, then Retry Probe.`,
+            408,
+          )
+        }
+        throw err
+      })
+      .finally(() => {
+        window.clearTimeout(timer)
+        if (params.signal) params.signal.removeEventListener('abort', onExternalAbort)
+      })
   },
   figmaFetchProgress: () => request<FigmaFetchProgress>('/api/figma/fetch/progress'),
   fetchFigma: (body: {

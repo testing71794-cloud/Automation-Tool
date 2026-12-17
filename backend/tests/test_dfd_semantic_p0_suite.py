@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
@@ -28,6 +29,50 @@ from app.services.navigation_completeness import build_nav_path_context, resolve
 from app.services.script_generator import generate_script_for_case, read_script_content
 from app.services.test_generator import generate_test_cases
 from app.services.universal_tc_rules import canonical_logical_form_key, classify_screen_state
+
+
+def test_invalid_email_does_not_submit_when_approved_screen_evidence_disables_send():
+    from app.services.navigation_completeness import _resolve_semantic_prerequisite
+
+    source = Screen(project_id=1, screen_code="FORM", name="Email Form", figma_node_id="1:1")
+    target = Screen(
+        project_id=1,
+        screen_code="INVALID",
+        name="Invalid Email",
+        figma_node_id="1:2",
+        design_notes="On invalid email format, show the error. Send Recovery Email should remain disabled.",
+    )
+    input_locator = SimpleNamespace(
+        strategy="ACCESSIBILITY_ID", value="auth_recovery_input_email",
+        element_key="auth_recovery_input_email", figma_element_name="Email field", observed_content="Email",
+    )
+    submit_locator = SimpleNamespace(
+        strategy="ID", value="auth_recovery_btn_send_email",
+        element_key="auth_recovery_btn_send_email", figma_element_name="Primary",
+        observed_content="Send Recovery Email",
+    )
+    ctx = {
+        "screens": {1: source, 2: target},
+        "locators_by_screen": {1: {
+            "auth_recovery_input_email": input_locator,
+            "auth_recovery_btn_send_email": submit_locator,
+        }},
+    }
+    edge = {
+        "from_screen_id": 1,
+        "to_screen_id": 2,
+        "payload": {
+            "trigger": {"type": "VALIDATION_OUTCOME", "label": "Invalid email format"},
+            "dfd_semantic_role": "validation_outcome",
+            "dfd_edge_type": "error",
+        },
+    }
+    action = _resolve_semantic_prerequisite(ctx, edge, edge["payload"], "Invalid email format")
+
+    assert action is not None
+    assert action["kind"] == "input"
+    assert action["input_fields"][0]["test_value"] == "invalid-email-format"
+    assert action["submit_suppressed_by_evidence"] is True
 
 
 def _fresh_db(tmp_path: Path):

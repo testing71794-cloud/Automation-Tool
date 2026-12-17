@@ -214,6 +214,7 @@ from app.services.script_execution_adapter import (
     ExecutionConflictError,
     get_adapter_progress,
     get_script_metrics_summary,
+    list_active_parallel_runs,
     list_project_app_builds,
     prepare_execution_handoff,
     resolve_execution_app_config,
@@ -3125,6 +3126,75 @@ def list_executions(
     )
 
 
+@router.get("/execution/active")
+def list_active_executions(
+    include_all_projects: bool = False,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Independent active runs for the Active Runs panel (device-level locks only).
+
+    Switching platform/page/project in the UI must not interrupt workers — this endpoint
+    is a lightweight snapshot used for progress, elapsed time, and per-run Stop controls.
+    """
+    return list_active_parallel_runs(
+        db,
+        project_id=None if include_all_projects else project.id,
+        include_all_projects=include_all_projects,
+    )
+
+
+@router.get("/execution/batch/{batch_id}/summary")
+def get_batch_execution_summary(
+    batch_id: str,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Device-wise + case comparison matrix JSON for live dashboards (no fabricated counts)."""
+    from app.services.execution_multi_device_reports import build_batch_summary
+
+    try:
+        return build_batch_summary(db, batch_id=batch_id, project_id=project.id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/execution/batch/{batch_id}/report/{kind}")
+def download_batch_report(
+    batch_id: str,
+    kind: str,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Consolidated Android/iOS (or multi-device) report for a batch_id (excel/html/pdf/zip)."""
+    from app.services.reports import generate_batch_consolidated_reports
+
+    try:
+        payload = generate_batch_consolidated_reports(db, batch_id=batch_id, project_id=project.id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    mapping = {
+        "excel": payload.get("report_excel"),
+        "html": payload.get("report_html"),
+        "pdf": payload.get("report_pdf"),
+        "zip": payload.get("report_zip"),
+    }
+    path = mapping.get(kind)
+    if not path or not Path(path).exists():
+        raise HTTPException(404, f"Batch {kind} report not available")
+    media = {
+        "excel": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "html": "text/html",
+        "pdf": "application/pdf",
+        "zip": "application/zip",
+    }.get(kind, "application/octet-stream")
+    return FileResponse(path, media_type=media, filename=Path(path).name)
+
+
 @router.get("/execution/{run_id}", response_model=dict[str, Any])
 def get_execution(
     run_id: str, project: Project = Depends(current_project), db: Session = Depends(get_db)
@@ -3195,11 +3265,51 @@ def cancel_execution(
     return execution
 
 
+@router.get("/execution/{run_id}/summary")
+def get_execution_group_summary(
+    run_id: str,
+    project: Project = Depends(current_project),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Summary for a run; expands to full batch matrix when the run has batch_id."""
+    from app.services.execution_multi_device_reports import build_run_summary
+
+    try:
+        return build_run_summary(db, run_id=run_id, project_id=project.id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
 @router.get("/execution/{run_id}/report/{kind}")
 def download_report(
     run_id: str, kind: str, project: Project = Depends(current_project), db: Session = Depends(get_db)
 ) -> FileResponse:
     execution = _scoped_execution(db, project, run_id)
+    if kind in {"pdf", "zip", "professional-html", "professional-excel"}:
+        from app.services.execution_multi_device_reports import (
+            build_run_summary,
+            generate_professional_group_reports,
+        )
+
+        summary = build_run_summary(db, run_id=run_id, project_id=project.id)
+        payload = generate_professional_group_reports(db, summary=summary)
+        mapping = {
+            "pdf": payload.get("report_pdf"),
+            "zip": payload.get("report_zip"),
+            "professional-html": payload.get("report_html"),
+            "professional-excel": payload.get("report_excel"),
+        }
+        path = mapping.get(kind)
+        if not path or not Path(path).exists():
+            raise HTTPException(404, f"{kind} report not available")
+        media = {
+            "pdf": "application/pdf",
+            "zip": "application/zip",
+            "professional-html": "text/html",
+            "professional-excel": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        }.get(kind, "application/octet-stream")
+        return FileResponse(path, media_type=media, filename=Path(path).name)
+
     mapping = {
         "excel": execution.report_excel,
         "html": execution.report_html,

@@ -85,17 +85,41 @@ def test_stale_worker_not_reported_as_available():
 
 def test_connectivity_uses_single_snapshot(monkeypatch):
     from types import SimpleNamespace
-    calls = {"list_android": 0}
-    def _single_list(**kw):
-        calls["list_android"] += 1
-        assert calls["list_android"] == 1, "duplicate ADB enumeration"
-        return [SimpleNamespace(udid="X", status="connected", platform="android", name="Pixel", model="Pixel", os_version="14", locked_by=None, app_installed=True)]
+    from app.services import adb_transport, appium_session_manager
+
+    calls = {"refresh": 0}
+
+    def _single_refresh(app_package=None):
+        calls["refresh"] += 1
+        assert calls["refresh"] == 1, "duplicate ADB enumeration"
+        return {
+            "adb_path": "adb",
+            "devices": [
+                SimpleNamespace(
+                    udid="X",
+                    status="connected",
+                    platform="android",
+                    name="Pixel",
+                    os_version="14",
+                    app_installed=True,
+                )
+            ],
+        }
+
     monkeypatch.setattr(unified_connectivity, "adb_available", lambda: True)
     monkeypatch.setattr(unified_connectivity, "_devices_run", lambda cmd: SimpleNamespace(stdout="Android Debug Bridge version 1.0.41"))
-    monkeypatch.setattr(unified_connectivity, "_probe_appium_fast", lambda url, timeout=2.0: {"reachable": False, "ready": False, "detail": "unreachable"})
-    monkeypatch.setattr(unified_connectivity, "list_android_devices", _single_list)
+    monkeypatch.setattr(unified_connectivity, "_probe_appium_fast", lambda url, timeout=2.0, **kw: {"reachable": False, "ready": False, "detail": "unreachable"})
     monkeypatch.setattr(unified_connectivity, "list_workers", lambda db: [])
-    result = unified_connectivity.get_unified_connectivity(None)
-    assert calls["list_android"] == 1
+    monkeypatch.setattr(adb_transport, "refresh_live_android_devices", _single_refresh)
+    monkeypatch.setattr(
+        appium_session_manager,
+        "probe_android_device_health",
+        lambda udid, **kw: {"ok": True, "state": "ready", "detail": "ok", "checks": {"responsive": True}},
+    )
+    monkeypatch.setattr(appium_session_manager.GLOBAL_SLOT_MANAGER, "list_active_slots", lambda: [])
+    monkeypatch.setattr(appium_session_manager, "resolve_adb_binary", lambda: {"adb_path": "adb", "has_conflict": False})
+    unified_connectivity.invalidate_connectivity_cache()
+    result = unified_connectivity.get_unified_connectivity(None, force_refresh=True)
+    assert calls["refresh"] == 1
     assert result["device_counts"]["connected"] == 1
     assert result["execution_mode"]["local_ready"] is False

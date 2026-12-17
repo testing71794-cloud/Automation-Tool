@@ -19,3 +19,4 @@ itsdangerous==2.2.0
 cursor-sdk==1.5.5
 cryptography==51.0.1
 pypdf==7.3.0
+fpdf2==2.8.3

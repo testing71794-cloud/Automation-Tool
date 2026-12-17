@@ -177,3 +177,212 @@ def test_android_smoke_without_explicit_udid_keeps_adb_discovery(monkeypatch) ->
 
     assert result["ok"] is False
     assert result["detail"] == "No connected Android device detected by ADB."
+
+
+def test_ios_smoke_without_udid_asks_for_selected_iphone(monkeypatch) -> None:
+    monkeypatch.setattr(preflight_reconcile, "_probe_appium_status", lambda _url: (True, "2.19.0", {}))
+
+    result = script_execution_adapter.run_device_smoke_test(
+        platform="ios",
+        device_udid=None,
+        appium_url="http://100.73.70.14:4723/wd/hub",
+    )
+
+    assert result["ok"] is False
+    assert "Select a connected iPhone UDID" in result["detail"]
+    assert "Settings & Administration" not in result["detail"]
+
+
+def test_ios_preflight_connected_device_mentions_auto_session_on_start(monkeypatch) -> None:
+    class _Resp:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        @staticmethod
+        def json():
+            return {"value": {"ready": True, "build": {"version": "2.11.5"}}}
+
+    monkeypatch.setattr(remote_ios.httpx, "get", lambda *a, **k: _Resp())
+    pf = remote_ios.preflight_remote_ios(
+        appium_url="http://100.73.70.14:4723/wd/hub",
+        device_udid="00008030-000A0D3A222A802E",
+        configured_device_udid="00008030-000A0D3A222A802E",
+        connected_udids=["00008030-000A0D3A222A802E"],
+        case_ids=["AUTO-UI-0083"],
+        locator_ready=True,
+    )
+    by_name = {c.name: c for c in pf.checks}
+    assert pf.ok is True
+    assert by_name["iOS selected device"].ok is True
+    assert "automatically on Start Execution" in by_name["iOS selected device"].detail
+    assert "Remote Mac Appium" in by_name["Appium server"].detail
+
+
+def test_ios_app_config_rejects_android_package_reuse() -> None:
+    """iOS must not auto-populate bundle_id from the Android package / default package."""
+    from app.services.script_execution_adapter import resolve_execution_app_config
+
+    with SessionLocal() as db:
+        row = Project(
+            name="Sprocket Live Bundle Isolation",
+            slug=f"sprocket-bundle-{uuid4().hex[:8]}",
+            is_active=True,
+            app_package="com.caglobal.hp.sprocket",
+            bundle_id="com.caglobal.hp.sprocket",
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        cfg = resolve_execution_app_config(db, row, platform="ios")
+        assert cfg["bundle_id"] is None
+        assert cfg["app_package"] is None
+        assert cfg["android_package_collision"] is True
+        assert cfg["sources"].get("bundle_id") == "rejected_android_package_reuse"
+
+        cfg_and = resolve_execution_app_config(db, row, platform="android")
+        assert cfg_and["app_package"] == "com.caglobal.hp.sprocket"
+        assert cfg_and["bundle_id"] is None
+
+
+def test_match_installed_ios_bundle_uses_device_evidence_only() -> None:
+    apps = [
+        {"bundle_id": "com.other.app", "name": "Other"},
+        {"bundle_id": "com.sprocket.panoramas", "name": "HP Sprocket Panorama"},
+    ]
+    hit = remote_ios.match_installed_ios_bundle(
+        apps,
+        configured_bundle_id=None,
+        project_name_hint="Test demo New Sprocket Live",
+    )
+    assert hit["matched"] is True
+    assert hit["bundle_id"] == "com.sprocket.panoramas"
+
+    missing = remote_ios.match_installed_ios_bundle(
+        apps,
+        configured_bundle_id="com.caglobal.hp.sprocket",
+        project_name_hint="Test demo New Sprocket Live",
+    )
+    assert missing["matched"] is False
+    assert missing["reason"] == "configured_missing"
+
+
+def test_empty_ios_app_listing_is_inconclusive_when_bundle_configured(monkeypatch) -> None:
+    """devicectl often returns [] — do not hard-fail as 'not installed' when Bundle ID is set."""
+    project = _project()
+    project.bundle_id = "com.sprocket.panoramas"
+    monkeypatch.setattr(
+        remote_ios,
+        "list_installed_ios_apps_via_ssh",
+        lambda **_k: {
+            "ok": True,
+            "apps": [],
+            "count": 0,
+            "raw_listed_count": 0,
+            "method": "devicectl",
+            "error": None,
+        },
+    )
+    monkeypatch.setattr(remote_ios, "get_global_ios_ssh_user", lambda _db: "pratima")
+    with SessionLocal() as db:
+        out = remote_ios.validate_ios_app_on_device(
+            db,
+            project=project,
+            appium_url="http://100.73.70.14:4723/wd/hub",
+            device_udid="00008030-000A0D3A222A802E",
+            bundle_id="com.sprocket.panoramas",
+        )
+    assert out["ok"] is True
+    assert out["installed"] is None
+    assert "incomplete listing" in (out["detail"] or "").lower() or "0 apps" in (out["detail"] or "")
+
+
+def test_empty_ios_app_listing_requires_bundle_id_when_missing(monkeypatch) -> None:
+    project = _project()
+    project.app_package = "com.caglobal.hp.sprocket"
+    project.bundle_id = None
+    monkeypatch.setattr(
+        remote_ios,
+        "list_installed_ios_apps_via_ssh",
+        lambda **_k: {
+            "ok": True,
+            "apps": [],
+            "count": 0,
+            "raw_listed_count": 0,
+            "method": "devicectl",
+            "error": None,
+        },
+    )
+    monkeypatch.setattr(remote_ios, "get_global_ios_ssh_user", lambda _db: "pratima")
+    with SessionLocal() as db:
+        out = remote_ios.validate_ios_app_on_device(
+            db,
+            project=project,
+            appium_url="http://100.73.70.14:4723/wd/hub",
+            device_udid="00008030-000A0D3A222A802E",
+            bundle_id=None,
+        )
+    assert out["ok"] is False
+    assert out["installed"] is None
+    assert "Bundle ID is not configured" in (out["detail"] or "")
+
+
+def test_ssh_xctrace_offline_section_not_marked_connected(monkeypatch) -> None:
+    sample = """
+== Devices ==
+CA's iPhone 11 pro max (26.5.2) (00008030-000A0D3A222A802E)
+iPhone 12 Mini Cyan (18.6) (00008101-001621D414E0001E)
+
+== Devices Offline ==
+Ca's iPhone Xr (18.7.12) (00008020-000275D0220B002E)
+iPhone 14 White (18.6.2) (00008110-0012644802F8401E)
+
+== Simulators ==
+iPhone 16 Simulator (18.0) (12ACF581-4A61-493B-9EE8-9CCC424674B9)
+"""
+
+    class _Proc:
+        returncode = 0
+        stdout = sample
+        stderr = ""
+
+    def _fake_run(argv, **_kwargs):
+        # First command idevice_id fails; second xctrace succeeds.
+        if argv and argv[-1] == "devices":
+            return _Proc()
+        return type("P", (), {"returncode": 1, "stdout": "", "stderr": "missing"})()
+
+    monkeypatch.setattr(remote_ios.subprocess, "run", _fake_run)
+    rows = remote_ios._ssh_list_ios_udids(host="100.73.70.14", user="pratima")
+    by_udid = {r["udid"]: r for r in rows}
+    assert by_udid["00008030-000A0D3A222A802E"]["status"] == "connected"
+    assert by_udid["00008101-001621D414E0001E"]["status"] == "connected"
+    assert by_udid["00008020-000275D0220B002E"]["status"] == "offline"
+    assert by_udid["00008110-0012644802F8401E"]["status"] == "offline"
+    assert "12ACF581-4A61-493B-9EE8-9CCC424674B9" not in by_udid
+
+
+def test_unified_preflight_message_leads_with_failed_checks() -> None:
+    msg = script_execution_adapter._format_unified_preflight_message(
+        preflight_ok=False,
+        preflight_by_device={
+            "udid-1": {
+                "ok": False,
+                "checks": [
+                    {"name": "Appium", "ok": True, "detail": "ready"},
+                    {
+                        "name": "iOS app installed",
+                        "ok": False,
+                        "detail": "iOS Bundle ID is not configured for this project.",
+                        "remediation": "Enter the exact iOS bundle ID.",
+                    },
+                ],
+            }
+        },
+        executable_count=8,
+        blocked_count=0,
+        manual_excluded=0,
+        target_count=1,
+    )
+    assert "iOS Bundle ID is not configured" in msg
+    assert "Plan: 8 executable, 0 blocked" in msg
+    assert not msg.startswith("Preflight reported issues")

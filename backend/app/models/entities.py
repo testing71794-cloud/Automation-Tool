@@ -283,6 +283,7 @@ class Execution(Base):
     retry_of_run_id: Mapped[str | None] = mapped_column(String(64), index=True)
     reset_strategy: Mapped[str | None] = mapped_column(String(64), default="clean_run_start")
     clean_state_json: Mapped[str | None] = mapped_column(Text)
+    batch_id: Mapped[str | None] = mapped_column(String(64), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     project: Mapped[Project] = relationship()

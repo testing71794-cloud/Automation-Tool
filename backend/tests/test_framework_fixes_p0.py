@@ -513,10 +513,16 @@ def test_transient_splash_capture_avoids_second_lookup_and_downstream_independen
     ns = _load_helpers_ns()
 
     class SplashDriver:
-        def __init__(self, *, expose_splash: bool):
-            self.capabilities = {"platformName": "Android", "appPackage": "com.example.app"}
+        def __init__(self, *, expose_splash: bool, package_qualified_only: bool = False):
+            self.capabilities = {
+                "platformName": "Android",
+                "appPackage": "com.example.app",
+                "appActivity": ".Splash",
+            }
             self.expose_splash = expose_splash
+            self.package_qualified_only = package_qualified_only
             self.calls = 0
+            self.activate_calls = 0
 
         def terminate_app(self, *_a):
             pass
@@ -525,7 +531,7 @@ def test_transient_splash_capture_avoids_second_lookup_and_downstream_independen
             pass
 
         def activate_app(self, *_a):
-            pass
+            self.activate_calls += 1
 
         def update_settings(self, *_a):
             pass
@@ -533,13 +539,17 @@ def test_transient_splash_capture_avoids_second_lookup_and_downstream_independen
         def find_elements(self, _by, value):
             self.calls += 1
             el = SimpleNamespace(is_displayed=lambda: True)
-            if value == "launch_splash_logo_sense":
-                # Visible only on very first poll; disappears immediately after!
-                if self.expose_splash and self.calls <= 2:
+            bare_splash = "launch_splash_logo_sense"
+            qual_splash = "com.example.app:id/launch_splash_logo_sense"
+            if value in {bare_splash, qual_splash}:
+                if self.package_qualified_only and value == bare_splash:
+                    return []
+                # Visible only on very first polls; disappears immediately after!
+                if self.expose_splash and self.calls <= 4:
                     return [el]
                 return []
             if value == "onboarding_step_1_title":
-                return [el] if self.calls > 2 or not self.expose_splash else []
+                return [el] if self.calls > 4 or not self.expose_splash else []
             return []
 
     nav_splash = [
@@ -561,6 +571,11 @@ def test_transient_splash_capture_avoids_second_lookup_and_downstream_independen
     assert ns["assert_transient_captured"](drv_ok, "ID", "launch_splash_logo_sense", label="launch_splash_logo_sense") is True
     ns["assert_screen_loaded"](drv_ok, [("ID", "launch_splash_logo_sense", "launch_splash_logo_sense")], label="ON_06A", is_transient=True)
     assert drv_ok.calls == calls_after_nav
+
+    # Native Android splash exposes package-qualified resource-id under disableIdLocatorAutocompletion
+    drv_qual = SplashDriver(expose_splash=True, package_qualified_only=True)
+    ns["run_navigation_path"](drv_qual, nav_splash, dedicated_objective=True)
+    assert ns["assert_transient_captured"](drv_qual, "ID", "launch_splash_logo_sense", label="launch_splash_logo_sense") is True
 
     # If splash never appeared before downstream appeared, dedicated objective fails honestly
     drv_miss = SplashDriver(expose_splash=False)
@@ -594,8 +609,10 @@ def test_fixture_preflight_resolution_and_redaction(tmp_path: Path):
         environ={},
     )
     assert pf_missing["ok"] is False
-    assert set(pf_missing["missing_fixtures"]) == {"FIXTURE_EXISTING_EMAIL", "FIXTURE_VALID_PASSWORD"}
-    assert pf_missing["sources"]["FIXTURE_UNREGISTERED_EMAIL"] == "synthetic_approved"
+    assert set(pf_missing["missing_fixtures"]) == {
+        "FIXTURE_EXISTING_EMAIL", "FIXTURE_VALID_PASSWORD", "FIXTURE_UNREGISTERED_EMAIL"
+    }
+    assert pf_missing["sources"]["FIXTURE_UNREGISTERED_EMAIL"] == "missing"
     assert pf_missing["sources"]["FIXTURE_INVALID_PASSWORD"] == "synthetic_approved"
 
     # Configured local file resolves credentials and redacts secrets cleanly; synthetic signup uses Date.now()-style epoch ms
@@ -608,9 +625,10 @@ def test_fixture_preflight_resolution_and_redaction(tmp_path: Path):
         json.dumps({"login": {"email": "qa@example.com", "password": "SuperSecretPassword!"}, "signup": {"email_template": "appium.signup.{suffix}@yopmail.com"}}),
         encoding="utf-8",
     )
-    e1 = format_synthetic_signup_email("appium.signup.{suffix}@yopmail.com")
-    e2 = format_synthetic_signup_email("appium.signup.{suffix}@yopmail.com")
-    assert e1 != e2 and re.match(r"^appium\.signup\.\d{12,}@yopmail\.com$", e1)
+    e1 = format_synthetic_signup_email("appium.signup.{suffix}@yopmail.com", device_udid="ZA222RFQ75", run_id="run-a", case_id="AUTO-UI-0100")
+    e2 = format_synthetic_signup_email("appium.signup.{suffix}@yopmail.com", device_udid="16091FDD4004N6", run_id="run-b", case_id="AUTO-UI-0100")
+    assert e1 != e2
+    assert re.match(r"^appium\.signup\.[a-z0-9]{1,8}\.[a-z0-9]{1,8}\.[a-z0-9]{1,10}\.\d{12,}\.[a-f0-9]{10}@yopmail\.com$", e1)
     res = resolve_fixture_values(None, None, ["FIXTURE_EXISTING_EMAIL", "FIXTURE_VALID_PASSWORD", "FIXTURE_SIGNUP_EMAIL"], local_config_path=cfg, environ={})
     assert res["missing"] == []
     assert res["resolved_env"]["FIXTURE_EXISTING_EMAIL"] == "qa@example.com"

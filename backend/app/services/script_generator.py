@@ -1306,6 +1306,7 @@ def _compile_semantic_script(
     body_lines: list[str] = []
     action_count = 0
     assertion_count = 0
+    inline_assertion_indices: set[int] = set()
 
     def _is_submit_action_dict(act: dict[str, Any]) -> bool:
         if str(act.get("kind") or "").strip().lower() != "tap":
@@ -1408,7 +1409,60 @@ def _compile_semantic_script(
 
     # 2. Actions phase (real Appium interactions)
     did_enter_text = False
-    for act in effective_actions:
+    def _emit_after_action_assertions(action_index: int) -> None:
+        """Emit objective assertions immediately after their referenced action."""
+        nonlocal assertion_count
+        for assertion_index, assertion in enumerate(raw_assertions):
+            if not isinstance(assertion, dict):
+                continue
+            if str(assertion.get("phase") or "").strip().lower() != "after_action":
+                continue
+            try:
+                target_index = int(assertion.get("after_action_index"))
+            except (TypeError, ValueError):
+                continue
+            if target_index != action_index:
+                continue
+            kind = str(assertion.get("kind") or "").strip().lower()
+            key = str(assertion.get("locator_key") or assertion.get("element_key") or "").strip()
+            locator = _resolve_locator(by_key, key)
+            if locator is None:
+                missing_locators.append(key or f"after-action {kind} locator")
+                inline_assertion_indices.add(assertion_index)
+                continue
+            if kind == "password_masked":
+                body_lines.append(
+                    f"    assert_password_masked(driver, {locator.strategy!r}, {locator.value!r}, "
+                    f"expected={bool(assertion.get('expected'))!r}, label={locator.element_key!r})"
+                )
+            elif kind in {"visible", "error_visible"}:
+                body_lines.append(
+                    f"    assert_visible(driver, {locator.strategy!r}, {locator.value!r}, label={locator.element_key!r})"
+                )
+            elif kind in {"not_visible", "hidden"}:
+                body_lines.append(
+                    f"    assert_not_visible(driver, {locator.strategy!r}, {locator.value!r}, label={locator.element_key!r})"
+                )
+            elif kind in {"enabled", "editable"}:
+                body_lines.append(
+                    f"    assert_enabled(driver, {locator.strategy!r}, {locator.value!r}, label={locator.element_key!r})"
+                )
+            elif kind in {"disabled", "visible_and_disabled", "disabled_control"}:
+                if kind == "visible_and_disabled":
+                    body_lines.append(
+                        f"    assert_visible(driver, {locator.strategy!r}, {locator.value!r}, label={locator.element_key!r})"
+                    )
+                body_lines.append(
+                    f"    assert_disabled(driver, {locator.strategy!r}, {locator.value!r}, label={locator.element_key!r})"
+                )
+            else:
+                unsupported_steps.append(f"Unsupported after-action assertion kind '{kind}'")
+                inline_assertion_indices.add(assertion_index)
+                continue
+            assertion_count += 1
+            inline_assertion_indices.add(assertion_index)
+
+    for action_index, act in enumerate(effective_actions, start=1):
         if not isinstance(act, dict):
             continue
         akind = str(act.get("kind") or "").strip().lower()
@@ -1576,10 +1630,56 @@ def _compile_semantic_script(
                 if did_enter_text or entered_input_keys:
                     body_lines.append("    hide_keyboard(driver)")
                     did_enter_text = False
+                for assertion_index, pre_assertion in enumerate(raw_assertions):
+                    if not isinstance(pre_assertion, dict) or str(pre_assertion.get("phase") or "").lower() != "before_submit":
+                        continue
+                    before_key = str(pre_assertion.get("before_action_locator_key") or pre_assertion.get("locator_key") or "").strip()
+                    action_key = str(act.get("locator_key") or act.get("automation_id") or "").strip()
+                    if before_key and before_key != action_key:
+                        continue
+                    assertion_kind = str(pre_assertion.get("kind") or "").strip().lower()
+                    assertion_key = str(pre_assertion.get("locator_key") or before_key).strip()
+                    assertion_locator = _resolve_locator(by_key, assertion_key)
+                    if assertion_locator is None:
+                        missing_locators.append(assertion_key or "pre-submit assertion locator")
+                        inline_assertion_indices.add(assertion_index)
+                        continue
+                    if assertion_kind == "enabled":
+                        body_lines.append(
+                            f"    assert_enabled(driver, {assertion_locator.strategy!r}, {assertion_locator.value!r}, label={assertion_locator.element_key!r})"
+                        )
+                    elif assertion_kind == "visible":
+                        body_lines.append(
+                            f"    assert_visible(driver, {assertion_locator.strategy!r}, {assertion_locator.value!r}, label={assertion_locator.element_key!r})"
+                        )
+                    elif assertion_kind == "visible_and_enabled":
+                        body_lines.append(
+                            f"    assert_visible(driver, {assertion_locator.strategy!r}, {assertion_locator.value!r}, label={assertion_locator.element_key!r})"
+                        )
+                        body_lines.append(
+                            f"    assert_enabled(driver, {assertion_locator.strategy!r}, {assertion_locator.value!r}, label={assertion_locator.element_key!r})"
+                        )
+                    elif assertion_kind in {"input_accepted", "boundary_accepted"}:
+                        body_lines.append(
+                            f"    assert_enabled(driver, {assertion_locator.strategy!r}, {assertion_locator.value!r}, label={assertion_locator.element_key!r})"
+                        )
+                        error_locs = _resolve_flow_error_locators(own_screen_locs or locators, screen_locs_map)
+                        for error_locator in error_locs[:3]:
+                            body_lines.append(
+                                f"    assert_not_visible(driver, {error_locator.strategy!r}, {error_locator.value!r}, label={error_locator.element_key!r})"
+                            )
+                    else:
+                        unsupported_steps.append(
+                            f"Unsupported before-submit assertion kind '{assertion_kind}'"
+                        )
+                    if assertion_kind in {"enabled", "visible", "visible_and_enabled", "input_accepted", "boundary_accepted"}:
+                        assertion_count += 1
+                    inline_assertion_indices.add(assertion_index)
             body_lines.append(
                 f"    tap(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
             )
             action_count += 1
+            _emit_after_action_assertions(action_index)
         elif akind in {"type", "input", "enter", "fill"}:
             data_obj = act.get("data") if isinstance(act.get("data"), dict) else {}
             sample_val = act.get("sample")
@@ -1643,18 +1743,40 @@ def _compile_semantic_script(
                 f"    toggle_control(driver, {loc.strategy!r}, {loc.value!r}, label={loc.element_key!r})"
             )
             action_count += 1
+            _emit_after_action_assertions(action_index)
         elif akind == "select":
             opt = act.get("option_text")
             body_lines.append(
                 f"    select_option(driver, {loc.strategy!r}, {loc.value!r}, option_text={opt!r}, label={loc.element_key!r})"
             )
             action_count += 1
+            _emit_after_action_assertions(action_index)
         else:
             unsupported_steps.append(f"Unsupported action kind '{akind}' on '{lkey}'")
 
     if did_enter_text:
         body_lines.append("    hide_keyboard(driver)")
         did_enter_text = False
+
+    for assertion_index, pre_assertion in enumerate(raw_assertions):
+        if (
+            isinstance(pre_assertion, dict)
+            and str(pre_assertion.get("phase") or "").lower() == "before_submit"
+            and assertion_index not in inline_assertion_indices
+        ):
+            unsupported_steps.append(
+                f"Pre-submit assertion '{pre_assertion.get('kind')}' has no matching executable submit action"
+            )
+            inline_assertion_indices.add(assertion_index)
+        elif (
+            isinstance(pre_assertion, dict)
+            and str(pre_assertion.get("phase") or "").lower() == "after_action"
+            and assertion_index not in inline_assertion_indices
+        ):
+            unsupported_steps.append(
+                f"After-action assertion '{pre_assertion.get('kind')}' has no matching executable action"
+            )
+            inline_assertion_indices.add(assertion_index)
 
     # 3. Assertions phase (real Appium assertions)
     fixture_data = structured.get("case_specific_test_data") or {}
@@ -1664,6 +1786,8 @@ def _compile_semantic_script(
     )
     for index, asrt in enumerate(raw_assertions):
         if not isinstance(asrt, dict):
+            continue
+        if index in inline_assertion_indices:
             continue
         askind = str(asrt.get("kind") or "").strip().lower()
         if askind == "keyboard_visible":
@@ -1688,7 +1812,25 @@ def _compile_semantic_script(
             )
             assertion_count += 1
             continue
+        if askind in {"hyperlink_opened", "hyperlink_open_success", "destination_opened"}:
+            body_lines.append(
+                f"    assert_hyperlink_destination_opened(driver, timeout=12, label={str(asrt.get('label') or asrt.get('screen_code') or case.case_id)!r})"
+            )
+            assertion_count += 1
+            continue
         if askind == "screen_visible":
+            # QA-approved hyperlink-open cases verify page-open success without destination IDs.
+            dest_policy = str(
+                (structured.get("metadata") or {}).get("destination_verification")
+                or structured.get("destination_verification")
+                or ""
+            ).strip().casefold()
+            if dest_policy in {"hyperlink_open_success", "hyperlink_opened", "no_target_screen_ids", "link_opens_page"}:
+                body_lines.append(
+                    f"    assert_hyperlink_destination_opened(driver, timeout=12, label={str(asrt.get('screen_code') or case.case_id)!r})"
+                )
+                assertion_count += 1
+                continue
             screen_code = asrt.get("screen_code")
             code_map = screen_id_by_code or {}
             base_code = str(screen_code or "").split("__")[0]
@@ -2199,6 +2341,7 @@ def _compile_semantic_script(
         "    assert_keyboard_shown,\n"
         "    assert_no_unintended_navigation,\n"
         "    assert_not_visible,\n"
+        "    assert_hyperlink_destination_opened,\n"
         "    assert_password_masked,\n"
         "    assert_screen_loaded,\n"
         "    assert_text_contains,\n"
@@ -2321,12 +2464,19 @@ def _compile_semantic_script(
             and exec_path[-1].get("kind") in {"verify_screen", "sync_target"}
             and exec_path[-1].get("is_transient")
         )
+        _objective_text = f"{case.title or ''} {case.scenario or ''}"
         _is_permission_objective = bool(
             re.search(
-                r"\b(permission|allow|deny|don'?t\s+allow|notifications?\s+prompt|bluetooth\s+permission)\b",
-                f"{case.title or ''} {case.scenario or ''} {case.steps or ''}",
+                r"\b(deny|denied|don'?t\s+allow|do\s+not\s+allow|reject|refuse|without\s+granting|permission\s+denied|decline)\b",
+                _objective_text,
                 re.IGNORECASE,
             )
+            or re.search(
+                r"\b(verify|validate|test).{0,50}\b(notification|permissions?)\s+(prompt|dialog|popup|denial)\b",
+                _objective_text,
+                re.IGNORECASE,
+            )
+            or re.search(r"\bpermission\s+(denial|denied|negative|validation)\b", _objective_text, re.IGNORECASE)
         )
         if nav_path:
             _nav_kwargs: list[str] = []
@@ -2505,6 +2655,7 @@ def pytest_addoption(parser):
     parser.addoption("--app-path", action="store", default=os.getenv("MAP_APP_PATH"))
     parser.addoption("--system-port", action="store", default=os.getenv("MAP_SYSTEM_PORT"))
     parser.addoption("--wda-local-port", action="store", default=os.getenv("MAP_WDA_LOCAL_PORT"))
+    parser.addoption("--derived-data-path", action="store", default=os.getenv("MAP_DERIVED_DATA_PATH"))
 
 
 @pytest.fixture(scope="session")
@@ -2553,6 +2704,7 @@ def driver(request):
         bundle = request.config.getoption("--bundle-id")
         app = request.config.getoption("--app-path")
         wda_port = request.config.getoption("--wda-local-port")
+        derived_data = request.config.getoption("--derived-data-path")
         if bundle:
             options.set_capability("appium:bundleId", bundle)
         if app:
@@ -2562,8 +2714,12 @@ def driver(request):
                 options.set_capability("appium:wdaLocalPort", int(wda_port))
             except ValueError:
                 pass
+        if derived_data:
+            options.set_capability("appium:derivedDataPath", str(derived_data))
         options.set_capability("appium:autoLaunch", False)
-        options.set_capability("appium:noReset", True)
+        # XCUITest resets app data for the default clean-state run. Preserve state
+        # only when the QA-authorized adapter explicitly sets the environment flag.
+        options.set_capability("appium:noReset", os.getenv("MAP_PRESERVE_APP_STATE") == "1")
         options.set_capability("appium:newCommandTimeout", 180)
 
     drv = None
@@ -3033,6 +3189,12 @@ def is_script_stale(case: TestCase, script: GeneratedScript | None) -> bool:
         return True
     if not script.syntax_valid:
         return True
+    # A case row's updated_at changes for metadata and workflow bookkeeping too.
+    # When a generator recorded a content signature, compare the executable case
+    # fields directly so unrelated row updates do not stale an otherwise current script.
+    recorded_sig = _script_metadata(script).get("case_content_sig")
+    if recorded_sig:
+        return str(recorded_sig) != _case_content_sig(case)
     if case.updated_at and script.updated_at and case.updated_at > script.updated_at:
         return True
     return False

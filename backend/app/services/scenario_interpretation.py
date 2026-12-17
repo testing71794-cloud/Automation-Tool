@@ -78,6 +78,8 @@ _PERSIST_BACK_FIELDS = re.compile(
     r"back\s+button\s+sends\s+user\s+back\s+to\s+(?P<target>[A-Z0-9_.:-]+[^\n,;]*)\s+with\s+the\s+(?P<what>previously\s+filled\s+form\s+fields\s+maintained)",
     re.I,
 )
+_SOCIAL_PROVIDER_ACTION = re.compile(r"\b(?P<mode>sign\s*up|log\s*in)\s+with\s+(?P<provider>google|facebook|apple)\b", re.I)
+_SOCIAL_PROVIDER_CONTINUE = re.compile(r"\bcontinue\s+with\s+(?P<provider>google|facebook|apple)\b", re.I)
 _PERMISSION_ALLOW = re.compile(
     r"if\s+a\s+system\s+permission\s+popup\s+appears\s+before\s+reaching\s+(?P<target>[^,]+),\s*handle\s+it\s+by\s+tapping\s+allow[^.]*(?:and\s+then\s+verify\s+[^\n.]+)?",
     re.I,
@@ -140,7 +142,13 @@ def _state_key(value: str) -> str:
     return "disabled" if value.casefold() == "inactive" else value.casefold()
 
 
-def derive_deterministic_scenarios(evidence_rows: list[tuple[str, str, Any, str | None]]) -> list[tuple[str, str, dict[str, Any], str | None]]:
+def derive_deterministic_scenarios(
+    evidence_rows: list[tuple[str, str, Any, str | None]],
+    *,
+    screen_platforms: list[str] | None = None,
+    screen_name: str | None = None,
+    screen_code: str | None = None,
+) -> list[tuple[str, str, dict[str, Any], str | None]]:
     """Return (source kind, ref, scenario payload, default family) tuples."""
     output: list[tuple[str, str, dict[str, Any], str | None]] = []
     seen: set[tuple[str, str, str]] = set()
@@ -338,6 +346,11 @@ def derive_deterministic_scenarios(evidence_rows: list[tuple[str, str, Any, str 
                     [f"Back returns to {per_target} with previously filled form fields maintained."],
                     objective=f"Verify form field persistence across back navigation to {per_target}.",
                 )
+                # The source requirement includes a pre-existing form state. The resolver
+                # validates that the approved launch route actually reaches an editable
+                # form before it accepts this scenario.
+                per_scen["requires_prior_form_entry"] = True
+                per_scen["return_screen_code"] = per_target
                 if per_key not in seen:
                     seen.add(per_key)
                     per_scen["_dedupe_key"] = per_key
@@ -463,6 +476,85 @@ def derive_deterministic_scenarios(evidence_rows: list[tuple[str, str, Any, str 
             # the trigger itself is unspecified, emit a contextual QA gap instead of a case.
             if re.search(r"(?:fields?).{0,30}remain(?:s)? filled|button remains active|able to reattempt", sentence, re.I):
                 continue
+    # Correlate Figma's provider control with approved QA platform support and outcomes.
+    # Third-party authorization stays a valid manual case; app-side provider behavior is
+    # generated only for providers present in both evidence sources.
+    supported: dict[str, dict[str, tuple[str, str]]] = {"android": {}, "ios": {}}
+    for kind, qa_ref, raw, _family in evidence_rows:
+        if kind != "approved_qa":
+            continue
+        answer = _text(raw, kind=kind)
+        if not re.search(r"successful\s+authorization", answer, re.I) or not re.search(r"third.party", answer, re.I):
+            continue
+        for platform in ("android", "ios"):
+            match = re.search(rf"\b{platform}\s+supports\s+([^\n.]+)", answer, re.I)
+            if not match:
+                continue
+            for provider in ("google", "facebook", "apple"):
+                if re.search(rf"\b{provider}\b", match.group(1), re.I):
+                    supported[platform][provider] = (qa_ref, answer)
+
+    allowed_platforms = {str(p).strip().lower() for p in (screen_platforms or ("android", "ios"))}
+    for kind, figma_ref, raw, _family in evidence_rows:
+        if kind not in {"figma", "figma_element"} or not str(figma_ref).startswith("figma_element_node:"):
+            continue
+        quote = _text(raw, kind=kind).strip()
+        action = _SOCIAL_PROVIDER_ACTION.search(quote)
+        if action:
+            mode = "Sign Up" if re.sub(r"\s+", "", action.group("mode").lower()) == "signup" else "Log In"
+            provider = action.group("provider").lower()
+        else:
+            continue_action = _SOCIAL_PROVIDER_CONTINUE.search(quote)
+            if not continue_action:
+                continue
+            # Figma screen labels commonly embed the intent after an underscored
+            # screen code (for example, ON_03A_Log In Options). Normalize those
+            # separators before deciding whether a generic "Continue with X"
+            # control is a log-in or sign-up entry point.
+            context = re.sub(r"[_-]+", " ", f"{screen_name or ''} {screen_code or ''}")
+            intents = set()
+            if re.search(r"\b(sign\s*up|signup|registration)\b", context, re.I):
+                intents.add("Sign Up")
+            if re.search(r"\b(log\s*in|login|sign\s*in)\b", context, re.I):
+                intents.add("Log In")
+            if len(intents) != 1:
+                continue
+            mode = next(iter(intents))
+            provider = continue_action.group("provider").lower()
+        for platform in sorted(allowed_platforms.intersection({"android", "ios"})):
+            qa_pair = supported.get(platform, {}).get(provider)
+            if not qa_pair:
+                continue
+            qa_ref, qa_answer = qa_pair
+            qa_outcome = next((s for s in _sentences(qa_answer) if re.search(r"successful\s+authorization", s, re.I)), "")
+            target_match = _SCREEN_CODE.search(qa_outcome or qa_answer)
+            scenario = _make(
+                figma_ref,
+                quote,
+                "integration",
+                f"Complete {mode} with {provider.title()} authorization ({platform})",
+                [
+                    f"Tap the Figma-mapped {provider.title()} {mode.lower()} control.",
+                    f"Complete authorization on the {provider.title()} third-party screen and return to the application.",
+                ],
+                [f"Successful {provider.title()} authorization reaches the approved logged-in Home screen."],
+                pre=[f"A QA-approved {provider.title()} test account is available for manual authorization."],
+                objective=f"Verify the approved {provider.title()} {mode.lower()} outcome on {platform}.",
+            )
+            scenario["source_refs"] = [figma_ref, qa_ref]
+            scenario["source_quotes"] = [quote, qa_outcome or qa_answer]
+            scenario["platforms"] = [platform]
+            scenario["target_screen_code"] = target_match.group(0) if target_match else None
+            scenario["subject"] = f"{mode} with {provider.title()}"
+            scenario["requires_manual_execution"] = True
+            scenario["manual_execution_reason"] = "Approved QA identifies external authorization screens as third-party screens."
+            scenario["test_type_override"] = "Positive"
+            key = ("integration", mode.lower(), provider, platform)
+            if key not in seen:
+                seen.add(key)
+                scenario["_dedupe_key"] = key
+                output.append((kind, figma_ref, scenario, "integration"))
+
     # Join approved DFD conditional outcomes to matching Figma-derived cases without
     # turning navigation-only edges into duplicate test cases.
     for kind, ref, raw, _ in evidence_rows:
@@ -500,7 +592,33 @@ def interpret_with_ai_if_needed(
     deterministic: list[tuple[str, str, dict[str, Any], str | None]], screen_code: str,
 ) -> tuple[list[tuple[str, str, dict[str, Any], str | None]], list[str]]:
     """Optional semantic pass; disabled/unconfigured providers return without side effects."""
-    if deterministic:
+    # Let optional semantic interpretation inspect evidence not already consumed by
+    # deterministic builders. Returning just because one deterministic scenario exists
+    # can hide independent lifecycle/network/permission rules in the same evidence set.
+    covered_quotes: dict[str, list[str]] = {}
+    for _, _, spec, _ in deterministic:
+        refs = spec.get("source_refs") or []
+        quotes = spec.get("source_quotes") or []
+        for ref, quote in zip(refs, quotes):
+            clean = re.sub(r"\s+", " ", str(quote or "").strip().casefold())
+            if clean:
+                covered_quotes.setdefault(str(ref), []).append(clean)
+    uncovered_rows: list[tuple[str, str, Any, str | None]] = []
+    for kind, ref, raw, family in evidence_rows:
+        body = _text(raw).strip()
+        if not body:
+            continue
+        relevant = []
+        for sentence in _sentences(body):
+            if not _SEMANTIC_SIGNAL.search(sentence):
+                continue
+            normalized = re.sub(r"\s+", " ", sentence.strip().casefold())
+            if any(quote in normalized or normalized in quote for quote in covered_quotes.get(str(ref), [])):
+                continue
+            relevant.append(sentence.strip())
+        if relevant:
+            uncovered_rows.append((kind, ref, "\n".join(relevant), family))
+    if not uncovered_rows:
         return [], []
     from app.services.ai import config_store
     if not config_store.module_availability(db, "scenario_interpretation")["available"]:
@@ -512,7 +630,7 @@ def interpret_with_ai_if_needed(
         AiRequest.module == "scenario_interpretation",
         AiRequest.task == "derive_functional_scenarios",
         AiRequest.status.in_(("failed", "quota_exhausted")),
-        AiRequest.error_code.in_(("provider_error", "quota_exceeded", "auth_failed")),
+        AiRequest.error_code.in_(("provider_error", "quota_exceeded", "quota_exhausted", "auth_failed")),
     ).order_by(AiRequest.id.desc()))
     if recent_failure is not None and recent_failure.created_at:
         created = recent_failure.created_at
@@ -522,7 +640,7 @@ def interpret_with_ai_if_needed(
             return [], []
     evidence = []
     budget = 0
-    for kind, ref, raw, _ in evidence_rows:
+    for kind, ref, raw, _ in uncovered_rows:
         body = _text(raw).strip()
         if not body:
             continue
@@ -552,7 +670,7 @@ def interpret_with_ai_if_needed(
     )
     if not outcome.ok or not outcome.data:
         return [], []
-    allowed = {x[1]: _text(x[2]) for x in evidence_rows}
+    allowed = {x[1]: _text(x[2]) for x in uncovered_rows}
     results = []
     for item in outcome.data.get("scenarios", []):
         refs, quotes = item.get("evidence_refs") or [], item.get("source_quotes") or []

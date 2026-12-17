@@ -5,6 +5,7 @@ import json
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from openpyxl import Workbook
 from sqlalchemy import select
@@ -511,3 +512,54 @@ def generate_all_reports(db: Session, execution: Execution) -> Execution:
     db.commit()
     db.refresh(execution)
     return execution
+
+
+def generate_batch_consolidated_reports(
+    db: Session,
+    *,
+    batch_id: str,
+    project_id: int | None = None,
+) -> dict[str, Any]:
+    """Build consolidated professional HTML/Excel/PDF/ZIP for a multi-device batch.
+
+    Individual per-run reports remain authoritative; this adds a batch-level rollup only.
+    """
+    from app.services.execution_multi_device_reports import (
+        build_batch_summary,
+        generate_professional_group_reports,
+    )
+
+    if not batch_id:
+        raise ValueError("batch_id is required")
+    summary = build_batch_summary(db, batch_id=batch_id, project_id=project_id)
+    professional = generate_professional_group_reports(db, summary=summary)
+    # Keep stable legacy filenames as copies for existing UI links.
+    import shutil
+
+    out_dir = settings.reports_dir / batch_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    legacy_html = out_dir / "batch_report.html"
+    legacy_excel = out_dir / "batch_report.xlsx"
+    if professional.get("report_html"):
+        shutil.copy2(professional["report_html"], legacy_html)
+    if professional.get("report_excel"):
+        shutil.copy2(professional["report_excel"], legacy_excel)
+    return {
+        "batch_id": batch_id,
+        "platforms": professional.get("platforms") or [],
+        "totals": {
+            "runs": len(professional.get("devices") or []),
+            "passed": (professional.get("overall") or {}).get("passed", 0),
+            "failed": (professional.get("overall") or {}).get("failed", 0),
+            "blocked": (professional.get("overall") or {}).get("blocked", 0),
+            "skipped": (professional.get("overall") or {}).get("skipped", 0),
+            "error_infra": (professional.get("overall") or {}).get("error_infra", 0),
+            "total": (professional.get("overall") or {}).get("total_device_executions", 0),
+        },
+        "runs": professional.get("devices") or [],
+        "report_excel": str(legacy_excel),
+        "report_html": str(legacy_html),
+        "report_pdf": professional.get("report_pdf"),
+        "report_zip": professional.get("report_zip"),
+        "summary": professional,
+    }

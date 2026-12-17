@@ -507,6 +507,7 @@ class ExecutionOut(BaseModel):
     app_build_path: str | None = None
     execution_mode: str | None = "protected_engine"
     retry_of_run_id: str | None = None
+    batch_id: str | None = None
     created_at: datetime
 
     class Config:

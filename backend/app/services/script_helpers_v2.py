@@ -7,9 +7,10 @@ from __future__ import annotations
 EXTENDED_HELPERS_MODULE = '''"""Reusable Appium Python helpers generated for Mobile Automation Portal."""
 from __future__ import annotations
 
-__HELPER_BUNDLE_VERSION__ = "2026.12.14.3"
+__HELPER_BUNDLE_VERSION__ = "2026.12.16.4"
 
 import os
+import re
 import threading
 import time
 import uuid
@@ -46,6 +47,12 @@ def by(strategy: str, value: str):
     return STRATEGY_MAP[key], value
 
 
+def _android_app_package(driver) -> str:
+    caps = getattr(driver, "capabilities", None) or {}
+    pkg = caps.get("appPackage") or os.getenv("MAP_APP_PACKAGE") or ""
+    return str(pkg).strip()
+
+
 def _candidate_strategies(driver, strategy: str, value: str) -> list[str]:
     """Return ordered platform-appropriate Appium strategies for the exact Figma ID value.
 
@@ -64,26 +71,64 @@ def _candidate_strategies(driver, strategy: str, value: str) -> list[str]:
     return [primary]
 
 
+def _locator_variants(driver, strategy: str, value: str) -> list[tuple[str, str]]:
+    """Ordered (strategy, value) pairs for exact Figma IDs on Android/iOS.
+
+    With UiAutomator2 ``disableIdLocatorAutocompletion=True``, bare Flutter Semantics
+    resource-ids match as-is, while native Android views expose ``{package}:id/{name}``.
+    Expand bare Android ID lookups to the package-qualified resource-id without inventing
+    new identifiers or XPath fallbacks. Exact Figma value is always tried first.
+    """
+    variants: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(strat: str, val: str) -> None:
+        key = (strat, val)
+        if not strat or not val or key in seen:
+            return
+        seen.add(key)
+        variants.append(key)
+
+    plat = str((getattr(driver, "capabilities", None) or {}).get("platformName") or "").lower()
+    bare = str(value or "")
+    for strat in _candidate_strategies(driver, strategy, bare):
+        _add(strat, bare)
+        if (
+            plat == "android"
+            and strat == "ID"
+            and bare
+            and ":id/" not in bare
+            and ":" not in bare
+        ):
+            pkg = _android_app_package(driver)
+            if pkg:
+                _add(strat, f"{pkg}:id/{bare}")
+    return variants
+
+
 def _find_with_recovery(driver, strategy: str, value: str, *, timeout: float = 8, visible: bool = True):
     """Validate locator availability within a single shared polling deadline (no timeout multiplication)."""
     configure_android_locator_settings(driver)
-    strategies = _candidate_strategies(driver, strategy, value)
+    variants = _locator_variants(driver, strategy, value)
     condition = EC.visibility_of_element_located if visible else EC.presence_of_element_located
     deadline = time.monotonic() + max(0.5, float(timeout))
     last_exc: Exception | None = None
+    tried = ", ".join(f"{s}:{v}" for s, v in variants) or str(value)
     while True:
-        for strat in strategies:
+        for strat, val in variants:
             try:
-                el = WebDriverWait(driver, 0.25).until(condition(by(strat, value)))
+                el = WebDriverWait(driver, 0.25).until(condition(by(strat, val)))
                 if el is not None:
                     return el
             except (TimeoutException, StaleElementReferenceException) as exc:
                 last_exc = exc
+        if _auto_allow_os_permissions_if_enabled(driver):
+            continue
         if time.monotonic() >= deadline:
             break
         time.sleep(0.15)
     raise TimeoutException(
-        f"Runtime locator validation failed for exact Figma ID {value!r} (tried {', '.join(strategies)})"
+        f"Runtime locator validation failed for exact Figma ID {value!r} (tried {tried})"
     ) from last_exc
 
 
@@ -291,6 +336,7 @@ def assert_input_placeholder(driver, strategy: str, value: str, expected: str, t
 
 
 def tap(driver, strategy: str, value: str, timeout: float = 20, label: str = ""):
+    _auto_allow_os_permissions_if_enabled(driver)
     el = _find_control_with_obstruction_recovery(driver, strategy, value, timeout=timeout, label=label)
     plat = str((getattr(driver, "capabilities", None) or {}).get("platformName") or "").lower()
     if plat == "android":
@@ -319,6 +365,7 @@ def enter_text(
     label: str = "",
     dismiss_keyboard: bool = False,
 ):
+    _auto_allow_os_permissions_if_enabled(driver)
     el = assert_visible(driver, strategy, value, timeout=timeout, label=label)
     # Flutter/Android EditText ignores send_keys until the control is focused by tap/click.
     try:
@@ -447,6 +494,20 @@ def _is_fatal_webdriver_error(exc: Exception) -> bool:
     )
 
 
+def _os_permission_auto_allow_enabled() -> bool:
+    raw = str(os.getenv("MAP_ALLOW_OS_PERMISSION_AUTO", "1") or "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _auto_allow_os_permissions_if_enabled(driver) -> bool:
+    """Dismiss native OS permission dialogs (incl. notifications) when auto-allow is enabled."""
+    if not _os_permission_auto_allow_enabled():
+        return False
+    if getattr(driver, "_map_permission_auto_disabled", False):
+        return False
+    return handle_os_permission_dialog_if_present(driver, timeout=1.8, allow_permission_handling=True)
+
+
 _ANDROID_PERMISSION_PACKAGES = frozenset(
     {
         "com.android.permissioncontroller",
@@ -456,8 +517,10 @@ _ANDROID_PERMISSION_PACKAGES = frozenset(
 )
 _ANDROID_PERMISSION_ALLOW_IDS = (
     "com.android.permissioncontroller:id/permission_allow_button",
+    "com.android.permissioncontroller:id/permission_allow_all_button",
     "com.android.permissioncontroller:id/permission_allow_foreground_only_button",
     "com.google.android.permissioncontroller:id/permission_allow_button",
+    "com.google.android.permissioncontroller:id/permission_allow_all_button",
     "com.google.android.permissioncontroller:id/permission_allow_foreground_only_button",
     "com.android.packageinstaller:id/permission_allow_button",
 )
@@ -471,6 +534,8 @@ def handle_os_permission_dialog_if_present(
     driver,
     *,
     timeout: float = 2.5,
+    timeout_s: float | None = None,
+    label: str = "",
     allow_permission_handling: bool = True,
 ) -> bool:
     """Detect and allow a verified native OS runtime permission dialog if present.
@@ -478,7 +543,13 @@ def handle_os_permission_dialog_if_present(
     Strictly checks verified OS permission controller identity / native controls.
     Never accepts arbitrary application dialogs and respects allow_permission_handling=False
     for permission-specific test objectives.
+
+    ``timeout_s`` / ``label`` are accepted for generated-script compatibility (label is
+    observational only and does not change matching behavior).
     """
+    if timeout_s is not None:
+        timeout = float(timeout_s)
+    _ = label  # retained for call-site diagnostics / generated script kwargs
     if not allow_permission_handling:
         return False
     plat = str((getattr(driver, "capabilities", None) or {}).get("platformName") or "").lower()
@@ -488,7 +559,12 @@ def handle_os_permission_dialog_if_present(
 
     handled_any = False
     if plat == "android":
-        for _ in range(2):
+        _android_allow_xpaths = (
+            "//*[@clickable='true' and (@text='Allow' or @text='ALLOW' or @text='While using the app' or @text='Only this time')]",
+            "//*[contains(@resource-id,'permission_allow') and @clickable='true']",
+            "//*[contains(@resource-id,'permission_message') and (contains(@text,'notification') or contains(@text,'Notification'))]/ancestor::*[contains(@resource-id,'grant_dialog') or contains(@resource-id,'permission')]//*[@clickable='true' and (@text='Allow' or @text='ALLOW')]",
+        )
+        for _ in range(3):
             try:
                 cur_pkg = str(getattr(driver, "current_package", "") or "").strip().lower()
             except Exception:
@@ -514,15 +590,22 @@ def handle_os_permission_dialog_if_present(
                         continue
                 if allow_el is not None:
                     break
-            if allow_el is None and cur_pkg in _ANDROID_PERMISSION_PACKAGES:
-                try:
-                    hits = finder(AppiumBy.XPATH, "//*[@clickable='true' and (@text='Allow' or @text='While using the app')]") or []
-                    for el in hits:
-                        if getattr(el, "is_displayed", lambda: True)() and str(el.get_attribute("package") or cur_pkg).lower() in _ANDROID_PERMISSION_PACKAGES:
+            if allow_el is None and (cur_pkg in _ANDROID_PERMISSION_PACKAGES or not cur_pkg):
+                for xpath in _android_allow_xpaths:
+                    try:
+                        hits = finder(AppiumBy.XPATH, xpath) or []
+                        for el in hits:
+                            if not getattr(el, "is_displayed", lambda: True)():
+                                continue
+                            el_pkg = str(el.get_attribute("package") or cur_pkg or "").strip().lower()
+                            if el_pkg and el_pkg not in _ANDROID_PERMISSION_PACKAGES:
+                                continue
                             allow_el = el
                             break
-                except Exception:
-                    pass
+                        if allow_el is not None:
+                            break
+                    except Exception:
+                        pass
             if allow_el is None:
                 break
             allow_el.click()
@@ -546,15 +629,17 @@ def handle_os_permission_dialog_if_present(
         try:
             alerts = finder(
                 AppiumBy.IOS_CLASS_CHAIN,
-                "**/XCUIElementTypeAlert/**/XCUIElementTypeButton[`name == 'Allow' OR name == 'Allow While Using App'`]",
+                "**/XCUIElementTypeAlert/**/XCUIElementTypeButton[`name == 'Allow' OR name == 'Allow While Using App' OR name == 'OK'`]",
             ) or []
             for btn in alerts:
                 if getattr(btn, "is_displayed", lambda: True)():
                     btn.click()
-                    time.sleep(0.4)
-                    return True
+                    time.sleep(0.35)
+                    handled_any = True
+                    break
         except Exception:
             pass
+        return handled_any
     return False
 
 
@@ -566,8 +651,8 @@ def _probe_any_anchor_visible(driver, anchors: list[tuple[str, str, str]]) -> bo
         if pair in seen:
             continue
         seen.add(pair)
-        for cand_strategy in _candidate_strategies(driver, strategy, value):
-            locator = by(cand_strategy, value)
+        for cand_strategy, cand_value in _locator_variants(driver, strategy, value):
+            locator = by(cand_strategy, cand_value)
             try:
                 finder = getattr(driver, "find_elements", None)
                 if callable(finder):
@@ -670,6 +755,8 @@ def assert_screen_loaded(
         if handle_os_permissions and handle_os_permission_dialog_if_present(driver, allow_permission_handling=True):
             if _probe_any_anchor_visible(driver, deduped):
                 return
+        elif _auto_allow_os_permissions_if_enabled(driver) and _probe_any_anchor_visible(driver, deduped):
+            return
         if time.monotonic() >= deadline:
             break
         time.sleep(0.15)
@@ -677,6 +764,71 @@ def assert_screen_loaded(
     raise AssertionError(
         f"Element not found/visible: {deduped[0][2] or deduped[0][1]} "
         f"(Runtime locator validation failed for exact Figma ID {deduped[0][1]!r}; checked anchors: {tried})"
+    )
+
+
+def assert_hyperlink_destination_opened(
+    driver,
+    timeout: float = 12,
+    label: str = "hyperlink destination",
+    *,
+    source_package: str | None = None,
+):
+    """Verify a tapped hyperlink opened a page (in-app WebView or external browser).
+
+    QA-approved when destination screens have no Automation IDs — observes page-open
+    success only. Does not invent or persist production locators.
+    """
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    pkg = (source_package or os.getenv("MAP_APP_PACKAGE") or "").strip()
+    browser_packages = {
+        "com.android.chrome",
+        "com.chrome.beta",
+        "com.android.browser",
+        "com.sec.android.app.sbrowser",
+        "com.microsoft.emmx",
+        "org.mozilla.firefox",
+        "com.apple.mobilesafari",
+    }
+    last_detail = "no webview/browser evidence yet"
+    while time.monotonic() < deadline:
+        try:
+            # In-app WebView (Android / iOS class probes — observational only)
+            for strategy, value in (
+                ("CLASS_NAME", "android.webkit.WebView"),
+                ("CLASS_NAME", "XCUIElementTypeWebView"),
+                ("IOS_CLASS_CHAIN", "**/XCUIElementTypeWebView"),
+            ):
+                try:
+                    els = driver.find_elements(*by(strategy, value))
+                    if any(getattr(el, "is_displayed", lambda: True)() for el in (els or [])[:3]):
+                        return
+                except Exception:  # noqa: BLE001
+                    pass
+            # External browser / package change
+            cur_pkg = ""
+            try:
+                cur_pkg = str(driver.current_package or "")
+            except Exception:  # noqa: BLE001
+                cur_pkg = ""
+            if cur_pkg and cur_pkg in browser_packages:
+                return
+            if pkg and cur_pkg and cur_pkg != pkg:
+                return
+            # Common title text when page opened in-app without Automation IDs
+            try:
+                page = getattr(driver, "page_source", None)
+                src = page() if callable(page) else page
+                if isinstance(src, str) and ("Privacy Policy" in src or "WebView" in src or "WKWebView" in src):
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            last_detail = f"package={cur_pkg or 'unknown'}"
+        except Exception as exc:  # noqa: BLE001
+            last_detail = str(exc)[:160]
+        time.sleep(0.2)
+    raise AssertionError(
+        f"Hyperlink destination did not open successfully for {label!r} ({last_detail})"
     )
 
 
@@ -799,12 +951,18 @@ def wait_for_auto_transition(
 
 
 def launch_app(driver, *, async_android: bool = False):
-    """Launch target application from its configured entry point after clean-state reset."""
+    """Launch target application from its configured entry point after clean-state reset.
+
+    For dedicated/transient splash observation, prefer non-blocking ``am start`` so
+    Appium can poll splash anchors immediately instead of waiting on a blocking
+    activate_app/start_activity round-trip. Session must be created with
+    ``appium:autoLaunch=False`` so the driver does not launch before observation starts.
+    """
     configure_android_locator_settings(driver)
     caps = driver.capabilities or {}
-    package = caps.get("appPackage") or caps.get("bundleId")
-    activity = caps.get("appActivity")
-    udid = caps.get("udid")
+    package = caps.get("appPackage") or caps.get("bundleId") or os.getenv("MAP_APP_PACKAGE")
+    activity = caps.get("appActivity") or os.getenv("MAP_APP_ACTIVITY")
+    udid = caps.get("udid") or os.getenv("MAP_UDID") or os.getenv("ANDROID_SERIAL")
     if not package:
         raise AssertionError("NAV-PATH-001: launch requires appPackage/bundleId capability")
     if async_android and str(caps.get("platformName") or "").lower() == "android" and udid and activity:
@@ -823,6 +981,7 @@ def launch_app(driver, *, async_android: bool = False):
         start_activity(package, activity)
     else:
         driver.activate_app(package)
+    _auto_allow_os_permissions_if_enabled(driver)
 
 
 def cold_launch_android(driver, app_package: str, app_activity: str | None = None):
@@ -853,6 +1012,7 @@ def clean_state_init(driver):
     """
     try:
         setattr(driver, "_map_entered_nav_fields", {})
+        setattr(driver, "_map_run_signup_email", None)
     except Exception:
         pass
     caps = driver.capabilities or {}
@@ -867,6 +1027,7 @@ def clean_state_init(driver):
     driver.terminate_app(package)
     if str(caps.get("platformName") or "").lower() == "android":
         driver.execute_script("mobile: clearApp", {"appId": package})
+    _auto_allow_os_permissions_if_enabled(driver)
 
 
 _SIGNUP_EMAIL_TS_LOCK = threading.Lock()
@@ -883,21 +1044,38 @@ def _next_signup_epoch_ms() -> str:
         return str(now_ms)
 
 
+def _signup_token(raw: str | None, *, max_len: int = 8) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]", "", str(raw or "").lower())
+    if not cleaned:
+        return "x"
+    return cleaned[-max_len:] if len(cleaned) > max_len else cleaned
+
+
+def _build_unique_signup_suffix() -> str:
+    device = _signup_token(os.getenv("MAP_DEVICE_UDID"), max_len=8)
+    run = _signup_token(os.getenv("MAP_RUN_ID"), max_len=8)
+    case = _signup_token(os.getenv("MAP_CASE_ID"), max_len=10)
+    epoch = _next_signup_epoch_ms()
+    uniq = uuid.uuid4().hex[:10]
+    return f"{device}.{run}.{case}.{epoch}.{uniq}"
+
+
+def _format_signup_email_from_suffix(suffix: str) -> str:
+    tmpl = str(os.getenv("MAP_SIGNUP_EMAIL_TEMPLATE") or "").strip()
+    if tmpl and "{suffix}" in tmpl:
+        return tmpl.replace("{suffix}", suffix)
+    local_part, _, domain = tmpl.partition("@")
+    if local_part and domain:
+        return f"{local_part}.{suffix}@{domain}"
+    return f"appium.signup.{suffix}@yopmail.com"
+
+
 def _synthetic_unique_signup_email(driver=None) -> str:
     if driver is not None:
         cached = getattr(driver, "_map_run_signup_email", None)
         if isinstance(cached, str) and cached:
             return cached
-    suffix = _next_signup_epoch_ms()
-    tmpl = str(os.getenv("MAP_SIGNUP_EMAIL_TEMPLATE") or "").strip()
-    if tmpl and "{suffix}" in tmpl:
-        email = tmpl.replace("{suffix}", suffix)
-    else:
-        local_part, _, domain = tmpl.partition("@")
-        if local_part and domain:
-            email = f"{local_part}.{suffix}@{domain}"
-        else:
-            email = f"appium.signup.{suffix}@yopmail.com"
+    email = _format_signup_email_from_suffix(_build_unique_signup_suffix())
     if driver is not None:
         try:
             setattr(driver, "_map_run_signup_email", email)
@@ -907,9 +1085,14 @@ def _synthetic_unique_signup_email(driver=None) -> str:
 
 
 def resolve_signup_email(driver=None) -> str:
-    """Resolve explicit pinned signup email or generate a fresh Date.now()-style unique email."""
+    """Resolve pinned signup email (env) or generate a device/run/case-unique address for this flow."""
     pinned = (os.getenv("FIXTURE_SIGNUP_EMAIL") or "").strip()
     if pinned:
+        if driver is not None:
+            try:
+                setattr(driver, "_map_run_signup_email", pinned)
+            except Exception:
+                pass
         return pinned
     return _synthetic_unique_signup_email(driver)
 
@@ -1014,6 +1197,12 @@ def run_navigation_path(
     if reuse_verified_state is None:
         reuse_verified_state = os.getenv("MAP_REUSE_VERIFIED_STATE") == "1"
     configure_android_locator_settings(driver)
+    prev_perm_disabled = bool(getattr(driver, "_map_permission_auto_disabled", False))
+    if not handle_os_permissions:
+        try:
+            setattr(driver, "_map_permission_auto_disabled", True)
+        except Exception:
+            pass
     try:
         setattr(driver, "_map_run_signup_email", None)
         setattr(driver, "_map_observed_transient_anchors", set())
@@ -1049,6 +1238,10 @@ def run_navigation_path(
                 label=final_sync.get("screen_name", ""),
                 handle_os_permissions=handle_os_permissions,
             )
+            try:
+                setattr(driver, "_map_permission_auto_disabled", prev_perm_disabled)
+            except Exception:
+                pass
             return
         except Exception:
             pass
@@ -1062,7 +1255,9 @@ def run_navigation_path(
             if kind == "clean_state_init":
                 clean_state_init(driver)
             elif kind == "launch":
-                launch_app(driver, async_android=has_transient_launch)
+                if has_transient_launch or dedicated_objective:
+                    _capture_transient_evidence(driver, "launch_start")
+                launch_app(driver, async_android=has_transient_launch or dedicated_objective)
             elif kind == "sync_target":
                 anchors = [tuple(a) for a in step.get("anchors") or []]
                 if anchors:
@@ -1171,6 +1366,10 @@ def run_navigation_path(
             raise AssertionError(
                 f"NAV-PATH-001 navigation failure at step {idx_step + 1} ({kind}): {msg}"
             ) from exc
+    try:
+        setattr(driver, "_map_permission_auto_disabled", prev_perm_disabled)
+    except Exception:
+        pass
 
 
 class SoftAssertionCollector:

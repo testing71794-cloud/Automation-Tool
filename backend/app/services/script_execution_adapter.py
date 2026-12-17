@@ -20,7 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -62,22 +62,41 @@ class ExecutionConflictError(RuntimeError):
 def _ensure_no_duplicate_active_execution(
     db: Session,
     *,
-    project_id: int,
-    platform: str,
+    project_id: int | None = None,
+    platform: str | None = None,
     device_udid: str | None = None,
 ) -> None:
-    """Prevent duplicate concurrent launches for the same project/platform/device."""
+    """Device-level exclusivity only — never a global or project/platform lock.
+
+    Concurrent Android+iOS runs and multi-device same-platform runs are allowed.
+    A second run is refused only when the same physical UDID is already owned.
+    """
+    if not device_udid:
+        # Without a concrete UDID there is no device ownership to conflict with.
+        # Slot acquisition later still requires an explicit UDID before Appium launch.
+        return
+
+    from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER
+
+    active_slot = next(
+        (s for s in GLOBAL_SLOT_MANAGER.list_active_slots() if s.get("udid") == device_udid),
+        None,
+    )
+    if active_slot:
+        raise ExecutionConflictError(
+            f"Device '{device_udid}' is exclusively owned by run '{active_slot.get('run_id')}' "
+            f"(platform={active_slot.get('platform')}, port={active_slot.get('port')}). "
+            "Wait for completion or stop that run before starting another on this device."
+        )
+
     q = (
         select(Execution)
         .where(
-            Execution.project_id == project_id,
-            Execution.platform == platform,
-            Execution.status.in_(("queued", "running")),
+            Execution.device_udid == device_udid,
+            Execution.status.in_(("queued", "pending", "running", "cancelling")),
         )
         .order_by(Execution.id.desc())
     )
-    if device_udid:
-        q = q.where(or_(Execution.device_udid == device_udid, Execution.device_udid.is_(None)))
     now = datetime.now(timezone.utc)
     for row in db.scalars(q).all():
         with _ACTIVE_PROCS_LOCK:
@@ -85,12 +104,15 @@ def _ensure_no_duplicate_active_execution(
         created = row.created_at
         if created is not None and created.tzinfo is None:
             created = created.replace(tzinfo=timezone.utc)
-        fresh_queued = row.status in {"queued", "running"} and created is not None and (now - created).total_seconds() <= 30.0
+        fresh_queued = (
+            row.status in {"queued", "pending", "running", "cancelling"}
+            and created is not None
+            and (now - created).total_seconds() <= 45.0
+        )
         if in_worker or fresh_queued:
-            dev_note = f" on device '{row.device_udid}'" if row.device_udid else ""
             raise ExecutionConflictError(
-                f"Execution run '{row.run_id}' is already {row.status} for {platform}{dev_note}. "
-                "Wait for completion or cancel it before starting another run."
+                f"Execution run '{row.run_id}' is already {row.status} on device '{device_udid}'. "
+                "Wait for completion or stop that run before starting another on this device."
             )
 
 
@@ -196,9 +218,104 @@ def cancel_active_adapter_run(run_id: str, db: Session | None = None) -> bool:
                 ex.blocked = sum(1 for row in all_rows if row.status == "blocked")
                 ex.skipped = sum(1 for row in all_rows if row.status in {"skipped", "aborted", "cancelled"})
                 ex.error_infra = sum(1 for row in all_rows if row.status in {"error", "error_infra"})
+            # Release device slot so another parallel run can acquire this UDID immediately.
+            if ex.device_udid:
+                try:
+                    from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER
+
+                    GLOBAL_SLOT_MANAGER.release_slot(ex.device_udid, run_id)
+                except Exception:  # noqa: BLE001
+                    pass
             db.commit()
     _set_progress(run_id, status="cancelled")
     return killed
+
+
+ACTIVE_EXECUTION_STATUSES = ("queued", "pending", "running", "cancelling")
+
+
+def list_active_parallel_runs(
+    db: Session,
+    *,
+    project_id: int | None = None,
+    include_all_projects: bool = False,
+) -> dict[str, Any]:
+    """List independent active adapter/engine runs with progress, elapsed time, and slot ports.
+
+    Portal navigation (platform/page/project) must not interrupt these workers — this is
+    a read-only snapshot for the Active Runs panel and Stop controls.
+    """
+    from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER
+
+    q = (
+        select(Execution)
+        .where(Execution.status.in_(ACTIVE_EXECUTION_STATUSES))
+        .order_by(Execution.created_at.desc())
+    )
+    if project_id is not None and not include_all_projects:
+        q = q.where(Execution.project_id == project_id)
+    rows = list(db.scalars(q.limit(100)).all())
+    slots_by_run = {s.get("run_id"): s for s in GLOBAL_SLOT_MANAGER.list_active_slots()}
+    now = datetime.now(timezone.utc)
+    items: list[dict[str, Any]] = []
+    with _ACTIVE_PROCS_LOCK:
+        workers = set(_ACTIVE_WORKERS)
+        procs = set(_ACTIVE_PROCS.keys())
+    for ex in rows:
+        prog = get_adapter_progress(ex.run_id) or {}
+        started = ex.started_at or ex.created_at
+        if started is not None and started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        elapsed_s = None
+        if started is not None:
+            elapsed_s = max(0.0, (now - started).total_seconds())
+        total = int(ex.total or 0)
+        completed = int(
+            prog.get("completed")
+            if prog.get("completed") is not None
+            else (ex.passed or 0) + (ex.failed or 0) + (ex.blocked or 0) + (ex.skipped or 0) + (ex.error_infra or 0)
+        )
+        slot = slots_by_run.get(ex.run_id) or next(
+            (s for s in slots_by_run.values() if s.get("udid") and s.get("udid") == ex.device_udid),
+            None,
+        )
+        items.append(
+            {
+                "run_id": ex.run_id,
+                "execution_id": ex.id,
+                "project_id": ex.project_id,
+                "platform": ex.platform,
+                "device_udid": ex.device_udid,
+                "device_name": ex.device_name,
+                "batch_id": getattr(ex, "batch_id", None),
+                "status": ex.status,
+                "total": total,
+                "completed": completed,
+                "passed": int(prog.get("passed") if prog.get("passed") is not None else (ex.passed or 0)),
+                "failed": int(prog.get("failed") if prog.get("failed") is not None else (ex.failed or 0)),
+                "blocked": int(prog.get("blocked") if prog.get("blocked") is not None else (ex.blocked or 0)),
+                "skipped": int(prog.get("skipped") if prog.get("skipped") is not None else (ex.skipped or 0)),
+                "error_infra": int(
+                    prog.get("error_infra") if prog.get("error_infra") is not None else (ex.error_infra or 0)
+                ),
+                "current_case": prog.get("current_case"),
+                "elapsed_s": elapsed_s,
+                "progress_pct": round((100.0 * completed / total), 1) if total > 0 else 0.0,
+                "worker_alive": ex.run_id in workers or ex.run_id in procs,
+                "cancel_requested": bool(ex.cancel_requested),
+                "slot_port": (slot or {}).get("port"),
+                "derived_data_path": (slot or {}).get("derived_data_path"),
+                "appium_url": ex.appium_url,
+                "started_at": started.isoformat() if started else None,
+                "report_excel": ex.report_excel,
+                "report_html": ex.report_html,
+            }
+        )
+    return {
+        "total_active": len(items),
+        "items": items,
+        "active_device_slots": GLOBAL_SLOT_MANAGER.list_active_slots(),
+    }
 
 
 @contextmanager
@@ -398,6 +515,29 @@ def _project_evidence_matches_package(db: Session, project: Project, candidate_p
     return any(tok in corpus for tok in tokens)
 
 
+def _ios_bundle_collides_with_android_package(project: Project, bundle_id: str | None) -> bool:
+    """True when an iOS bundle incorrectly reuses the project's Android package name."""
+    bid = (bundle_id or "").strip()
+    android_pkg = (project.app_package or "").strip()
+    if not bid or not android_pkg:
+        return False
+    return bid == android_pkg
+
+
+def _sanitize_ios_bundle_candidate(project: Project, bundle_id: str | None) -> str | None:
+    """Drop iOS bundle values that are clearly Android package reuse — never invent a replacement."""
+    bid = (bundle_id or "").strip() or None
+    if not bid:
+        return None
+    if _ios_bundle_collides_with_android_package(project, bid):
+        return None
+    default_android = (settings.default_project_app_package or "").strip()
+    if default_android and bid == default_android and (project.app_package or "").strip() == default_android:
+        # Same Android default package string must not become the iOS bundle by coincidence of config reuse.
+        return None
+    return bid
+
+
 def resolve_execution_app_config(
     db: Session,
     project: Project,
@@ -512,14 +652,47 @@ def resolve_execution_app_config(
             eff_activity = _KNOWN_ANDROID_ACTIVITIES[eff_package]
             sources["app_activity"] = "known_package"
     else:
-        if project.bundle_id:
-            eff_bundle = project.bundle_id.strip()
+        # iOS bundle ID is project-scoped and independent from Android package/activity.
+        # Never fall back to settings.default_project_app_package (Android).
+        cleaned = _sanitize_ios_bundle_candidate(project, project.bundle_id)
+        if cleaned:
+            eff_bundle = cleaned
             sources["bundle_id"] = "project_config"
-        elif settings.default_project_app_package and _project_evidence_matches_package(
-            db, project, settings.default_project_app_package
-        ):
-            eff_bundle = settings.default_project_app_package.strip()
-            sources["bundle_id"] = "project_evidence_default"
+        elif project.bundle_id and _ios_bundle_collides_with_android_package(project, project.bundle_id):
+            sources["bundle_id"] = "rejected_android_package_reuse"
+
+        probe_udid = (device_udid or "").strip() or None
+        if probe_udid and not eff_bundle:
+            try:
+                from app.services.remote_ios import (
+                    get_global_ios_ssh_user,
+                    list_installed_ios_apps_via_ssh,
+                    match_installed_ios_bundle,
+                    resolve_ios_appium_url,
+                )
+
+                ios_url = resolve_ios_appium_url(db, project_id=project.id)
+                listing = list_installed_ios_apps_via_ssh(
+                    appium_url=ios_url,
+                    device_udid=probe_udid,
+                    ssh_user=get_global_ios_ssh_user(db),
+                )
+                apps = listing.get("apps") or []
+                installed_candidates = [
+                    str(a.get("bundle_id"))
+                    for a in apps
+                    if isinstance(a, dict) and a.get("bundle_id")
+                ][:20]
+                match = match_installed_ios_bundle(
+                    apps,
+                    configured_bundle_id=None,
+                    project_name_hint=project.name or project.slug or "",
+                )
+                if match.get("matched") and match.get("bundle_id"):
+                    eff_bundle = str(match["bundle_id"]).strip()
+                    sources["bundle_id"] = "installed_device"
+            except Exception:
+                pass
 
     ios_remote_config = None
     if platform == "ios":
@@ -531,9 +704,9 @@ def resolve_execution_app_config(
         "project_id": project.id,
         "project_name": project.name,
         "platform": platform,
-        "app_package": eff_package,
-        "app_activity": eff_activity,
-        "bundle_id": eff_bundle,
+        "app_package": eff_package if platform == "android" else None,
+        "app_activity": eff_activity if platform == "android" else None,
+        "bundle_id": eff_bundle if platform == "ios" else None,
         "app_build_path": eff_build_path,
         "appium_url": settings.default_appium_url if platform == "android" else (
             (ios_remote_config or {}).get("appium_url") or settings.ios_appium_url
@@ -549,6 +722,11 @@ def resolve_execution_app_config(
         "sources": sources,
         "builds": platform_builds,
         "installed_candidates": installed_candidates,
+        "android_package_collision": (
+            _ios_bundle_collides_with_android_package(project, project.bundle_id)
+            if platform == "ios"
+            else False
+        ),
     }
 
 
@@ -1099,6 +1277,24 @@ def _classify_session_smoke_error(platform: str, raw: str) -> str:
     low = text.lower()
     plat = (platform or "").strip().lower()
     if plat == "ios":
+        if "requires a development team" in low or ("signing for" in low and "webdriveragent" in low):
+            return (
+                "WebDriverAgent signing is not configured on the Mac host: "
+                'Signing for "WebDriverAgentRunner" requires a development team. '
+                "Open the Appium WebDriverAgent Xcode project on the Mac, set a Development Team "
+                "under Signing & Capabilities for WebDriverAgentRunner (and WebDriverAgentLib), "
+                "then retry Start Execution. Raw detail: "
+                + text
+            )
+        if "xcodebuild failed with code 70" in low or "code 70" in low:
+            return (
+                "XCUITest/WDA xcodebuild failed with code 70 on the Mac host "
+                "(destination/pairing/signing). Confirm the selected UDID appears in "
+                "`xcodebuild -showdestinations` for WebDriverAgentRunner (xctrace alone is not enough), "
+                "that the phone is trusted/unlocked with Developer Mode on, and that a Development Team "
+                "is set for WebDriverAgentRunner. Raw detail: "
+                + text
+            )
         if any(tok in low for tok in ("webdriveragent", "wda", "xcodebuild", "iproxy", "tidevice")):
             return (
                 f"XCUITest/WDA failed on the Mac host: {text}. "
@@ -1108,17 +1304,26 @@ def _classify_session_smoke_error(platform: str, raw: str) -> str:
         if any(tok in low for tok in ("bundle", "is not installed", "application not installed", "unknown bundle")):
             return (
                 f"iOS app installation/bundle check failed: {text}. "
-                "Set the correct bundle ID and install the app on the selected iPhone, then Verify again."
+                "Set the correct bundle ID and install the app on the selected iPhone, then click Start Execution again."
             )
         if any(tok in low for tok in ("could not connect", "econnrefused", "timed out", "connection refused", "max retries")):
             return (
                 f"Remote Mac Appium connectivity failed: {text}. "
                 "Verify the Appium URL, Mac host reachability, and that Appium is listening."
             )
+        if "unknown device or simulator udid" in low or "unknown device" in low:
+            return (
+                f"Appium XCUITest does not currently recognize UDID on the Mac host: {text}. "
+                "xctrace inventory can list a phone that Appium still cannot open a session for. "
+                "On the Mac: confirm the phone is trusted/Developer Mode on, unlock it, "
+                "check `xcrun xctrace list devices` under Devices (not Offline), "
+                "and ensure WebDriverAgent can build/sign for that UDID (xcodebuild development team). "
+                "Then Refresh Devices and Start again."
+            )
         if "udid" in low or ("device" in low and "not found" in low):
             return (
                 f"Selected iPhone UDID was not usable for XCUITest: {text}. "
-                "Re-select a connected device from inventory and Verify again."
+                "Re-select a connected device from inventory and click Start Execution again."
             )
     return text
 
@@ -1199,7 +1404,7 @@ def run_device_smoke_test(
             "device_udid": None,
             "appium_url": url,
             "appium_version": srv_ver,
-            "detail": "An iPhone UDID must be configured in Settings & Administration before session verification.",
+            "detail": "Select a connected iPhone UDID before XCUITest/WDA session verification.",
             "runs": [],
         }
 
@@ -1287,9 +1492,12 @@ def run_device_smoke_test(
                 options.set_capability("appium:automationName", "XCUITest")
                 if device_udid:
                     options.set_capability("appium:udid", device_udid)
-                if bundle_id:
-                    options.set_capability("appium:bundleId", bundle_id)
+                # Do not set appium:bundleId on session create for smoke: Appium/WDA may
+                # reject unknown identifiers before the session exists. activate_app below
+                # validates the bundle and can list installed candidates on failure.
                 options.set_capability("appium:wdaLocalPort", slot.port)
+                if slot.derived_data_path:
+                    options.set_capability("appium:derivedDataPath", slot.derived_data_path)
                 options.set_capability("appium:wdaLaunchTimeout", 120000)
                 options.set_capability("appium:wdaConnectionTimeout", 120000)
                 options.set_capability("appium:useNewWDA", False)
@@ -1364,7 +1572,62 @@ def run_device_smoke_test(
                 attempt_info["discovered_bundle_id"] = target_id
                 bundle_id = target_id
             if target_id:
-                drv.activate_app(target_id)
+                try:
+                    drv.activate_app(target_id)
+                except Exception as activate_exc:
+                    # Surface installed-app candidates so QA can correct the bundle ID —
+                    # never invent or auto-switch to an unverified identifier.
+                    hint = ""
+                    if plat == "ios":
+                        try:
+                            apps = drv.execute_script("mobile: listApps", {})
+                            app_rows = apps if isinstance(apps, dict) else {}
+                            raw_apps = app_rows.get("apps", app_rows)
+                            rows: list[dict[str, Any]] = []
+                            if isinstance(raw_apps, dict):
+                                for app_id, meta in raw_apps.items():
+                                    if not isinstance(meta, dict):
+                                        continue
+                                    label = " ".join(
+                                        str(meta.get(k) or "")
+                                        for k in ("CFBundleDisplayName", "CFBundleName", "name", "displayName")
+                                    )
+                                    rows.append({"bundle_id": str(app_id), "name": label.strip()})
+                            elif isinstance(raw_apps, list):
+                                for item in raw_apps:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    app_id = str(item.get("bundleId") or item.get("bundle_id") or "")
+                                    if not app_id:
+                                        continue
+                                    label = " ".join(
+                                        str(item.get(k) or "")
+                                        for k in ("CFBundleDisplayName", "CFBundleName", "name", "displayName")
+                                    )
+                                    rows.append({"bundle_id": app_id, "name": label.strip()})
+                            tokens = [
+                                t.lower()
+                                for t in re.findall(r"[a-z0-9]+", f"{app_name_hint or ''} {target_id}")
+                                if len(t) >= 4
+                            ]
+                            matched = [
+                                r
+                                for r in rows
+                                if any(tok in f"{r['bundle_id']} {r['name']}".lower() for tok in tokens)
+                            ][:8]
+                            attempt_info["installed_app_candidates"] = matched or rows[:8]
+                            if matched:
+                                hint = " Installed candidates: " + "; ".join(
+                                    f"{r['bundle_id']}" + (f" ({r['name']})" if r["name"] else "")
+                                    for r in matched
+                                )
+                            elif rows:
+                                hint = f" Device reports {len(rows)} installed app(s); none matched project/bundle tokens."
+                            else:
+                                hint = " No installed app list was returned by XCUITest."
+                        except Exception as list_exc:  # noqa: BLE001
+                            hint = f" Could not list installed apps after activate failure: {list_exc}"
+                    raise RuntimeError(f"{activate_exc}.{hint}" if hint else str(activate_exc)) from activate_exc
                 time.sleep(0.8)
                 attempt_info["steps"].append({"step": "activate_app", "ok": True, "detail": target_id})
 
@@ -1444,6 +1707,86 @@ def run_device_smoke_test(
             else f"Smoke test failed on attempt {len(runs)}/{eff_repeat}: {first_error or 'unknown error'}"
         ),
         "runs": runs,
+    }
+
+
+def prepare_android_start_preflight(
+    *,
+    appium_url: str,
+    device_udid: str,
+    app_package: str | None = None,
+    app_activity: str | None = None,
+) -> dict[str, Any]:
+    """Check stable ADB and clear target-device leftovers without creating a duplicate session."""
+    from app.services.adb_transport import verify_android_device_transport_stable
+    from app.services.appium_session_manager import (
+        GLOBAL_SLOT_MANAGER,
+        cleanup_device_uiautomation,
+        resolve_adb_binary,
+    )
+    from app.services.preflight_reconcile import _probe_appium_sessions
+
+    adb_bin = resolve_adb_binary().get("adb_path") or "adb"
+    transport = verify_android_device_transport_stable(
+        device_udid,
+        app_package=app_package,
+        app_activity=app_activity,
+        adb_path=adb_bin,
+    )
+    if not transport.get("ok"):
+        raise RuntimeError(f"Android ADB readiness failed: {transport.get('detail')}")
+
+    active_slot = next(
+        (s for s in GLOBAL_SLOT_MANAGER.list_active_slots() if s.get("udid") == device_udid),
+        None,
+    )
+    if active_slot:
+        raise RuntimeError(
+            f"Android device '{device_udid}' is reserved by run '{active_slot.get('run_id')}'."
+        )
+
+    sessions_ok, active_sessions = _probe_appium_sessions(appium_url)
+    if not sessions_ok:
+        raise RuntimeError("Could not confirm Appium session state before Android execution.")
+    conflicts = [
+        session
+        for session in active_sessions
+        if isinstance(session, dict)
+        and str(
+            (session.get("capabilities") or {}).get("udid")
+            or (session.get("capabilities") or {}).get("appium:udid")
+            or ""
+        ).strip() == device_udid
+    ]
+    if conflicts:
+        raise RuntimeError(f"An Appium session is already active on Android device '{device_udid}'.")
+
+    cleanup = cleanup_device_uiautomation(
+        device_udid,
+        adb_path=adb_bin,
+        remove_all_worker_forwards=True,
+    )
+    transport_after_cleanup = verify_android_device_transport_stable(
+        device_udid,
+        app_package=app_package,
+        app_activity=app_activity,
+        adb_path=adb_bin,
+        samples=2,
+    )
+    if not transport_after_cleanup.get("ok"):
+        raise RuntimeError(
+            "Android ADB transport dropped during targeted UiAutomator2 cleanup: "
+            f"{transport_after_cleanup.get('detail')}"
+        )
+
+    return {
+        "ok": True,
+        "device_udid": device_udid,
+        "transport": transport_after_cleanup.get("detail"),
+        "transport_recovered": bool(transport.get("recovered") or transport_after_cleanup.get("recovered")),
+        "active_appium_sessions": len(active_sessions),
+        "stale_uiautomator_cleanup": cleanup,
+        "session_validation": "deferred to the actual generated script session to avoid duplicate UIA2 startup",
     }
 
 
@@ -1568,6 +1911,16 @@ def _default_pytest_runner(
             env["MAP_PRESERVE_APP_STATE"] = "1"
         if platform == "android":
             cmd.append(f"--system-port={slot.port}")
+            from app.services.adb_transport import verify_android_device_transport_stable
+
+            transport = verify_android_device_transport_stable(
+                device_udid,
+                app_package=app_package,
+                app_activity=app_activity,
+                adb_path=adb_bin,
+            )
+            if not transport.get("ok"):
+                raise RuntimeError(f"Android ADB readiness failed before Appium session: {transport.get('detail')}")
             if not preserve_state:
                 clean = prepare_clean_app_state(
                     platform=platform, device_udid=device_udid, app_package=app_package, authorize_device=True,
@@ -1580,6 +1933,9 @@ def _default_pytest_runner(
                 env["MAP_REUSE_VERIFIED_STATE"] = "1"
         else:
             cmd.append(f"--wda-local-port={slot.port}")
+            if slot.derived_data_path:
+                cmd.append(f"--derived-data-path={slot.derived_data_path}")
+                env["MAP_DERIVED_DATA_PATH"] = slot.derived_data_path
             if not preserve_state:
                 clean = prepare_clean_app_state(
                     platform="ios", device_udid=device_udid, bundle_id=bundle_id, authorize_device=True,
@@ -1599,8 +1955,13 @@ def _default_pytest_runner(
         if skip_splash_verification is not None:
             env["SKIP_SPLASH_VERIFICATION"] = "true" if skip_splash_verification else "false"
         if fixture_env:
+            _always_override = frozenset(
+                {"FIXTURE_SIGNUP_EMAIL", "MAP_DEVICE_UDID", "MAP_RUN_ID", "MAP_CASE_ID", "MAP_SIGNUP_EMAIL_TEMPLATE"}
+            )
             for fk, fv in fixture_env.items():
-                if fk and fv and not env.get(fk):
+                if not fk or fv is None or str(fv) == "":
+                    continue
+                if fk in _always_override or not env.get(fk):
                     env[str(fk)] = str(fv)
         with _ACTIVE_PROCS_LOCK:
             if run_id in _CANCELLED_RUNS:
@@ -1638,6 +1999,7 @@ def _default_pytest_runner(
         reader = threading.Thread(target=_drain, daemon=True)
         reader.start()
         deadline = time.monotonic() + timeout_s
+        last_slot_beat = time.monotonic()
         try:
             poll_fn = getattr(proc, "poll", None)
             if not callable(poll_fn):
@@ -1658,6 +2020,10 @@ def _default_pytest_runner(
                         _kill_process_tree(proc)
                         reader.join(timeout=3)
                         return -1, "".join(out_lines), f"Pytest timed out after {timeout_s}s"
+                    # Refresh slot lease while pytest holds the device (long suites / WDA builds).
+                    if device_udid and (time.monotonic() - last_slot_beat) >= 30.0:
+                        GLOBAL_SLOT_MANAGER.heartbeat(device_udid, run_id)
+                        last_slot_beat = time.monotonic()
                     time.sleep(0.25)
         finally:
             with _ACTIVE_PROCS_LOCK:
@@ -1697,10 +2063,12 @@ def start_script_adapter_execution(
     runner: Callable[..., tuple[int, str, str]] | None = None,
     reset_strategy: str = "clean_run_start",
     preserve_state_authorized: bool = False,
+    batch_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute actual validated generated Appium Python scripts via compatible pytest adapter.
 
     Requires authorize_device=True (unless dry-preview) and never mutates protected engine files.
+    Independent of other project/platform runs — exclusivity is device-UDID only.
     """
     from app.services.clean_state_lifecycle import validate_reset_strategy
 
@@ -1710,7 +2078,12 @@ def start_script_adapter_execution(
         raise LookupError(f"Project {project_id} not found")
 
     eff_package = app_package or (project.app_package if platform == "android" else None)
-    eff_bundle = bundle_id or (project.bundle_id if platform == "ios" else None)
+    if platform == "ios":
+        eff_bundle = _sanitize_ios_bundle_candidate(
+            project, (bundle_id or "").strip() or project.bundle_id
+        )
+    else:
+        eff_bundle = None
     if platform == "ios":
         from app.services.remote_ios import get_ios_execution_config, resolve_ios_appium_url
 
@@ -1718,6 +2091,11 @@ def start_script_adapter_execution(
         # Do not force preferred UDID when the caller selected a connected device.
         device_udid = device_udid or ios_config.get("preferred_device_udid") or ios_config.get("device_udid")
         eff_appium = resolve_ios_appium_url(db, project_id=project_id, explicit_url=appium_url)
+        if (bundle_id or project.bundle_id) and not eff_bundle:
+            raise ValueError(
+                "iOS Bundle ID incorrectly reuses the Android package name. "
+                "Set a verified iOS bundle ID for this project (separate from Android package/activity)."
+            )
     else:
         ios_config = {}
         eff_appium = appium_url or settings.default_appium_url
@@ -1745,9 +2123,7 @@ def start_script_adapter_execution(
             ),
         }
 
-    _ensure_no_duplicate_active_execution(
-        db, project_id=project_id, platform=platform, device_udid=device_udid
-    )
+    _ensure_no_duplicate_active_execution(db, device_udid=device_udid)
 
     # Preflight ALL fixture dependencies across executable scripts before launching device runs
     from app.services.fixture_resolver import preflight_script_fixtures
@@ -1851,8 +2227,48 @@ def start_script_adapter_execution(
             device_udid = chosen.udid
             device_name = chosen.name or chosen.udid
             os_version = chosen.os_version
-        # Real Appium session & command preflight probe before launching the suite (Task 3)
-        if platform in {"android", "ios"} and device_udid:
+        # Android must not create and tear down a second UIAutomator2 session immediately
+        # before the script's own session. Some OEM Android builds fail the next
+        # instrumentation launch after that preflight cycle. Validate transport and
+        # stale-session state here; the script's actual session is the session check.
+        if platform == "android" and device_udid:
+            pf_dict["android_start_precheck"] = prepare_android_start_preflight(
+                appium_url=eff_appium,
+                device_udid=device_udid,
+                app_package=eff_package,
+                app_activity=app_activity,
+            )
+        elif platform == "ios" and device_udid:
+            from app.services.remote_ios import validate_ios_app_on_device
+
+            app_check = validate_ios_app_on_device(
+                db,
+                project=project,
+                appium_url=eff_appium,
+                device_udid=device_udid,
+                bundle_id=eff_bundle,
+            )
+            pf_dict["ios_app_validation"] = {
+                k: v for k, v in app_check.items() if k != "listing"
+            } | {"listing": app_check.get("listing")}
+            if app_check.get("android_package_collision") or not app_check.get("ok"):
+                raise ValueError(
+                    f"iOS app validation failed: {app_check.get('detail')} "
+                    f"Remediation: {app_check.get('remediation')}"
+                )
+            if app_check.get("installed") is False:
+                raise ValueError(
+                    f"iOS app validation failed: {app_check.get('detail')} "
+                    f"Remediation: {app_check.get('remediation')}"
+                )
+            if app_check.get("bundle_id") and not eff_bundle:
+                eff_bundle = str(app_check["bundle_id"]).strip()
+            if not (eff_bundle or "").strip():
+                raise ValueError(
+                    "iOS Bundle ID is required before Start Execution. "
+                    "Enter the verified iOS bundle identifier (not the Android package name)."
+                )
+            # Preserve the existing remote XCUITest/WDA session preflight behavior.
             smoke = run_device_smoke_test(
                 platform=platform,
                 device_udid=device_udid,
@@ -1897,6 +2313,7 @@ def start_script_adapter_execution(
             app_build_path=app_build_path,
             execution_mode="generated_script_adapter",
             retry_of_run_id=retry_of_run_id,
+            batch_id=batch_id,
         )
         db.add(execution)
         db.flush()
@@ -2000,6 +2417,9 @@ def _execute_adapter_run(
     with _ACTIVE_PROCS_LOCK:
         _ACTIVE_WORKERS.add(run_id)
     try:
+        from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER
+
+        GLOBAL_SLOT_MANAGER.protect_run(run_id)
         execution = db.get(Execution, execution_id)
         if not execution:
             return
@@ -2123,6 +2543,14 @@ def _execute_adapter_run(
                 r.started_at = _utcnow()
                 db.commit()
                 _set_progress(run_id, current_case=cid, status="running")
+                # Keep DeviceSlotManager lease fresh for long multi-device suites (prevents stale port reassignment).
+                if execution.device_udid:
+                    try:
+                        from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER
+
+                        GLOBAL_SLOT_MANAGER.heartbeat(execution.device_udid, run_id)
+                    except Exception:  # noqa: BLE001
+                        pass
                 run_line = f"[RUNNING] {cid} ({Path(item['file_path']).name})"
                 log_lines.append(run_line)
                 _append_log(run_id, run_line)
@@ -2174,20 +2602,59 @@ def _execute_adapter_run(
                         if _runner_accepts_run_id:
                             run_kwargs["run_id"] = run_id
                         case_fixture_env = dict(fixture_env or {})
-                        if case_fixture_env:
-                            try:
-                                pf_meta = json.loads(execution.preflight_json or "{}")
-                                fx_src = ((pf_meta.get("fixture_preflight") or {}).get("sources") or {})
-                            except Exception:
-                                fx_src = {}
-                            if fx_src.get("FIXTURE_SIGNUP_EMAIL") == "synthetic_approved":
-                                from app.services.fixture_resolver import format_synthetic_signup_email
+                        # Always stamp device/run/case identity so runtime signup email
+                        # generation stays unique across parallel devices and retries.
+                        if execution.device_udid:
+                            case_fixture_env["MAP_DEVICE_UDID"] = str(execution.device_udid)
+                        case_fixture_env["MAP_RUN_ID"] = str(run_id)
+                        case_fixture_env["MAP_CASE_ID"] = str(cid)
+                        try:
+                            pf_meta = json.loads(execution.preflight_json or "{}")
+                            fx_src = ((pf_meta.get("fixture_preflight") or {}).get("sources") or {})
+                        except Exception:
+                            fx_src = {}
+                        signup_src = str(fx_src.get("FIXTURE_SIGNUP_EMAIL") or "")
+                        uses_signup = False
+                        script_text = ""
+                        try:
+                            script_text = Path(item["file_path"]).read_text(encoding="utf-8", errors="ignore")
+                        except Exception:
+                            script_text = ""
+                        uses_signup = (
+                            "resolve_signup_email" in script_text
+                            or "FIXTURE_SIGNUP_EMAIL" in script_text
+                            or "synthetic_unique_email" in script_text
+                        )
+                        # Never overwrite dedicated env/local/project signup pins or existing-email
+                        # / duplicate-account fixtures. Fresh device+run+case+uuid per attempt otherwise.
+                        if uses_signup and signup_src not in {"env", "project_config", "local_fixture_config"}:
+                            from app.services.fixture_resolver import format_synthetic_signup_email
 
-                                case_fixture_env["FIXTURE_SIGNUP_EMAIL"] = format_synthetic_signup_email(
-                                    case_fixture_env.get("MAP_SIGNUP_EMAIL_TEMPLATE")
-                                )
+                            case_fixture_env["FIXTURE_SIGNUP_EMAIL"] = format_synthetic_signup_email(
+                                case_fixture_env.get("MAP_SIGNUP_EMAIL_TEMPLATE"),
+                                device_udid=execution.device_udid,
+                                run_id=run_id,
+                                case_id=cid,
+                            )
                         if _runner_accepts_fixture_env and case_fixture_env:
                             run_kwargs["fixture_env"] = case_fixture_env
+                        if uses_signup and case_fixture_env.get("FIXTURE_SIGNUP_EMAIL"):
+                            try:
+                                stamp = {
+                                    "case_id": cid,
+                                    "device_udid": execution.device_udid,
+                                    "run_id": run_id,
+                                    "signup_email_domain": (case_fixture_env["FIXTURE_SIGNUP_EMAIL"].split("@")[-1]),
+                                    "signup_email_fingerprint": case_fixture_env["FIXTURE_SIGNUP_EMAIL"][:6]
+                                    + "…"
+                                    + case_fixture_env["FIXTURE_SIGNUP_EMAIL"][-12:],
+                                }
+                                (case_dir / "signup_email_stamp.json").write_text(
+                                    json.dumps(stamp, indent=2),
+                                    encoding="utf-8",
+                                )
+                            except Exception:
+                                pass
                         rc_local, stdout, stderr = runner(Path(item["file_path"]), junit_path, **run_kwargs)
                         if case_fixture_env:
                             from app.services.fixture_resolver import redact_fixture_values
@@ -2287,7 +2754,7 @@ def _execute_adapter_run(
                         recover_device_fn=_recover_attempt,
                         case_title=(tc.title if tc else cid) or cid,
                         case_steps=(tc.steps if tc else "") or "",
-                        max_recovery_attempts=2,
+                        max_recovery_attempts=1 if execution.platform == "android" else 2,
                     )
                     last_attempt = recovery["attempts"][-1]
                     dur = round(sum(float(a.get("duration_s") or 0.0) for a in recovery["attempts"]), 3)
@@ -2496,6 +2963,12 @@ def _execute_adapter_run(
     finally:
         with _ACTIVE_PROCS_LOCK:
             _ACTIVE_WORKERS.discard(run_id)
+        try:
+            from app.services.appium_session_manager import GLOBAL_SLOT_MANAGER
+
+            GLOBAL_SLOT_MANAGER.unprotect_run(run_id)
+        except Exception:  # noqa: BLE001
+            pass
         if own_session:
             db.close()
 
@@ -2551,6 +3024,41 @@ def retry_failed_execution(
     )
 
 
+def _format_unified_preflight_message(
+    *,
+    preflight_ok: bool,
+    preflight_by_device: dict[str, Any],
+    executable_count: int,
+    blocked_count: int,
+    manual_excluded: int,
+    target_count: int,
+) -> str:
+    """Human-readable preview message: lead with failing checks, then plan counts."""
+    plan_part = f"{executable_count} executable, {blocked_count} blocked"
+    if manual_excluded:
+        plan_part += f", {manual_excluded} manual-only excluded"
+    plan_part += f" across {target_count} target device(s)"
+    if preflight_ok:
+        return f"Preflight passed · {plan_part}."
+
+    failing: list[str] = []
+    for _dev_key, pfd in (preflight_by_device or {}).items():
+        for chk in pfd.get("checks") or []:
+            if chk.get("ok"):
+                continue
+            name = str(chk.get("name") or "check").strip()
+            detail = str(chk.get("detail") or "").strip()
+            rem = str(chk.get("remediation") or "").strip()
+            piece = f"{name}: {detail}" if detail else name
+            if rem:
+                piece = f"{piece} Remediation: {rem}"
+            failing.append(piece)
+    if failing:
+        # Keep the banner actionable; plan counts are secondary context.
+        return f"{'; '.join(failing[:3])} · Plan: {plan_part}."
+    return f"Preflight reported issues · {plan_part}."
+
+
 def start_unified_execution(
     db: Session,
     *,
@@ -2600,9 +3108,7 @@ def start_unified_execution(
 
     if authorize_device:
         for tgt in (raw_targets or [None]):
-            _ensure_no_duplicate_active_execution(
-                db, project_id=project_id, platform=platform, device_udid=tgt
-            )
+            _ensure_no_duplicate_active_execution(db, device_udid=tgt)
 
     # Auto-resolve package, bundle ID, and launch activity when omitted
     app_cfg = resolve_execution_app_config(
@@ -2614,7 +3120,16 @@ def start_unified_execution(
     )
     eff_package = (app_package or "").strip() or app_cfg.get("app_package") if platform == "android" else None
     eff_activity = (app_activity or "").strip() or app_cfg.get("app_activity") if platform == "android" else None
-    eff_bundle = (bundle_id or "").strip() or app_cfg.get("bundle_id") if platform == "ios" else None
+    if platform == "ios":
+        requested_bundle = (bundle_id or "").strip() or app_cfg.get("bundle_id")
+        eff_bundle = _sanitize_ios_bundle_candidate(project, requested_bundle)
+        if requested_bundle and not eff_bundle:
+            raise ValueError(
+                "iOS Bundle ID incorrectly reuses the Android package name "
+                f"'{project.app_package}'. Set a verified iOS bundle ID separately from Android package/activity."
+            )
+    else:
+        eff_bundle = None
     eff_build = (app_build_path or "").strip() or app_cfg.get("app_build_path")
     if platform == "ios":
         from app.services.remote_ios import resolve_ios_appium_url
@@ -2683,7 +3198,11 @@ def start_unified_execution(
         if runner is not None:
             preflight_by_device[key] = {"ok": True, "device_udid": tgt, "appium_url": dev_appium, "checks": []}
         elif platform == "ios":
-            from app.services.remote_ios import ios_device_inventory, preflight_remote_ios
+            from app.services.remote_ios import (
+                ios_device_inventory,
+                preflight_remote_ios,
+                validate_ios_app_on_device,
+            )
 
             if ios_connected_cache is None:
                 inventory = ios_device_inventory(
@@ -2707,8 +3226,35 @@ def start_unified_execution(
             pf_dump = pf.model_dump()
             pf_dump["device_udid"] = tgt
             pf_dump["appium_url"] = dev_appium
+            if tgt:
+                app_check = validate_ios_app_on_device(
+                    db,
+                    project=project,
+                    appium_url=dev_appium,
+                    device_udid=tgt,
+                    bundle_id=eff_bundle,
+                )
+                pf_dump["ios_app_validation"] = app_check
+                checks = list(pf_dump.get("checks") or [])
+                app_ok = bool(app_check.get("ok")) and app_check.get("installed") is not False
+                if app_check.get("android_package_collision"):
+                    app_ok = False
+                checks.append(
+                    {
+                        "name": "iOS app installed",
+                        "ok": app_ok,
+                        "detail": app_check.get("detail") or "App validation incomplete",
+                        "remediation": app_check.get("remediation"),
+                    }
+                )
+                pf_dump["checks"] = checks
+                if app_check.get("bundle_id") and not eff_bundle and app_check.get("installed") is True:
+                    eff_bundle = str(app_check["bundle_id"]).strip()
+                if not app_ok:
+                    pf_dump["ok"] = False
+                    all_preflight_ok = False
             preflight_by_device[key] = pf_dump
-            if not pf.ok:
+            if not pf_dump.get("ok"):
                 all_preflight_ok = False
         else:
             from app.services.adb_transport import ADB_COMMAND_LOCK
@@ -2771,15 +3317,13 @@ def start_unified_execution(
             "target_devices": target_devices,
             "preflight_ok": all_preflight_ok,
             "preflight_by_device": preflight_by_device,
-            "message": (
-                f"Preflight {'passed' if all_preflight_ok else 'reported issues'} · "
-                f"{plan['executable_count']} executable, {plan['blocked_count']} blocked"
-                + (
-                    f", {len(handoff['excluded_manual_cases'])} manual-only excluded"
-                    if handoff["excluded_manual_cases"]
-                    else ""
-                )
-                + f" across {len(target_devices) or 1} target device(s)."
+            "message": _format_unified_preflight_message(
+                preflight_ok=all_preflight_ok,
+                preflight_by_device=preflight_by_device,
+                executable_count=plan["executable_count"],
+                blocked_count=plan["blocked_count"],
+                manual_excluded=len(handoff["excluded_manual_cases"]),
+                target_count=len(target_devices) or 1,
             ),
         }
 
@@ -2798,18 +3342,21 @@ def start_unified_execution(
         raise ValueError("Automatic preflight failed: " + "; ".join(failing))
 
     for tgt in (target_devices or [None]):
-        _ensure_no_duplicate_active_execution(
-            db, project_id=project_id, platform=platform, device_udid=tgt
-        )
+        _ensure_no_duplicate_active_execution(db, device_udid=tgt)
 
-    # Persist explicitly confirmed app config to project when currently blank
+    # Persist explicitly confirmed app config to project when currently blank.
+    # Keep Android package/activity and iOS bundle ID separate; never copy Android → iOS.
+    # iOS: only clear Android collisions here. Do NOT write an unverified runtime bundle
+    # override into the project before XCUITest/WDA session success (install listing on
+    # recent CoreDevice hosts is often empty/incomplete).
     changed_cfg = False
     if platform == "android" and eff_package and not project.app_package:
         project.app_package = eff_package
         changed_cfg = True
-    if platform == "ios" and eff_bundle and not project.bundle_id:
-        project.bundle_id = eff_bundle
-        changed_cfg = True
+    if platform == "ios":
+        if project.bundle_id and _ios_bundle_collides_with_android_package(project, project.bundle_id):
+            project.bundle_id = None
+            changed_cfg = True
     if platform == "android" and eff_activity:
         cfg_row = db.scalar(
             select(AppConfig).where(AppConfig.project_id == project_id, AppConfig.key == "app_activity")
@@ -2834,6 +3381,8 @@ def start_unified_execution(
         if clean_udids
         else {}
     )
+    # Always assign a batch id for multi-device; also for single-device so later
+    # Android+iOS consolidations can still group related portal launches if provided.
     batch_id = f"batch-{uuid.uuid4().hex[:10]}" if len(dispatch_targets) > 1 else None
     runs: list[dict[str, Any]] = []
     for tgt in dispatch_targets:
@@ -2858,15 +3407,18 @@ def start_unified_execution(
             runner=runner,
             reset_strategy=strategy_info,
             preserve_state_authorized=preserve_state_authorized,
+            batch_id=batch_id,
         )
         runs.append(
             {
                 "run_id": started_run["run_id"],
                 "execution_id": started_run["execution_id"],
                 "device_udid": tgt,
+                "platform": platform,
                 "appium_url": dev_appium,
                 "status": started_run["status"],
                 "assigned_cases": len(device_cases),
+                "batch_id": batch_id,
             }
         )
 

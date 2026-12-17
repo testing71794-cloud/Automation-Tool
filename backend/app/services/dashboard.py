@@ -4,6 +4,7 @@ import re
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
+from threading import Lock, Thread
 from typing import Any
 
 from sqlalchemy import func, select
@@ -15,21 +16,64 @@ from app.services.devices import list_android_devices, list_ios_devices_via_host
 from app.services.locator_management import summarize_locator_tiers
 from app.services.nav_flows import build_nav_flow_graph
 
-# Dashboard only needs a snapshot of connected devices; avoid blocking every page
-# refresh on synchronous ADB + remote iOS inventory (Execution page still live-probes).
-_DASHBOARD_DEVICE_CACHE: dict[str, Any] = {"at": 0.0, "devices": []}
+# Dashboard only needs a snapshot of connected devices. Probe ADB/Appium in the
+# background so an unavailable device host cannot hold Dashboard/Workflow open.
+_DASHBOARD_DEVICE_CACHE: dict[str, Any] = {
+    "at": 0.0,
+    "devices": [],
+    "status": "not_checked",
+    "checked_at": None,
+    "refreshing": False,
+}
 _DASHBOARD_DEVICE_TTL_S = 20.0
+_DASHBOARD_DEVICE_LOCK = Lock()
 
 
 def _dashboard_connected_devices() -> list[Any]:
     now = time.monotonic()
-    cached_at = float(_DASHBOARD_DEVICE_CACHE.get("at") or 0.0)
-    if now - cached_at < _DASHBOARD_DEVICE_TTL_S and _DASHBOARD_DEVICE_CACHE.get("devices") is not None:
-        return list(_DASHBOARD_DEVICE_CACHE["devices"])
-    devices = list_android_devices() + list_ios_devices_via_host()
-    _DASHBOARD_DEVICE_CACHE["at"] = now
-    _DASHBOARD_DEVICE_CACHE["devices"] = devices
-    return list(devices)
+    start_refresh = False
+    with _DASHBOARD_DEVICE_LOCK:
+        cached_at = float(_DASHBOARD_DEVICE_CACHE.get("at") or 0.0)
+        if now - cached_at >= _DASHBOARD_DEVICE_TTL_S and not _DASHBOARD_DEVICE_CACHE["refreshing"]:
+            _DASHBOARD_DEVICE_CACHE["refreshing"] = True
+            _DASHBOARD_DEVICE_CACHE["status"] = "refreshing" if _DASHBOARD_DEVICE_CACHE["checked_at"] else "checking"
+            start_refresh = True
+        snapshot = list(_DASHBOARD_DEVICE_CACHE["devices"])
+
+    if start_refresh:
+        def refresh_inventory() -> None:
+            try:
+                devices = list_android_devices() + list_ios_devices_via_host()
+                status = "checked"
+            except Exception:
+                devices = []
+                status = "check_failed"
+            with _DASHBOARD_DEVICE_LOCK:
+                _DASHBOARD_DEVICE_CACHE.update(
+                    at=time.monotonic(),
+                    devices=devices,
+                    status=status,
+                    checked_at=datetime.now(timezone.utc).isoformat(),
+                    refreshing=False,
+                )
+            # Refresh cached dashboard snapshots after device discovery completes.
+            from app.services.dashboard_cache import invalidate_dashboard_cache
+
+            invalidate_dashboard_cache()
+
+        try:
+            Thread(target=refresh_inventory, name="dashboard-device-inventory", daemon=True).start()
+        except RuntimeError:
+            with _DASHBOARD_DEVICE_LOCK:
+                _DASHBOARD_DEVICE_CACHE["refreshing"] = False
+                _DASHBOARD_DEVICE_CACHE["status"] = "check_failed"
+    return snapshot
+
+
+def _dashboard_device_inventory_state() -> dict[str, Any]:
+    with _DASHBOARD_DEVICE_LOCK:
+        status = _DASHBOARD_DEVICE_CACHE["status"]
+        return {"status": status, "checked_at": _DASHBOARD_DEVICE_CACHE["checked_at"]}
 
 _MANUAL_TAG_RE = re.compile(
     r"(?:^|[\s|,;|/_\-])manual(?:[\s\-_]*(?:qa|hardware|e2e|only))?(?:$|[\s|,;|/_\-])",
@@ -238,6 +282,7 @@ def build_dashboard(db: Session, project: Project, platform: str = "android") ->
     )
 
     meta = {
+        "device_inventory": _dashboard_device_inventory_state(),
         "workflow_counts": {
             "resolved_nav_edges": len(nav_graph["edges"]),
             "unresolved_nav_connections": len(nav_graph["unresolved_connections"]),

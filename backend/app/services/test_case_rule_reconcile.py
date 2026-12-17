@@ -30,6 +30,134 @@ _FORBIDDEN_DEST_RE = re.compile(
 )
 _EXPLICIT_CASE_ID_RE = re.compile(r"\b(?:AUTO-UI|TC)-\d{3,5}\b", re.IGNORECASE)
 _PERM_POPUP_RE = re.compile(r"permission\s+popup.*?\bAllow\b", re.IGNORECASE | re.DOTALL)
+_PRE_SUBMIT_STATE_RE = re.compile(
+    r"\b(?:before|until|prior\s+to|without).{0,80}(?:input|enter|filled|password|email|name)"
+    r"|inactive\s+until|disabled\s+until|enabled\s+only\s+when",
+    re.IGNORECASE | re.DOTALL,
+)
+_SUBMIT_TAP_KINDS = frozenset({"tap", "submit", "trigger_validation"})
+
+
+def _is_pre_submit_control_state_case(tc: TestCase, td: dict[str, Any]) -> bool:
+    """Cases that verify static control state on the source screen must not inherit post-submit Home QA."""
+    blob = " ".join(
+        str(x or "")
+        for x in (
+            tc.title,
+            tc.expected_result,
+            td.get("objective"),
+            (td.get("metadata") or {}).get("objective"),
+        )
+    )
+    if _PRE_SUBMIT_STATE_RE.search(blob):
+        return True
+    assertions = [a for a in (td.get("assertions") or []) if isinstance(a, dict)]
+    if not assertions:
+        return False
+    kinds = {str(a.get("kind") or "").strip().lower() for a in assertions}
+    state_kinds = kinds.intersection({"visible_and_disabled", "visible_and_enabled", "disabled", "enabled"})
+    if not state_kinds:
+        return False
+    actions = [a for a in (td.get("actions") or []) if isinstance(a, dict)]
+    if actions and any(str(a.get("kind") or "").strip().lower() in _SUBMIT_TAP_KINDS for a in actions):
+        return False
+    inv = str(td.get("inventory_item_id") or "")
+    if inv.startswith("functional_scenario:") and state_kinds and kinds.issubset(
+        state_kinds | {"visible", "no_unintended_navigation", "stays_on_screen"}
+    ):
+        return True
+    return bool(state_kinds) and not actions
+
+
+def repair_pre_submit_destination_misapplication(
+    db: Session,
+    project_id: int,
+    *,
+    case_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Remove post-submit Home/destination oracles mistakenly merged onto pre-input state cases."""
+    stmt = select(TestCase).where(TestCase.project_id == project_id)
+    if case_ids:
+        stmt = stmt.where(TestCase.case_id.in_(case_ids))
+    updated: list[str] = []
+    for tc in db.scalars(stmt).all():
+        if not is_active_case(tc):
+            continue
+        raw_td = tc.test_data
+        try:
+            td = json.loads(raw_td) if isinstance(raw_td, str) and raw_td.strip() else {}
+        except Exception:
+            td = {}
+        if not isinstance(td, dict) or not _is_pre_submit_control_state_case(tc, td):
+            continue
+        assertions = [a for a in (td.get("assertions") or []) if isinstance(a, dict)]
+        kept: list[Any] = []
+        for a in assertions:
+            kind = str(a.get("kind") or "").strip().lower()
+            sc = str(a.get("screen_code") or "").upper()
+            if a.get("behavioral_oracle") == "approved_destination_state":
+                continue
+            if kind == "screen_visible" and sc.startswith("CR_"):
+                continue
+            kept.append(a)
+        source_screen = db.get(Screen, tc.screen_id) if tc.screen_id else None
+        source_code = source_screen.screen_code if source_screen else None
+        changed = False
+        if len(kept) != len(assertions):
+            td["assertions"] = kept
+            changed = True
+        if source_code and list(td.get("expected_screens") or []) != [source_code]:
+            td["expected_screens"] = [source_code]
+            changed = True
+        exp = tc.expected_result or ""
+        new_exp_lines = []
+        for line in exp.splitlines():
+            low = line.lower()
+            if re.search(r"\bnavigat(?:e|es|ion)\b.{0,30}\bcr_\d", low):
+                continue
+            if "permission popup" in low and "home" in low:
+                continue
+            if "does not navigate back to on_02" in low:
+                continue
+            new_exp_lines.append(line)
+        new_exp = "\n".join(l.strip() for l in new_exp_lines if l.strip()).strip()
+        if new_exp != exp:
+            tc.expected_result = new_exp
+            changed = True
+        steps = tc.steps or ""
+        new_steps_lines = [
+            ln
+            for ln in steps.splitlines()
+            if not (
+                (
+                    "permission popup" in ln.lower()
+                    and re.search(r"\b(?:home|cr_\d|logged[ -]?in)\b", ln, re.IGNORECASE)
+                )
+                or "verify arrival on 'cr_" in ln.lower()
+                or "verify logged-in home" in ln.lower()
+            )
+        ]
+        new_steps = "\n".join(ln.rstrip() for ln in new_steps_lines if ln.strip()).strip()
+        if new_steps != steps:
+            tc.steps = new_steps
+            changed = True
+        meta = td.get("metadata") if isinstance(td.get("metadata"), dict) else {}
+        meta_popped = False
+        for stale_key in ("qa_destination_rule_id", "qa_destination_resolution_source"):
+            if meta.pop(stale_key, None) is not None:
+                meta_popped = True
+        if meta_popped:
+            td["metadata"] = meta
+            changed = True
+        if changed:
+            tc.test_data = json.dumps(td, ensure_ascii=False)
+            updated.append(tc.case_id)
+    if updated:
+        from app.services.script_generator import mark_scripts_outdated
+
+        mark_scripts_outdated(db, project_id, updated, reason="outdated:pre_submit_destination_repair")
+        db.flush()
+    return {"updated_cases": sorted(set(updated))}
 
 
 def reconcile_approved_destination_clarifications(
@@ -92,6 +220,13 @@ def reconcile_approved_destination_clarifications(
         for cid in explicit_cids:
             tc = cases_by_cid.get(cid)
             if tc is not None and tc.case_id not in seen_cids:
+                raw_td = tc.test_data
+                try:
+                    td_probe = json.loads(raw_td) if isinstance(raw_td, str) and raw_td.strip() else {}
+                except Exception:
+                    td_probe = {}
+                if _is_pre_submit_control_state_case(tc, td_probe if isinstance(td_probe, dict) else {}):
+                    continue
                 matched_cases.append(tc)
                 seen_cids.add(tc.case_id)
         qa_screen = by_id.get(qa.screen_id) if qa.screen_id else None
@@ -131,6 +266,8 @@ def reconcile_approved_destination_clarifications(
                 if isinstance(a, dict) and a.get("kind") == "screen_visible"
             ]
             if forbidden_base in exp_codes or forbidden_base in asrt_codes:
+                if _is_pre_submit_control_state_case(tc, td):
+                    continue
                 matched_cases.append(tc)
                 seen_cids.add(tc.case_id)
 
@@ -310,6 +447,7 @@ def reconcile_project_test_case_rules(
     dismissed_mapping = reconcile_internal_mapping_clarifications(db, project_id)
     dismissed_locator = reconcile_ordinary_locator_clarifications(db, project_id)
     dismissed_orphan = reconcile_orphan_case_clarifications(db, project_id)
+    dest_repaired = repair_pre_submit_destination_misapplication(db, project_id, case_ids=case_ids)
     dest_reconciled = reconcile_approved_destination_clarifications(db, project_id)
     # Record platform / nav status without rewriting approved case text (preserves approvals).
     nav_results: dict[str, Any] = {}
@@ -355,6 +493,7 @@ def reconcile_project_test_case_rules(
         "qa_dismissed_mapping": dismissed_mapping,
         "qa_dismissed_ordinary_locator": dismissed_locator,
         "qa_dismissed_orphan_case": dismissed_orphan,
+        "pre_submit_destination_repair": dest_repaired,
         "destination_clarifications": dest_reconciled,
         "nav_path": nav_results,
         "nav_text_refresh": nav_text,

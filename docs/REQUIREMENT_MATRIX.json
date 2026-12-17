@@ -2,10 +2,10 @@
   "version": 1,
   "source": "docs/IMPLEMENTATION_STATUS.md and docs/MASTER_SPECIFICATION.md",
   "latest_handoff": {
-    "scope": "Project 7 Android/iOS script quality — dual-platform Figma locator sync + iOS script generation",
-    "report": "docs/CHECKPOINT.md — Project 7 Android/iOS script quality",
-    "status": "iOS locs 233 / scripts 73 Design Ready; Android 126 hashes preserved; Automatable 73 both platforms; P8 untouched",
-    "date": "2026-12-15"
+    "scope": "Project 7 evidence-based coverage and generation continuation",
+    "report": "docs/CHECKPOINT.md — Latest checkpoint — Project 7 coverage/generation",
+    "status": "Offline continuation complete: 151 active + 70 historical cases, 134 Android / 126 iOS scripts, 235-reference analysis artifacts updated, 57 targeted tests passed, SQLite integrity clean. No physical run performed per user instruction. Remaining inputs: QA-1927 and QA-1929; review Draft cases.",
+    "date": "2026-12-17"
   },
   "completion": {
     "computed_at": "2026-12-15",
@@ -146,17 +146,17 @@
     {
       "spec_section": "15",
       "requirement": "Automation execution engine",
-      "implementation": "executor.py (protected)",
-      "test": "test_remote_ios_execution.py (4/4 portal-wide Appium URL + any selected connected UDID preflight); prior connectivity/platform + adb transport suites; XCUITest smoke still pending Mac Appium/WDA",
-      "evidence": "docs/CHECKPOINT.md — Tailscale Mac reachable; Appium 4723 refused 2026-12-15; connectivity uses project Tailscale URL; WDA/bundle verification still pending",
-      "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"
+      "implementation": "executor.py (protected, extend-only); script_execution_adapter + appium_session_manager (parallel device-level locks)",
+      "test": "test_parallel_suite_execution.py + test_phases_2_to_6_parallel_workers.py (22 passed); prior test_remote_ios_execution / connectivity suites",
+      "evidence": "docs/CHECKPOINT.md — Independent parallel suite execution; UDID-only locks; dual Android+iOS mocked start; GET /api/execution/active; iOS WDA live still on hold",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED (parallel architecture); LIVE iOS STILL BLOCKED BY WDA ON MAC"
     },
     {
       "spec_section": "16",
       "requirement": "Execution reports",
-      "implementation": "reports.py",
-      "test": "fixture execution artifacts",
-      "evidence": "GET /api/execution/{run_id}/report/html",
+      "implementation": "reports.py (per-run + batch consolidated)",
+      "test": "test_parallel_suite_execution.py::test_batch_consolidated_report_android_ios",
+      "evidence": "GET /api/execution/{run_id}/report/{kind}; GET /api/execution/batch/{batch_id}/report/{excel|html}",
       "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
     },
     {
@@ -226,10 +226,10 @@
     {
       "spec_section": "25",
       "requirement": "Seven UI modules",
-      "implementation": "frontend/src/pages",
-      "test": "manual UI smoke",
-      "evidence": "frontend build",
-      "status": "IMPLEMENTED — ACTUAL PROJECT VALIDATION PENDING"
+      "implementation": "frontend/src/pages + enterprise design system (index.css, AppShell, ui/*)",
+      "test": "manual UI smoke + tsc",
+      "evidence": "docs/ui-redesign/after-*.png; npx tsc --noEmit OK; navy/cobalt Meridian visual redesign 2026-12-16 (styling only)",
+      "status": "IMPLEMENTED & DEVELOPMENT VERIFIED"
     },
     {
       "spec_section": "26",
@@ -2069,5 +2069,114 @@
     "cases_or_scripts_imported": 0,
     "blocker": "Source-only screens and code-sourced locators cannot be represented/approved under current Figma-first schema and policy without fabricated Figma nodes.",
     "proposed_capability": "Separate source evidence namespace with per-file SHA/file/line provenance, QA-pending locators/navigation, runtime verification retained, and no change to existing Figma-first projects."
+  },
+  "project7_auto_ui_0104_positive_login_flow_2026_12_16": {
+    "case_id": "AUTO-UI-0104",
+    "status": "implemented_and_approved; runtime_not_device_verified",
+    "evidence": [
+      "QA-1458",
+      "approved DFD v3 edge 1256"
+    ],
+    "case_type": "Positive",
+    "target_screen": "ON_03C",
+    "authenticated_destination": "CR_01A",
+    "auth_state_locator": "home_username",
+    "scripts": {
+      "android": {
+        "id": 67,
+        "readiness": "Ready for Execution",
+        "nav_complete": true
+      },
+      "ios": {
+        "id": 252,
+        "readiness": "Ready for Execution",
+        "nav_complete": true
+      }
+    },
+    "offline_validation": {
+      "focused_pytest": "11 passed",
+      "generated_script_collection": {
+        "android": 1,
+        "ios": 1
+      },
+      "database_integrity": "ok",
+      "foreign_key_violations": 0
+    },
+    "backup": "data/backups/portal_pre_auto_ui_0104_commit_20261215T215725Z.db",
+    "blocker": "Physical Android/iOS execution and runtime verification have not been performed."
+  },
+  "project_7_evidence_backed_case_additions_2026_12_17": {
+    "backup": "data/backups/portal_pre_p7_missing_cases_20261216T205838Z.db",
+    "new_case_ids": [
+      "AUTO-UI-0406",
+      "AUTO-UI-0407",
+      "AUTO-UI-0408",
+      "AUTO-UI-0409",
+      "AUTO-UI-0410",
+      "AUTO-UI-0411",
+      "AUTO-UI-0412"
+    ],
+    "new_android_script_case_ids": [
+      "AUTO-UI-0406"
+    ],
+    "new_ios_script_case_ids": [
+      "AUTO-UI-0407"
+    ],
+    "qa_blocker": {
+      "id": 1927,
+      "case_ids": [
+        "AUTO-UI-0410"
+      ],
+      "need": "Controlled social authorization failure fixture/trigger"
+    },
+    "counts_before": {
+      "active_cases": 133,
+      "historical_cases": 70,
+      "android_scripts": 133,
+      "ios_scripts": 125,
+      "executions": 84,
+      "results": 451
+    },
+    "counts_after": {
+      "active_cases": 140,
+      "historical_cases": 70,
+      "case_rows": 210,
+      "android_scripts": 134,
+      "ios_scripts": 126,
+      "executions": 84,
+      "results": 451
+    },
+    "validation": {
+      "nav_path": "complete for all 7",
+      "sequence": "complete for all 7",
+      "android_script": "syntax/hash/current/collection passed",
+      "ios_script": "syntax/hash/current/collection passed",
+      "sqlite_integrity": "ok",
+      "foreign_key_issues": 0,
+      "physical_execution": "not run"
+    },
+    "portal_check": "/test-cases served HTTP 200; API request returned 401 without authenticated session; authenticated UI data view not verified",
+    "notes": [
+      "New cases remain draft; no approvals were fabricated.",
+      "Existing AUTO-UI-0357 maps E2E-223 and needs separate correction; it was not duplicated.",
+      "Historical rows restored to pre-addition content and timestamps; active suite sequence indices include the 7 additions."
+    ]
+  },
+  "live_test_cases_scripts_api_recovery_2026_12_17": {
+    "root_cause": "Long-running Uvicorn process retained an older test_case_rule_reconcile module while loading newer case_quality code, causing ImportError for _is_pre_submit_control_state_case during test-case approval-summary calculation.",
+    "backend_restarted": true,
+    "active_runs_before_restart": 0,
+    "live_validation": {
+      "android_test_cases": "200; 140 total",
+      "ios_test_cases": "200; 140 total",
+      "android_scripts": "200; 133 scripts",
+      "ios_scripts": "200; 125 scripts",
+      "scripts_summary": "200; 258 files",
+      "spa_routes": "test-cases and scripts both 200"
+    },
+    "targeted_pytest": "test_universal_tc_gen_rules.py: 7 passed",
+    "database_integrity": "ok; 0 foreign-key violations",
+    "application_or_database_changes": false,
+    "browser_dom_inspection": "Unavailable; refresh existing tabs to clear the stale client error"
   }
 }

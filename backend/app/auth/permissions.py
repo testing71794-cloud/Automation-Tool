@@ -216,6 +216,8 @@ ROUTE_AUTH_RULES: list[tuple[str, Pattern[str], str | None]] = [
     ("GET", re.compile(r"^/execution/apps$"), "execution:read"),
     ("POST", re.compile(r"^/execution/apps/upload$"), "execution:start"),
     ("GET", re.compile(r"^/execution$"), "execution:read"),
+    ("GET", re.compile(r"^/execution/active$"), "execution:read"),
+    ("GET", re.compile(r"^/execution/batch/[^/]+/report/[^/]+$"), "reports:read"),
     ("GET", re.compile(r"^/execution/[^/]+$"), "execution:read"),
     ("GET", re.compile(r"^/execution/[^/]+/progress$"), "execution:read"),
     ("POST", re.compile(r"^/execution/[^/]+/retry$"), "execution:start"),

@@ -400,7 +400,11 @@ export function AutomationWorkflowPage() {
         return {
           countText: `${runs} execution run(s) · ${dash.connected_devices?.length ?? 0} device(s) online`,
           pct: runs > 0 ? 100 : 0,
-          blocker: (dash.connected_devices?.length ?? 0) === 0 ? 'Connect a physical Android/iOS device & authorize execution.' : undefined,
+          blocker: (dash.connected_devices?.length ?? 0) === 0
+            ? ['checking', 'refreshing'].includes(dash.meta?.device_inventory?.status || '')
+              ? 'Device inventory is being checked; refresh readiness after it completes.'
+              : 'Connect a physical Android/iOS device & authorize execution.'
+            : undefined,
         }
       case 'report_generate':
         return {

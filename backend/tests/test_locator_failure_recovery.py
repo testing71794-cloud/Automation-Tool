@@ -143,6 +143,41 @@ def test_record_runtime_result_blocks_infra_qa_and_closes_on_verified(db_session
     assert db_session.query(QAClarification).filter_by(project_id=p.id, status="open").count() == 0
 
 
+def test_runtime_diagnostic_does_not_rewrite_developer_locator(db_session):
+    p = Project(name="Developer Runtime Diagnostic", slug="developer-runtime-diagnostic")
+    db_session.add(p)
+    db_session.flush()
+    sc = Screen(project_id=p.id, screen_code="ON_06E", figma_node_id="1:3", name="ON_06E · Terms")
+    db_session.add(sc)
+    db_session.flush()
+    loc = Locator(
+        project_id=p.id, screen_id=sc.id, element_key="onboarding_link_terms",
+        platform="android", strategy="ACCESSIBILITY_ID", value="onboarding_link_terms",
+        source="developer_provided", verification_status="developer_provided",
+        provenance_status="developer_provided", figma_element_node_id="I1:3;20",
+    )
+    db_session.add(loc)
+    db_session.commit()
+
+    diagnostic = record_runtime_verification_result(
+        db_session, locator=loc, match_count=0, visible=False,
+    )
+    assert diagnostic["discrepancy"] == "strategy_mismatch"
+    assert loc.strategy == "ACCESSIBILITY_ID"
+    assert loc.value == "onboarding_link_terms"
+    assert loc.source == "developer_provided"
+    assert loc.provenance_status == "developer_provided"
+    assert loc.verification_status == "developer_provided"
+
+    verified = record_runtime_verification_result(
+        db_session, locator=loc, match_count=1, visible=True, device_udid="test-device",
+    )
+    assert verified["status"] == "verified"
+    assert loc.value == "onboarding_link_terms"
+    assert loc.source == "developer_provided"
+    assert loc.provenance_status == "developer_provided"
+
+
 def test_auto_resolve_closes_infra_and_strategy_clarifications_like_qa1333_to_1337(db_session):
     p = Project(name="Demo AutoResolve", slug="demo-ar")
     db_session.add(p)

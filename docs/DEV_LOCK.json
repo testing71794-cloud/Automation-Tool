@@ -1,12 +1,12 @@
 {
-    "locked": false,
-    "holder_ide": null,
-    "holder_agent": null,
-    "branch": "feature/figma-flow-pipeline",
-    "scope": null,
-    "acquired_at": null,
-    "heartbeat_at": null,
-    "released_at": "2026-12-15T14:45:00Z",
-    "last_holder_ide": "cursor",
-    "last_checkpoint": "docs/CHECKPOINT.md — Project 7 readiness/iOS parity/exec UX/perf 2026-12-15"
+  "locked": false,
+  "holder_ide": "cursor",
+  "holder_agent": "Codex — commit and push",
+  "branch": "feature/figma-flow-pipeline",
+  "scope": "",
+  "acquired_at": "2026-12-17T08:15:46Z",
+  "heartbeat_at": "2026-12-17T08:15:46Z",
+  "released_at": "2026-12-17T08:17:04Z",
+  "last_holder_ide": "cursor",
+  "last_checkpoint": "docs/CHECKPOINT.md — Latest checkpoint — Project 7 coverage/generation"
 }

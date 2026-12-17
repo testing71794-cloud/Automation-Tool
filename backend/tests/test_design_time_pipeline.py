@@ -261,6 +261,13 @@ def test_offline_design_time_script_generation_and_separate_readiness_metrics() 
         assert sem3["blocked"] is True
         assert any("Privacy Policy" in r for r in sem3["blocked_reasons"])
 
+        # A stale generated file must not hide a genuine required-ID dependency.
+        # Keep the case visible as Pending Developer ID until the approved Figma
+        # mapping arrives; execution is still blocked by the locator gate.
+        s3.syntax_message = "outdated:case_revised"
+        db.commit()
+        assert compute_script_readiness(db, s3) == ScriptReadinessStatus.PENDING_DEVELOPER_ID
+
         # Execution preflight must allow Design Ready scripts directly without pre-run runtime locator verification
         # (actual locator availability is validated automatically during Appium execution; real runs still require authorize_device + live preflight)
         plan = validate_script_run_plan(db, pid, platform="android", case_ids=["DT-0002", "DT-0003"])

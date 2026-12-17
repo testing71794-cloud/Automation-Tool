@@ -5,7 +5,7 @@ from enum import Enum
 import json
 import re
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import Execution, ExecutionResult, GeneratedScript, Locator, TestCase
@@ -81,6 +81,25 @@ def _locator_requirement_met(
     readiness = (tc.automation_readiness or "").lower() if tc else ""
     if "hardware" in readiness:
         return True, True
+    # QA-approved hyperlink-open cases verify page-open success without destination-screen IDs.
+    if tc is not None:
+        try:
+            td = json.loads(tc.test_data or "{}")
+        except (TypeError, json.JSONDecodeError):
+            td = {}
+        meta = td.get("metadata") if isinstance(td, dict) and isinstance(td.get("metadata"), dict) else {}
+        dest_policy = str(
+            (meta or {}).get("destination_verification")
+            or (td.get("destination_verification") if isinstance(td, dict) else "")
+            or ""
+        ).strip().casefold()
+        if dest_policy in {
+            "hyperlink_open_success",
+            "hyperlink_opened",
+            "no_target_screen_ids",
+            "link_opens_page",
+        }:
+            return True, False
     case_locs = cache["locs_by_case"].get(case_id, [])
     screen_locs = cache["locs_by_screen"].get(tc.screen_id, []) if tc and tc.screen_id is not None else []
     pool = list(case_locs) + list(screen_locs)
@@ -134,19 +153,36 @@ def _has_figma_or_unverified_locators(
 
 
 def _runtime_verified(db: Session, project_id: int, case_id: str, platform: str, generated_at=None) -> bool:
-    row = db.scalar(
-        select(ExecutionResult.id)
-        .join(Execution, ExecutionResult.execution_id == Execution.id)
-        .where(
-            ExecutionResult.project_id == project_id,
-            ExecutionResult.case_id == case_id,
-            ExecutionResult.status == "passed",
-            Execution.platform == platform,
-            ExecutionResult.finished_at >= generated_at if generated_at is not None else True,
-        )
-        .limit(1)
-    )
-    return row is not None
+    # Runtime readiness is checked for every row on the Scripts and Dashboard
+    # summaries. Load the small set of passed-result timestamps once per request
+    # instead of issuing one existence query per script (N+1).
+    cache_key = (int(project_id), str(platform or "android"))
+    cache = db.info.setdefault("_passed_runtime_evidence", {})
+    passed_by_case = cache.get(cache_key)
+    if passed_by_case is None:
+        rows = db.execute(
+            select(ExecutionResult.case_id, func.max(ExecutionResult.finished_at), func.count())
+            .join(Execution, ExecutionResult.execution_id == Execution.id)
+            .where(
+                ExecutionResult.project_id == project_id,
+                ExecutionResult.status == "passed",
+                Execution.platform == platform,
+            )
+            .group_by(ExecutionResult.case_id)
+        ).all()
+        passed_by_case = {
+            str(result_case_id): (latest_finished_at, int(row_count or 0))
+            for result_case_id, latest_finished_at, row_count in rows
+        }
+        cache[cache_key] = passed_by_case
+
+    evidence = passed_by_case.get(case_id)
+    if evidence is None:
+        return False
+    latest_finished_at, result_count = evidence
+    if generated_at is None:
+        return result_count > 0
+    return latest_finished_at is not None and latest_finished_at >= generated_at
 
 
 # Blocked reasons that are ONLY a missing developer/Figma Automation ID (never a navigation or hardware gap).
@@ -193,6 +229,64 @@ def _has_genuine_script_blocker(sem: dict) -> bool:
     return any(_GENUINE_SCRIPT_BLOCK_RE.search(r) for r in reasons)
 
 
+def _missing_required_fixtures(db: Session, case: TestCase, script: GeneratedScript) -> list[str]:
+    """Check explicit fixture references without generating synthetic account identities."""
+    payload = " ".join((case.test_data or "", script.semantic_json or ""))
+    keys = tuple(sorted(set(re.findall(r"\bFIXTURE_[A-Z0-9_]+\b", payload))))
+    if not keys:
+        return []
+    cache = db.info.setdefault("_script_fixture_missing", {})
+    cache_key = (int(case.project_id), keys)
+    if cache_key not in cache:
+        from app.services.fixture_resolver import resolve_fixture_values
+
+        resolution = resolve_fixture_values(db, case.project_id, keys)
+        cache[cache_key] = tuple(sorted(resolution.get("missing") or []))
+    return list(cache[cache_key])
+
+
+_RESOLVED_QA_STATUSES = frozenset(
+    {"approved", "resolved", "dismissed", "closed", "answered", "not_applicable"}
+)
+
+
+def _open_qa_blocking_ids(db: Session, project_id: int, raw_ids: object) -> list[int]:
+    """Return case-scoped QA IDs that still block automation.
+
+    Approved / dismissed clarifications no longer gate readiness. Unknown IDs stay
+    blocking until the case metadata is cleared so stale references remain visible.
+    """
+    ids: list[int] = []
+    if isinstance(raw_ids, list):
+        for value in raw_ids:
+            try:
+                ids.append(int(value))
+            except (TypeError, ValueError):
+                continue
+    if not ids:
+        return []
+    cache = db.info.setdefault("_script_open_qa_blocking", {})
+    cache_key = (int(project_id), tuple(sorted(set(ids))))
+    if cache_key in cache:
+        return list(cache[cache_key])
+    from app.models import QAClarification
+
+    rows = {
+        int(row.id): str(row.status or "").strip().lower()
+        for row in db.scalars(
+            select(QAClarification).where(
+                QAClarification.project_id == project_id,
+                QAClarification.id.in_(sorted(set(ids))),
+            )
+        ).all()
+    }
+    open_ids = sorted(
+        qid for qid in set(ids) if rows.get(qid) not in _RESOLVED_QA_STATUSES
+    )
+    cache[cache_key] = tuple(open_ids)
+    return open_ids
+
+
 def compute_script_readiness(
     db: Session, script: GeneratedScript
 ) -> ScriptReadinessStatus:
@@ -226,9 +320,17 @@ def compute_script_readiness(
     case = bulk_cache["tc_map"].get(script.case_id)
     if case is None or not is_active_case(case):
         return ScriptReadinessStatus.BLOCKED
-    if (script.syntax_message or "").startswith(("stale_superseded:", "outdated:")) or (
-        isinstance(sem_pre, dict) and sem_pre.get("outdated") is True
-    ):
+    # Manual-only cases must not inflate Blocked counts (stale scripts included).
+    if _is_manual_only(case.automation_tag, case.automation_readiness):
+        return ScriptReadinessStatus.NO_AUTOMATED_UI_COVERAGE
+    try:
+        case_data = json.loads(case.test_data or "{}")
+    except (TypeError, json.JSONDecodeError):
+        case_data = {}
+    case_meta = case_data.get("metadata") if isinstance(case_data, dict) else {}
+    if isinstance(case_meta, dict) and _open_qa_blocking_ids(db, case.project_id, case_meta.get("qa_blocking_ids")):
+        return ScriptReadinessStatus.BLOCKED
+    if _missing_required_fixtures(db, case, script):
         return ScriptReadinessStatus.BLOCKED
 
     cache_key = (int(script.project_id), str(script.platform or "android"))
@@ -285,6 +387,13 @@ def compute_script_readiness(
 
     if script.syntax_valid and _developer_id_only_block(script):
         return ScriptReadinessStatus.PENDING_DEVELOPER_ID
+    # A stale script whose only semantic blocker is a required approved-ID gap
+    # remains Pending Developer ID. Other stale scripts stay Blocked. Superseded
+    # cases were already rejected by the active-case gate above.
+    if (script.syntax_message or "").startswith(("stale_superseded:", "outdated:")) or (
+        isinstance(sem_pre, dict) and sem_pre.get("outdated") is True
+    ):
+        return ScriptReadinessStatus.BLOCKED
     live_gates_ok = nav_live["status"] == STATUS_COMPLETE and seq_validation["status"] == STATUS_COMPLETE
     if not script.syntax_valid:
         return ScriptReadinessStatus.BLOCKED

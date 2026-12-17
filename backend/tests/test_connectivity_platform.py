@@ -36,3 +36,69 @@ def test_devices_connectivity_no_sessions() -> None:
     assert "workers" in body
     assert "android" in body
     assert "usb_note" in body["android"]
+
+
+def test_android_connectivity_uses_fail_fast_health_not_recovery(monkeypatch) -> None:
+    """GET connectivity must not block on reconnect waits / deep recovery."""
+    from types import SimpleNamespace
+
+    from app.services import adb_transport, appium_session_manager, unified_connectivity
+
+    recovery_calls: list[object] = []
+    health_calls: list[str] = []
+
+    def _fake_refresh(app_package=None):
+        assert app_package is None, "connectivity inventory must skip deep package retries"
+        return {
+            "adb_path": "adb",
+            "devices": [
+                SimpleNamespace(
+                    udid="ZA222RFQ75",
+                    name="moto",
+                    platform="android",
+                    os_version="14",
+                    status="connected",
+                    app_installed=True,
+                )
+            ],
+        }
+
+    def _fake_health(udid, **kwargs):
+        health_calls.append(udid)
+        return {
+            "ok": True,
+            "state": "ready",
+            "detail": f"Device '{udid}' online",
+            "checks": {"device_state": "device", "responsive": True, "package_installed": True},
+        }
+
+    def _fake_recovery(*args, **kwargs):
+        recovery_calls.append(kwargs)
+        raise AssertionError("connectivity must not call probe_android_device_health_with_recovery")
+
+    monkeypatch.setattr(unified_connectivity, "adb_available", lambda: True)
+    monkeypatch.setattr(unified_connectivity, "_devices_run", lambda cmd: SimpleNamespace(stdout="Android Debug Bridge version 1.0.41"))
+    monkeypatch.setattr(unified_connectivity, "_probe_appium_fast", lambda url, timeout=2.0, **kw: {
+        "url": url, "reachable": True, "ready": True, "detail": "ready", "readable_status": "ready",
+        "version": "2.11.5", "driver": "UiAutomator2",
+    })
+    monkeypatch.setattr(unified_connectivity, "list_workers", lambda db: [])
+    monkeypatch.setattr(adb_transport, "refresh_live_android_devices", _fake_refresh)
+    monkeypatch.setattr(appium_session_manager, "probe_android_device_health", _fake_health)
+    monkeypatch.setattr(adb_transport, "probe_android_device_health_with_recovery", _fake_recovery)
+    monkeypatch.setattr(appium_session_manager.GLOBAL_SLOT_MANAGER, "list_active_slots", lambda: [])
+    monkeypatch.setattr(appium_session_manager, "resolve_adb_binary", lambda: {"adb_path": "adb", "has_conflict": False})
+
+    unified_connectivity.invalidate_connectivity_cache()
+    out = unified_connectivity.get_unified_connectivity(
+        None,
+        platform="android",
+        appium_url="http://127.0.0.1:4723",
+        app_package="com.caglobal.hp.sprocket",
+        force_refresh=True,
+    )
+    assert recovery_calls == []
+    assert health_calls == ["ZA222RFQ75"]
+    assert out["devices"][0]["udid"] == "ZA222RFQ75"
+    assert out["preflight_ready"] is True
+    assert out["runtime_health_state"] == "Ready"

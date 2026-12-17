@@ -2,22 +2,38 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Enterprise SaaS design system — Meridian / AI Analytics navy + cobalt reference */
 @theme {
-  --font-sans: "Inter", "Source Sans 3", "Segoe UI", system-ui, -apple-system, sans-serif;
-  --font-display: "Manrope", "Inter", "Segoe UI", system-ui, sans-serif;
-  --color-navy-950: #071120;
-  --color-navy-900: #0b192e;
-  --color-navy-800: #132744;
-  --color-navy-700: #1c385f;
-  --color-accent: #2563eb;
-  --color-pass: #057a55;
-  --color-fail: #c81e1e;
-  --color-blocked: #b45309;
+  --font-sans: "Source Sans 3", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-display: "Manrope", "Source Sans 3", "Segoe UI", system-ui, sans-serif;
+
+  /* Navy scale (sidebar / ink) */
+  --color-navy-950: #0b132b;
+  --color-navy-900: #101828;
+  --color-navy-800: #1a2b44;
+  --color-navy-700: #243b5c;
+
+  /* Cobalt primary accent */
+  --color-accent: #2d5bff;
+  --color-accent-hover: #1f4aef;
+
+  /* Status — accessible enterprise */
+  --color-pass: #059669;
+  --color-fail: #dc2626;
+  --color-blocked: #d97706;
   --color-skipped: #64748b;
+
+  /* Surfaces */
   --color-surface: #ffffff;
-  --color-muted: #64748b;
-  --color-border: #e2e8f0;
-  --color-bg: #f6f8fc;
+  --color-muted: #667085;
+  --color-border: #eaecf0;
+  --color-bg: #f8fafc;
+
+  /* Elevation */
+  --shadow-card: 0 1px 2px rgba(16, 24, 40, 0.04), 0 4px 12px -2px rgba(16, 24, 40, 0.06);
+  --shadow-card-hover: 0 2px 4px rgba(16, 24, 40, 0.05), 0 8px 20px -4px rgba(16, 24, 40, 0.08);
+  --radius-card: 12px;
+  --radius-control: 10px;
 }
 
 :root {
@@ -26,14 +42,21 @@
   background: var(--color-bg);
   color: var(--color-navy-950);
   -webkit-font-smoothing: antialiased;
+  --color-accent-soft: rgba(45, 91, 255, 0.1);
 }
 
 .dark {
   color-scheme: dark;
-  --color-surface: #0f1b2e;
-  --color-bg: #08101d;
-  --color-border: #1e2f47;
+  --color-surface: #111827;
+  --color-bg: #0b1220;
+  --color-border: #1f2a3d;
   --color-muted: #94a3b8;
+  --color-navy-950: #e8eef8;
+  --color-accent: #5b7cff;
+  --color-accent-hover: #7a95ff;
+  --color-accent-soft: rgba(91, 124, 255, 0.16);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px -8px rgba(0, 0, 0, 0.45);
+  --shadow-card-hover: 0 2px 6px rgba(0, 0, 0, 0.4), 0 12px 28px -8px rgba(0, 0, 0, 0.5);
   color: #e2e8f0;
   background: var(--color-bg);
 }
@@ -45,16 +68,7 @@
 body {
   margin: 0;
   min-height: 100vh;
-  background:
-    radial-gradient(1100px 460px at 8% -8%, rgba(37, 99, 235, 0.06), transparent 60%),
-    radial-gradient(820px 380px at 94% 0%, rgba(15, 23, 42, 0.05), transparent 55%),
-    var(--color-bg);
-}
-
-.dark body {
-  background:
-    radial-gradient(1100px 460px at 8% -8%, rgba(37, 99, 235, 0.12), transparent 60%),
-    var(--color-bg);
+  background: var(--color-bg);
 }
 
 #root {
@@ -71,6 +85,7 @@ textarea {
 
 :focus-visible {
   outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
 }
 
 ::-webkit-scrollbar {
@@ -78,9 +93,49 @@ textarea {
   height: 8px;
 }
 ::-webkit-scrollbar-thumb {
-  background: #cbd5e1;
+  background: #d0d5dd;
   border-radius: 999px;
 }
 .dark ::-webkit-scrollbar-thumb {
   background: #334155;
+}
+
+/* Enterprise table chrome used across modules */
+.enterprise-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.enterprise-table thead th {
+  background: #f9fafb;
+  color: var(--color-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--color-border);
+}
+.dark .enterprise-table thead th {
+  background: rgba(15, 23, 42, 0.55);
+}
+.enterprise-table tbody tr {
+  border-bottom: 1px solid var(--color-border);
+}
+.enterprise-table tbody tr:hover {
+  background: rgba(45, 91, 255, 0.03);
+}
+
+/* Soft progress track used by KPI / device cards */
+.enterprise-progress {
+  height: 8px;
+  border-radius: 999px;
+  background: #eef2f6;
+  overflow: hidden;
+}
+.dark .enterprise-progress {
+  background: #1e293b;
+}
+.enterprise-progress > div {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--color-accent);
 }

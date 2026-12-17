@@ -131,10 +131,20 @@ def remap_project_test_case_locators(
     project_id: int,
     *,
     platform: str = "android",
+    case_ids: list[str] | None = None,
+    normalize_strategies: bool = True,
     commit: bool = True,
 ) -> dict[str, Any]:
-    """Repair all test cases' locator references using exact canonical Figma/developer IDs."""
-    norm_res = normalize_figma_locator_strategies(db, project_id, platform=platform)
+    """Repair selected test-case references using exact canonical Figma/developer IDs.
+
+    With no ``case_ids`` the historical project-wide behavior remains available;
+    approval flows can scope remapping to the cases they actually changed.
+    """
+    norm_res = (
+        normalize_figma_locator_strategies(db, project_id, platform=platform)
+        if normalize_strategies
+        else {"strategy_updated": 0, "false_invalid_reset": 0}
+    )
 
     screens = {s.id: s for s in db.scalars(select(Screen).where(Screen.project_id == project_id)).all()}
     screen_by_code = {(s.screen_code or "").strip().lower(): s for s in screens.values() if s.screen_code}
@@ -172,7 +182,10 @@ def remap_project_test_case_locators(
         if l.screen_id is not None:
             locs_by_screen.setdefault(l.screen_id, []).append(l)
 
-    cases = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id).order_by(TestCase.id)).all())
+    case_stmt = select(TestCase).where(TestCase.project_id == project_id)
+    if case_ids:
+        case_stmt = case_stmt.where(TestCase.case_id.in_(case_ids))
+    cases = list(db.scalars(case_stmt.order_by(TestCase.id)).all())
     repaired_cases = 0
     fabricated_keys_removed = 0
     mapped_cases = 0

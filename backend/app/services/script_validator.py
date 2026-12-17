@@ -368,6 +368,17 @@ def analyze_script_semantics(
                 )
             )
 
+        collector_vars = {
+            target.id
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "SoftAssertionCollector"
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+
         for node in ast.walk(fn):
             if isinstance(node, ast.Assert):
                 if isinstance(node.test, ast.Constant) and node.test.value is True:
@@ -407,12 +418,21 @@ def analyze_script_semantics(
                     "assert_text_contains",
                     "assert_text_equals",
                     "assert_screen_loaded",
+                    "assert_hyperlink_destination_opened",
                     "assert_no_unintended_navigation",
-                    "finalize",
+                    # Keep the semantic assertion inventory aligned with all
+                    # supported helpers. These objective checks were present in
+                    # generated scripts but were incorrectly reported as zero.
+                    "assert_keyboard_shown",
+                    "assert_focused",
+                    "assert_password_masked",
+                    "assert_disabled",
+                    "assert_input_placeholder",
+                    "assert_transient_captured",
                 }:
                     assertion_calls += 1
                     sig = ast.unparse(node)
-                    if fn_name != "finalize" and sig in seen_call_sigs:
+                    if sig in seen_call_sigs:
                         defects.append(
                             _defect(
                                 "DUPLICATE_ASSERTION",
@@ -422,7 +442,7 @@ def analyze_script_semantics(
                                 recommendation="Deduplicate repeated locator assertions.",
                             )
                         )
-                    elif fn_name != "finalize":
+                    else:
                         seen_call_sigs[sig] = node.lineno
                     # False-pass empty expected text
                     if fn_name in {"assert_text_contains", "assert_text_equals"} and len(node.args) >= 4:
@@ -439,6 +459,14 @@ def analyze_script_semantics(
                         for kw in node.keywords:
                             if kw.arg == "timeout" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (int, float)) and kw.value.value >= 20:
                                 uses_20s_on_transient = True
+                elif (
+                    fn_name == "check"
+                    and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id in collector_vars
+                ):
+                    # Finalizing an empty collector is not an assertion.
+                    assertion_calls += 1
                 elif fn_name in {
                     "tap",
                     "enter_text",

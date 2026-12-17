@@ -7,13 +7,14 @@ no generic combined "Additional coverage" bundles.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.models import Element, Locator, NavFlow, Screen, TestCase
+from app.models import Element, Locator, NavFlow, QAClarification, Screen, TestCase
 from app.services.test_coverage_inventory import (
     CATEGORIES,
     build_coverage_inventory,
@@ -166,7 +167,8 @@ def _apply_nav_path_templates(db: Session, project_id: int, candidates: list[dic
 
     if not candidates:
         return
-    ctx = build_sequence_context(db, project_id)
+    ctx = build_sequence_context(db, project_id, platform="android")
+    ctx_by_platform = {"android": ctx}
     seq_screens = ctx["sequence"]["screens"]
     cat_rank = {"ui": 0, "navigation": 1, "functional": 2, "additional": 3}
     original = {id(c): i for i, c in enumerate(candidates)}
@@ -184,20 +186,100 @@ def _apply_nav_path_templates(db: Session, project_id: int, candidates: list[dic
         platform_key = str(meta.get("platform_variant") or "both").lower()
         cat_key = str(cand.get("category") or "").lower()
         preserve_state = cat_key in {"data_persistence", "session", "recovery"}
-        cache_key = (project_id, sid, platform_key, preserve_state)
-        if cache_key not in cache:
-            cache[cache_key] = resolve_screen_nav_path(ctx, sid)
-        info = cache[cache_key]
+        target_platforms = (
+            ["android", "ios"]
+            if platform_key in {"both", "common"}
+            else [platform_key if platform_key in {"android", "ios"} else "android"]
+        )
+        platform_routes: dict[str, dict[str, Any]] = {}
+        for nav_platform in target_platforms:
+            platform_ctx = ctx_by_platform.get(nav_platform)
+            if platform_ctx is None:
+                platform_ctx = build_sequence_context(db, project_id, platform=nav_platform)
+                ctx_by_platform[nav_platform] = platform_ctx
+            waypoint_map = meta.get("required_navigation_screen_ids_by_platform")
+            route_waypoints = (
+                waypoint_map.get(nav_platform, [])
+                if isinstance(waypoint_map, dict)
+                else meta.get("required_navigation_screen_ids", [])
+            )
+            route_waypoints = [int(value) for value in route_waypoints if str(value).isdigit()]
+            route_key = (project_id, sid, nav_platform, preserve_state, tuple(route_waypoints))
+            route = cache.get(route_key)
+            if route is None:
+                route = resolve_screen_nav_path(
+                    platform_ctx, sid, required_navigation_screen_ids=route_waypoints
+                )
+                cache[route_key] = route
+            if route.get("status") == "resolved":
+                route_steps = route.get("steps") or []
+                platform_routes[nav_platform] = {
+                    "status": "resolved",
+                    "screen_ids": [
+                        platform_ctx["entry"].get("screen_id"),
+                        *[step.get("to_screen_id") for step in route_steps if step.get("to_screen_id") is not None],
+                    ],
+                    "flow_ids": [step.get("flow_id") for step in route_steps if step.get("flow_id") is not None],
+                    "steps": route_steps,
+                }
+            else:
+                platform_routes[nav_platform] = {
+                    "status": "blocked",
+                    "screen_ids": [],
+                    "flow_ids": [],
+                    "steps": [],
+                    "blocking_clarification_ids": route.get("blocking_clarification_ids") or [],
+                }
+        meta["navigation_paths_by_platform"] = platform_routes
+
+        # The persisted master case uses Android's shared-action wording where
+        # both platforms apply. Script generation and NAV validation still build
+        # each platform's route independently from the approved graph.
+        master_platform = "android" if "android" in target_platforms else target_platforms[0]
+        master_waypoints = meta.get("required_navigation_screen_ids_by_platform")
+        master_route_waypoints = (
+            master_waypoints.get(master_platform, [])
+            if isinstance(master_waypoints, dict)
+            else meta.get("required_navigation_screen_ids", [])
+        )
+        master_route = cache.get(
+            (project_id, sid, master_platform, preserve_state, tuple(int(value) for value in master_route_waypoints if str(value).isdigit()))
+        ) or {}
+        info = master_route
         meta["nav_path_rule"] = "NAV-PATH-001"
         meta["nav_path_cache_key"] = f"{project_id}:{sid}:{platform_key}:{'preserve' if preserve_state else 'clean'}"
-        meta["nav_path_status"] = info["status"]
-        if info["status"] == "resolved":
-            steps_list = [s["text"] for s in info["steps"]]
+        meta["nav_path_status"] = info.get("status")
+        if info.get("status") == "resolved":
+            if platform_key in {"both", "common"} and all(
+                platform_routes.get(p, {}).get("status") == "resolved" for p in ("android", "ios")
+            ):
+                android_steps = platform_routes["android"].get("steps") or []
+                ios_steps = platform_routes["ios"].get("steps") or []
+                merged_steps: list[str] = []
+                for step_index in range(max(len(android_steps), len(ios_steps))):
+                    android_text = str(android_steps[step_index].get("text") or "") if step_index < len(android_steps) else ""
+                    ios_text = str(ios_steps[step_index].get("text") or "") if step_index < len(ios_steps) else ""
+                    if android_text and ios_text and android_text == ios_text:
+                        merged_steps.append(android_text)
+                    elif android_text and ios_text:
+                        merged_steps.append(f"Android route: {android_text}; iOS route: {ios_text}")
+                    elif android_text:
+                        merged_steps.append(f"Android route: {android_text}")
+                    elif ios_text:
+                        merged_steps.append(f"iOS route: {ios_text}")
+                if merged_steps:
+                    merged_steps[0] = (
+                        "Initialize clean app state per platform "
+                        "(Android: terminate and clear app data; iOS: XCUITest/WDA clean reset before launch)"
+                    )
+                steps_list = merged_steps
+            else:
+                steps_list = [s["text"] for s in info.get("steps") or []]
             if preserve_state and steps_list and "clear app data" in steps_list[0].lower():
                 steps_list[0] = "Preserve existing app state and session as required by scenario preconditions"
             cand["navigation_steps"] = steps_list
-            cand["navigation_path"] = info["steps"]
-            cand["expected_navigation"] = [s["expected"] for s in info["steps"]]
+            cand["navigation_path"] = info.get("steps") or []
+            cand["expected_navigation"] = [s["expected"] for s in info.get("steps") or []]
             cand["navigation_steps_structured"] = []
             if cand["category"] == "navigation":
                 for step in info["steps"]:
@@ -253,6 +335,7 @@ def _test_data_for_insert(candidate: dict[str, Any]) -> str:
     structured = {
         "automation_feasible": candidate.get("automation_feasible"),
         "required_locator_keys": candidate.get("required_locator_keys") or [],
+        "required_locator_screen_codes": candidate.get("required_locator_screen_codes") or {},
         "required_element_ids": candidate.get("required_element_ids") or (candidate.get("metadata") or {}).get("required_element_ids") or [],
         "manual_checks": candidate.get("manual_checks") or (candidate.get("metadata") or {}).get("manual_checks") or [],
         "flow_id": candidate.get("flow_id"),
@@ -504,7 +587,7 @@ def _pick_flow_for_screen(
 
 def _existing_indexes(
     db: Session, project_id: int
-) -> tuple[set[str], set[str], set[int], set[str], dict[int, set[str]]]:
+) -> tuple[set[str], set[str], set[int], set[str], dict[int, set[str]], list[TestCase]]:
     """Index ONLY active cases so superseded historical records never block replacement generation."""
     rows_orm = list(db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all())
     case_ids = {str(r.case_id) for r in rows_orm if r.case_id}
@@ -526,7 +609,388 @@ def _existing_indexes(
                 bucket.add(_norm_title(f"Verify interactive elements on {r.scenario}"))
                 bucket.add(_norm_title(f"Verify all documented elements on {r.scenario}"))
     screen_ids_covered = {int(r.screen_id) for r in active_rows if r.screen_id is not None}
-    return case_ids, titles, screen_ids_covered, scenarios, titles_by_screen
+    return case_ids, titles, screen_ids_covered, scenarios, titles_by_screen, active_rows
+
+
+_SCENARIO_DEDUPE_STOPWORDS = frozenset(
+    {"a", "an", "and", "after", "at", "before", "check", "checking", "confirm", "for", "from",
+     "in", "into", "is", "on", "or", "the", "then", "to", "verify", "while", "with", "screen",
+     "case", "scenario", "state", "documented", "approved", "using", "user"}
+)
+_SCENARIO_CONDITION_RE = re.compile(
+    r"\b(empty|blank|valid|invalid|malformed|registered|unregistered|expired|used|duplicate|whitespace|"
+    r"missing|incorrect|wrong|temporary|offline|online|granted|denied|allow|deny|first|final|above|below|"
+    r"maximum|minimum|before|after)\b",
+    re.IGNORECASE,
+)
+_SCENARIO_OUTCOME_RE = re.compile(
+    r"\b(disabled|enabled|visible|hidden|prompt|accepted|rejected|error|fails?|succeeds?|remain|stays?|"
+    r"navigate|navigates|destination|home|persist|retained|cleared)\b",
+    re.IGNORECASE,
+)
+_SCENARIO_PROVIDER_RE = re.compile(r"\b(google|facebook|apple)\b", re.IGNORECASE)
+_SCENARIO_AUTH_ACTION_RE = re.compile(
+    r"\b(sign[\s_-]*up|register(?:ed|s|ing)?|log[\s_-]*in|login|sign[\s_-]*in)\b",
+    re.IGNORECASE,
+)
+
+
+def _scenario_record_view(record: Any) -> dict[str, Any]:
+    if isinstance(record, dict):
+        metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+        canonical = metadata.get("canonical_mapping") if isinstance(metadata.get("canonical_mapping"), dict) else {}
+        provenance = metadata.get("evidence_refs") if isinstance(metadata.get("evidence_refs"), dict) else {}
+        evidence = metadata.get("source_evidence") or record.get("source_evidence") or []
+        evidence_refs = {
+            str(item.get("reference") or item.get("ref") or "").strip()
+            for item in evidence if isinstance(item, dict) and (item.get("reference") or item.get("ref"))
+        } if isinstance(evidence, list) else set()
+        return {
+            "screen_id": record.get("screen_id"),
+            "family": str(record.get("scenario_type") or metadata.get("scenario_type") or record.get("category") or "").strip().lower().replace("-", "_").replace(" ", "_"),
+            "platform": str(metadata.get("platform_variant") or canonical.get("platform") or "").strip().lower(),
+            "scenario_id": str(metadata.get("scenario_id") or provenance.get("scenario_id") or "").strip(),
+            "evidence_refs": evidence_refs,
+            "text": " ".join(str(record.get(k) or "") for k in ("title", "objective", "final_expected_outcome"))
+                + " " + " ".join(str(x) for x in (record.get("expected_results") or []) if x),
+            "locators": set(str(x) for x in (record.get("required_locator_keys") or []) if x),
+        }
+    data = _loads(record.test_data) or {}
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    evidence = metadata.get("source_evidence") or data.get("source_evidence") or []
+    evidence_refs = {
+        str(item.get("reference") or item.get("ref") or "").strip()
+        for item in evidence if isinstance(item, dict) and (item.get("reference") or item.get("ref"))
+    } if isinstance(evidence, list) else set()
+    evidence_meta = metadata.get("evidence_refs") if isinstance(metadata.get("evidence_refs"), dict) else {}
+    canonical = metadata.get("canonical_mapping") if isinstance(metadata.get("canonical_mapping"), dict) else {}
+    evidence_refs.update(str(ref).strip() for ref in (evidence_meta.get("source_refs") or []) if str(ref).strip())
+    assertions = [a for a in (data.get("assertions") or []) if isinstance(a, dict)]
+    locators = {str(a.get("locator_key")) for a in assertions if a.get("locator_key")}
+    locators.update(str(x) for x in (metadata.get("required_locator_keys") or []) if x)
+    return {
+        "screen_id": record.screen_id,
+        "family": str(metadata.get("scenario_type") or data.get("category") or record.test_type or "").strip().lower().replace("-", "_").replace(" ", "_"),
+        "platform": str(metadata.get("platform_variant") or canonical.get("platform") or "").strip().lower(),
+        "scenario_id": str(metadata.get("scenario_id") or evidence_meta.get("scenario_id") or "").strip(),
+        "evidence_refs": evidence_refs,
+        "text": " ".join(str(x or "") for x in (
+            record.title, record.scenario, data.get("objective"), metadata.get("objective"), record.expected_result, record.source_trace,
+        )),
+        "locators": locators,
+    }
+
+
+def _scenario_terms(value: str) -> set[str]:
+    return {
+        token.lower()
+        for token in re.findall(r"[a-z0-9]+", value or "", re.IGNORECASE)
+        if len(token) > 2 and token.lower() not in _SCENARIO_DEDUPE_STOPWORDS
+    }
+
+
+def _same_logical_scenario(left: Any, right: Any, screens_by_id: dict[int, Screen]) -> bool:
+    """Conservatively detect evidence scenarios already covered on a screen/form."""
+    a = _scenario_record_view(left)
+    b = _scenario_record_view(right)
+    if not a["family"] or a["family"] != b["family"]:
+        return False
+    a_screen = screens_by_id.get(int(a["screen_id"])) if a["screen_id"] is not None else None
+    b_screen = screens_by_id.get(int(b["screen_id"])) if b["screen_id"] is not None else None
+    same_screen = bool(a_screen and b_screen and a_screen.id == b_screen.id)
+    same_form = bool(a_screen and b_screen and canonical_logical_form_key(a_screen) == canonical_logical_form_key(b_screen))
+    if not (same_screen or same_form):
+        return False
+    if a["platform"] and b["platform"] and a["platform"] not in {"both", b["platform"]} and b["platform"] != "both":
+        return False
+    # A generic social-auth case must not subsume provider-specific flows, and
+    # one provider's behavior must never dedupe another provider's integration.
+    for pattern in (_SCENARIO_PROVIDER_RE, _SCENARIO_AUTH_ACTION_RE):
+        left_specific = {item.casefold().replace(" ", "") for item in pattern.findall(a["text"])}
+        right_specific = {item.casefold().replace(" ", "") for item in pattern.findall(b["text"])}
+        if left_specific != right_specific and (left_specific or right_specific):
+            return False
+    if a["scenario_id"] and a["scenario_id"] == b["scenario_id"]:
+        return True
+    a_conditions = {x.lower() for x in _SCENARIO_CONDITION_RE.findall(a["text"])}
+    b_conditions = {x.lower() for x in _SCENARIO_CONDITION_RE.findall(b["text"])}
+    if a_conditions and b_conditions and a_conditions.isdisjoint(b_conditions):
+        return False
+    a_outcomes = {x.lower() for x in _SCENARIO_OUTCOME_RE.findall(a["text"])}
+    b_outcomes = {x.lower() for x in _SCENARIO_OUTCOME_RE.findall(b["text"])}
+    if a_outcomes and b_outcomes and a_outcomes.isdisjoint(b_outcomes):
+        return False
+    a_terms, b_terms = _scenario_terms(a["text"]), _scenario_terms(b["text"])
+    if not a_terms or not b_terms:
+        return False
+    containment = len(a_terms & b_terms) / min(len(a_terms), len(b_terms))
+    if a["evidence_refs"] & b["evidence_refs"] and containment >= 0.60:
+        return True
+    if same_screen and containment >= 0.72:
+        return True
+    if same_form and a["locators"] and b["locators"] and a["locators"].intersection(b["locators"]) and containment >= 0.68:
+        return True
+    return bool(same_form and containment >= 0.82 and a_outcomes.intersection(b_outcomes))
+
+
+def _compose_approved_path_e2e_candidate(
+    *, db: Session, project_id: int, path_case: TestCase, operation_case: TestCase,
+    screens_by_id: dict[int, Screen], screens_by_code: dict[str, Screen],
+    approved_qa_by_id: dict[int, QAClarification], case_id: str,
+) -> dict[str, Any] | None:
+    """Compose a confirmed end-to-end flow from an approved path and operation case.
+
+    Both source cases and their QA answers must already be approved. The composition
+    only joins their evidence at the shared target screen; it does not infer actions,
+    test data, destinations, or platform-specific navigation.
+    """
+    path_data = _loads(path_case.test_data) or {}
+    path_meta = path_data.get("metadata") if isinstance(path_data.get("metadata"), dict) else {}
+    path_evidence = path_meta.get("source_evidence")
+    if not isinstance(path_evidence, dict) or not isinstance(path_evidence.get("confirmed_path"), list):
+        return None
+    if path_evidence.get("kind") not in {
+        "user_confirmed_flow_with_approved_figma_dfd", "approved_source_spec"
+    }:
+        return None
+    route_qa_id = path_evidence.get("question_id")
+    operation_data = _loads(operation_case.test_data) or {}
+    operation_meta = operation_data.get("metadata") if isinstance(operation_data.get("metadata"), dict) else {}
+    outcome_qa_id = operation_meta.get("qa_destination_rule_id")
+    route_match = re.search(r"\d+", str(route_qa_id or ""))
+    outcome_match = re.search(r"\d+", str(outcome_qa_id or ""))
+    if not route_match or not outcome_match:
+        return None
+    route_qa = approved_qa_by_id.get(int(route_match.group(0)))
+    outcome_qa = approved_qa_by_id.get(int(outcome_match.group(0)))
+    if not route_qa or not outcome_qa:
+        return None
+    if path_case.approval_status != "approved" or operation_case.approval_status != "approved":
+        return None
+    if path_case.screen_id is None or path_case.screen_id != operation_case.screen_id:
+        return None
+    target_form = screens_by_id.get(int(path_case.screen_id))
+    if target_form is None:
+        return None
+    navigation_text = str(path_case.steps or "").split("Navigation:", 1)
+    if len(navigation_text) != 2:
+        return None
+    navigation_steps = [
+        clean
+        for raw in navigation_text[1].split("Execution:", 1)[0].splitlines()
+        if (clean := re.sub(r"^\s*\d+[.)]\s*", "", raw).strip())
+    ]
+    if len(navigation_steps) < 3:
+        return None
+
+    actions = [item.copy() for item in (operation_data.get("actions") or []) if isinstance(item, dict)]
+    input_actions = [item for item in actions if str(item.get("kind") or "").lower() in {"input", "type", "fill", "enter"}]
+    submit_action = next((item for item in actions if _is_submit_action_dict_for_candidate(item)), None)
+    if not input_actions or submit_action is None:
+        return None
+    # A composed registration journey needs the three evidenced form fields; its
+    # values remain the source operation's approved values/fixtures.
+    input_keys = {str(item.get("locator_key") or item.get("automation_id") or "").casefold() for item in input_actions}
+    if (
+        not any("email" in key for key in input_keys)
+        or not any("password" in key for key in input_keys)
+        or len(input_actions) < 3
+    ):
+        return None
+    if not re.search(r"\bfull\s*name\b", str(outcome_qa.answer or ""), re.I):
+        return None
+    for action in input_actions:
+        key = str(action.get("locator_key") or action.get("automation_id") or "").casefold()
+        data = action.get("data") if isinstance(action.get("data"), dict) else {}
+        if "email" in key:
+            action["data"] = {**data, "fixture_ref": "FIXTURE_SIGNUP_EMAIL", "partition": data.get("partition") or "unique_signup_email"}
+
+    expected_screens = list(operation_data.get("expected_screens") or [])
+    destination = None
+    for value in expected_screens:
+        code = str(value).split("__", 1)[0]
+        destination = screens_by_code.get(code.casefold())
+        if destination:
+            break
+    if destination is None:
+        return None
+    target_base = (destination.screen_code or "").split("__", 1)[0]
+    if target_base.casefold() not in str(outcome_qa.answer or "").casefold():
+        return None
+
+    from app.services.portal_platform import screen_platform_scope
+    destination_elements = list(db.scalars(select(Element).where(
+        Element.project_id == project_id, Element.screen_id == destination.id,
+        Element.screen_removed.is_not(True),
+    ).order_by(Element.id)).all())
+    state_element = None
+    state_locator = None
+    if destination_elements:
+        state_element, state_locator = _select_destination_state_indicator(destination, destination_elements)
+
+    platforms = sorted(
+        screen_platform_scope(target_form)
+        .intersection(screen_platform_scope(destination))
+        .intersection(screen_platform_scope(screens_by_id.get(int(path_case.screen_id))))
+    )
+    path_entries = path_evidence["confirmed_path"]
+    screen_codes: dict[str, list[str]] = {}
+    code_pattern = re.compile(r"\b[A-Z]{2,}[_-]\d{2,3}[A-Z]?(?:\.\d+)?\b")
+    for platform in platforms:
+        codes: list[str] = []
+        for entry in path_entries:
+            parts = [part.strip() for part in str(entry).split("/")]
+            if len(parts) > 1 and any(re.search(r"\b(?:Android|iOS)\b", part, re.I) for part in parts):
+                scoped = [part for part in parts if re.search(rf"\b{platform}\b", part, re.I)]
+                if not scoped:
+                    return None
+                text = scoped[0]
+            else:
+                text = parts[0]
+            match = code_pattern.search(text)
+            if not match:
+                return None
+            code = match.group(0)
+            mapped = screens_by_code.get(code.casefold())
+            if mapped is None:
+                return None
+            codes.append(mapped.screen_code)
+        if not codes or codes[-1].split("__", 1)[0].casefold() != (target_form.screen_code or "").split("__", 1)[0].casefold():
+            return None
+        screen_codes[platform] = codes
+    if not screen_codes:
+        return None
+
+    route_qa_ref = f"qa_clarification_id:{route_qa.id}"
+    outcome_qa_ref = f"qa_clarification_id:{outcome_qa.id}"
+    route_ids = [
+        str(ref) for ref in (path_evidence.get("dfd_edge_ids") or [])
+        if str(ref).isdigit()
+    ]
+    route_waypoints: dict[str, list[int]] = {}
+    for platform, codes in screen_codes.items():
+        route_waypoints[platform] = [
+            int(screens_by_code[code.split("__", 1)[0].casefold()].id)
+            for code in codes[1:-1]
+        ]
+
+    state_key = str(state_element.element_key or state_locator or "").strip() if state_element else ""
+    required_keys = list(dict.fromkeys(
+        [str(item.get("locator_key") or item.get("automation_id") or "").strip() for item in actions]
+        + ([state_key] if state_key else [])
+    ))
+    assertions = [
+        {
+            "kind": "enabled", "locator_key": str(submit_action.get("locator_key") or submit_action.get("automation_id") or ""),
+            "phase": "before_submit", "before_action_locator_key": str(submit_action.get("locator_key") or submit_action.get("automation_id") or ""),
+            "mandatory": True,
+        },
+        {"kind": "screen_visible", "screen_code": destination.screen_code, "target_screen_id": destination.id,
+         "handle_os_permissions": True, "mandatory": True},
+    ]
+    manual_checks: list[str] = []
+    if state_element is not None:
+        assertions.append({
+            "kind": "visible", "locator_key": state_key, "automation_id": state_locator,
+            "element_id": state_element.id, "screen_code": destination.screen_code,
+            "target_screen_id": destination.id, "source_state_screen_id": target_form.id,
+            "behavioral_oracle": "approved_destination_state",
+            "evidence_refs": [outcome_qa_ref],
+            "method": "appium" if state_locator else "manual_missing_locator",
+            "figma_element_node_id": state_element.figma_component_node,
+            "expected_copy": state_element.expected_copy or state_element.name,
+            "mandatory": True,
+        })
+        if not state_locator:
+            manual_checks.append(
+                f"On '{destination.screen_code}', manually verify approved logged-in state indicator "
+                f"'{state_element.name or state_element.element_key}' (Figma node {state_element.figma_component_node})."
+            )
+    else:
+        manual_checks.append(f"Manually verify the approved logged-in state on '{destination.screen_code}'.")
+
+    exec_lines = []
+    for line in (operation_case.steps or "").split("Execution:", 1)[-1].splitlines():
+        clean = re.sub(r"^\s*\d+[.)]\s*", "", line).strip()
+        if clean and not clean.casefold().startswith("confirm screen"):
+            exec_lines.append(clean)
+    exec_lines.extend([
+        f"Verify '{submit_action.get('label') or 'Submit'}' is enabled after entering the approved valid details",
+        "If the native Notification permission prompt appears, tap Allow where applicable",
+        f"Synchronize on '{destination.screen_code}' and verify the approved logged-in state indicator",
+    ])
+    qa_refs = [
+        {"kind": "approved_qa", "reference": route_qa_ref, "quote": route_qa.answer},
+        {"kind": "approved_qa", "reference": outcome_qa_ref, "quote": outcome_qa.answer},
+    ]
+    for value in path_evidence.get("figma_nodes") or []:
+        if value:
+            qa_refs.append({"kind": "figma", "reference": f"figma_screen_node:{value}"})
+    for edge_id in route_ids:
+        qa_refs.append({"kind": "approved_dfd", "reference": f"dfd_edge:{edge_id}"})
+    scenario_seed = f"{project_id}|{path_case.case_id}|{operation_case.case_id}|{route_qa.id}|{outcome_qa.id}"
+    scenario_id = "e2e:" + hashlib.sha256(scenario_seed.encode("utf-8")).hexdigest()[:24]
+    loc_refs = list(operation_data.get("locator_refs") or [])
+    if state_element is not None:
+        loc_refs.append({
+            "element_id": state_element.id, "element_key": state_element.element_key,
+            "locator_key": state_key, "name": state_element.name,
+            "figma_node_id": state_element.figma_component_node,
+        })
+    return {
+        "case_id": case_id, "category": "multi_step", "scenario_type": "multi_step",
+        "inventory_item_id": f"e2e:{screen_codes[next(iter(screen_codes))][0]}:{scenario_id}",
+        "inventory_item_ids": [operation_case.case_id, path_case.case_id],
+        "module": operation_case.module or path_case.module,
+        "flow_id": operation_data.get("flow_id"), "flow_sequence": operation_data.get("flow_sequence"),
+        "target_screen": target_form.name or target_form.screen_code,
+        "screen_id": target_form.id, "screen_code": target_form.screen_code,
+        "title": f"Complete approved launch-to-registration flow through the confirmed navigation path",
+        "objective": "Complete the approved navigation path and successful registration operation as one end-to-end case.",
+        "preconditions": "The app is installed; approved signup details and unique email fixture are available.",
+        "navigation_steps": navigation_steps, "navigation_steps_structured": [],
+        "execution_steps": exec_lines,
+        "expected_results": [
+            f"The approved signup action succeeds and reaches '{destination.screen_code}'.",
+            f"The approved logged-in state is visible on '{destination.screen_code}'.",
+        ],
+        "final_expected_outcome": f"Successful registration reaches the approved logged-in state on '{destination.screen_code}'.",
+        "expected_screens": [destination.screen_code], "actions": actions, "assertions": assertions,
+        "required_locator_keys": required_keys,
+        "required_locator_screen_codes": ({state_key: destination.screen_code} if state_key and state_locator else {}),
+        "required_navigation_screen_ids_by_platform": route_waypoints,
+        "locator_refs": loc_refs, "manual_checks": manual_checks,
+        "android": "android" in platforms, "ios": "ios" in platforms,
+        "automation_readiness": "draft|locators_available" if state_locator else "draft|manual_missing_locators",
+        "blocked_reason": None, "clarification_required": None,
+        "test_type": "E2E", "priority": "High",
+        "automation_feasible": FEASIBILITY_AUTOMATABLE if state_locator else FEASIBILITY_MANUAL,
+        "case_specific_test_data": operation_data.get("case_specific_data") or {},
+        "metadata": {
+            "rule": UNIV_RULE_ID, "scenario_id": scenario_id, "category": "multi_step",
+            "scenario_type": "multi_step", "platform_variant": "both" if len(platforms) == 2 else platforms[0],
+            "generation_evidence": "deterministic_evidence_interpretation",
+            "source_evidence": qa_refs,
+            "automation_recipe_available": bool(state_locator),
+            "manual_validity": "valid", "locator_availability": "available" if state_locator else "missing",
+            "objective": "Evidence-composed E2E from separately approved path and operation cases.",
+            "composed_from_case_ids": [path_case.case_id, operation_case.case_id],
+            "required_navigation_screen_ids_by_platform": route_waypoints,
+            "outcome_evidence_refs": [route_qa_ref, outcome_qa_ref],
+        },
+        "source_trace": f"generated:evidence_composition|rule={UNIV_RULE_ID}|path={path_case.case_id}|operation={operation_case.case_id}|qa={route_qa.id},{outcome_qa.id}",
+        "element_count": len(required_keys), "decorative_skipped": 0,
+    }
+
+
+def _is_submit_action_dict_for_candidate(action: dict[str, Any]) -> bool:
+    if str(action.get("kind") or "").strip().lower() != "tap":
+        return False
+    key = str(action.get("locator_key") or action.get("automation_id") or "").casefold()
+    label = str(action.get("label") or "").casefold()
+    return any(token in key for token in ("btn_submit", "btn_send_email", "_submit")) or label in {
+        "submit", "sign up", "log in", "send recovery email", "send email"
+    }
 
 
 def _next_auto_seq(existing_ids: set[str]) -> int:
@@ -1214,14 +1678,74 @@ def _find_submit_control(elements: list[Element]) -> tuple[Element | None, str |
         for el in elements
         if (el.type or "").strip().lower() in {"button", "control", "link"}
     ]
-    for el in buttons:
-        blob = f"{el.name or ''} {el.expected_copy or ''} {el.element_key or ''}"
-        if submit_re.search(blob):
-            exact = extract_exact_figma_locator(el)
-            loc_val = exact[1] if exact else None
+    ranked: list[tuple[int, int, Element, str | None]] = []
+    for index, el in enumerate(buttons):
+        key = (el.element_key or "").strip().lower()
+        label_blob = f"{el.name or ''} {el.expected_copy or ''}".strip()
+        blob = f"{label_blob} {key}"
+        # A form's back/forgot/toggle controls can contain "Log In" in their
+        # context-rich Figma key or copy; they are not submission actions.
+        if re.search(r"\b(back|forgot|privacy)\b|(?:^|[_\s])(?:toggle|open|back_to|forgot_)(?:[_\s]|$)|options", blob, re.I):
+            continue
+        if not submit_re.search(blob):
+            continue
+        exact = extract_exact_figma_locator(el)
+        loc_val = exact[1] if exact else None
+        explicit_submit = bool(re.search(r"(?:^|[_\s])(?:btn_)?submit(?:$|[_\s])", key))
+        exact_cta = bool(re.fullmatch(r"\s*(submit|log\s*in|sign\s*in|sign\s*up|continue|next|confirm|save|send)\s*", label_blob, re.I))
+        score = (100 if explicit_submit else 0) + (30 if exact_cta else 0) + (10 if (el.type or "").lower() == "button" else 0)
+        ranked.append((score, -index, el, loc_val))
+    if ranked:
+        _, _, el, loc_val = max(ranked, key=lambda row: (row[0], row[1]))
+        authored_label = str(el.expected_copy or "").strip()
+        lbl = authored_label if authored_label and authored_label.lower() not in {"primary", "button", "submit button"} else None
+        if not lbl:
             lbl, _ = resolve_semantic_control_label(el, loc_val)
-            return el, lbl, loc_val
+        return el, lbl, loc_val
     return None, None, None
+
+
+def _select_destination_state_indicator(
+    screen: Screen, elements: list[Element]
+) -> tuple[Element | None, str | None]:
+    """Choose a Figma-backed business-state marker, excluding generic chrome.
+
+    A top/status bar can carry a ``logged_in`` key while showing only a clock.
+    It proves the destination screen rendered, but does not independently prove
+    the authenticated state. Prefer a user/account marker on an explicitly
+    authenticated destination, or an element explicitly named for the state.
+    """
+    from app.services.figma_locator_sync import extract_exact_figma_locator
+
+    target_blob = f"{screen.screen_code or ''} {screen.name or ''}"
+    target_is_authenticated = bool(
+        re.search(r"\b(logged[ _-]*in|authenticated|signed[ _-]*in|account home)\b", target_blob, re.I)
+    )
+    explicit_state_re = re.compile(
+        r"(?:logged[ _-]*in|authenticated|signed[ _-]*in|success(?:ful)?|confirmation|completed)", re.I
+    )
+    identity_re = re.compile(r"(?:user[ _-]*name|username|account[ _-]*(?:name|identity)|profile[ _-]*name|welcome)", re.I)
+    utility_re = re.compile(r"(?:top[ _-]*bar|status[ _-]*bar|clock|battery|carrier|signal|wifi|navigation[ _-]*bar)", re.I)
+    time_re = re.compile(r"^\s*\d{1,2}:\d{2}(?:\s*[ap]m)?\s*$", re.I)
+    candidates: list[tuple[int, int, Element, str | None]] = []
+    for index, element in enumerate(elements):
+        key = str(element.element_key or "")
+        name = str(element.name or "")
+        copy = str(element.expected_copy or "")
+        blob = f"{key} {name} {copy}"
+        if utility_re.search(f"{key} {name}") or time_re.fullmatch(copy):
+            continue
+        explicit = bool(explicit_state_re.search(blob))
+        identity = target_is_authenticated and bool(identity_re.search(blob))
+        if not (explicit or identity):
+            continue
+        exact = extract_exact_figma_locator(element)
+        rank = 100 if explicit else (70 if re.search(r"(?:username|user[ _-]*name|account|profile)", blob, re.I) else 50)
+        candidates.append((rank, -index, element, exact[1] if exact else None))
+    if not candidates:
+        return None, None
+    _, _, element, locator = max(candidates, key=lambda item: (item[0], item[1]))
+    return element, locator
 
 
 def build_positive_functional_candidate(
@@ -1234,13 +1758,14 @@ def build_positive_functional_candidate(
     flow_sequence: int | None,
     verified_keys: set[str],
     case_id: str,
+    destination_elements_by_screen: dict[int, list[Element]] | None = None,
 ) -> dict[str, Any] | None:
     """Emit a genuine Positive end-to-end functional operation case for a clean form screen.
 
     Requires at least one semantic input field AND a primary submit/action button.
     Uses concrete valid test data / approved fixtures for every field, emits real
-    input + tap structured actions, and verifies behavioral success (no validation error
-    + documented destination screen when available).
+    input + tap structured actions, checks submit readiness, and verifies an
+    evidence-backed destination state when the approved design exposes one.
     """
     from app.services.figma_locator_sync import extract_exact_figma_locator
 
@@ -1270,7 +1795,7 @@ def build_positive_functional_candidate(
             if "signup" in lkey.lower() or "register" in lkey.lower():
                 pos_data = {"fixture_ref": "FIXTURE_SIGNUP_EMAIL", "partition": "unique_signup_email"}
             elif "login" in lkey.lower():
-                pos_data = {"fixture_ref": "FIXTURE_VALID_EMAIL", "partition": "approved_valid_email"}
+                pos_data = {"fixture_ref": "FIXTURE_EXISTING_EMAIL", "partition": "approved_registered_email"}
         resolved_inputs.append((el, lbl, loc_val, lkey, pos_data))
     if not resolved_inputs:
         return None
@@ -1292,7 +1817,7 @@ def build_positive_functional_candidate(
     for sid_s, sc_s in screen_by_id.items():
         if canonical_logical_form_key(sc_s) == target_form_key:
             sibling_form_ids.add(int(sid_s))
-    dest_candidates: list[tuple[int, Screen]] = []
+    dest_candidates: list[tuple[int, Screen, NavFlow, dict[str, Any]]] = []
     for f in flows:
         if f.from_screen_id not in sibling_form_ids or not f.to_screen_id:
             continue
@@ -1317,13 +1842,23 @@ def build_positive_functional_candidate(
             rank -= 2
         if isinstance(st, dict) and (st.get("dfd_confirmed") or str(st.get("status") or "").lower() == "approved"):
             rank -= 1
-        dest_candidates.append((rank, dst))
+        dest_candidates.append((rank, dst, f, st if isinstance(st, dict) else {}))
     dest_candidates.sort(key=lambda item: (item[0], item[1].id))
     dest_screen: Screen | None = dest_candidates[0][1] if dest_candidates else None
+    success_flow = dest_candidates[0][2] if dest_candidates else None
+    success_flow_data = dest_candidates[0][3] if dest_candidates else {}
+    state_el: Element | None = None
+    state_locator: str | None = None
+    if dest_screen is not None:
+        state_el, state_locator = _select_destination_state_indicator(
+            dest_screen, (destination_elements_by_screen or {}).get(dest_screen.id, [])
+        )
 
     submit_lkey = (submit_el.element_key or submit_loc or _locator_key_for(submit_el)).strip()
     actions: list[dict[str, Any]] = []
-    exec_steps: list[str] = [f"Confirm screen '{target}' is displayed"]
+    # NAV-PATH already synchronizes on the target screen; do not repeat that
+    # navigation assertion in the case-specific Execution section.
+    exec_steps: list[str] = []
     data_summary: dict[str, Any] = {}
     loc_keys: list[str] = []
     for el, lbl, loc_val, lkey, pos_data in resolved_inputs:
@@ -1337,22 +1872,76 @@ def build_positive_functional_candidate(
     actions.append({"kind": "tap", "locator_key": submit_lkey, "element_id": submit_el.id, "automation_id": submit_loc, "label": submit_label})
     if submit_loc:
         loc_keys.append(submit_lkey)
+    if state_locator and state_el is not None:
+        loc_keys.append((state_el.element_key or state_locator).strip())
 
     if not dest_screen:
         # Never emit a weak Positive functional case verifying only absence of crash/error.
         return None
     dst_lbl = _screen_label(dest_screen)
+    flow_edge_id = success_flow_data.get("dfd_edge_id")
+    qa_clarification_id = success_flow_data.get("qa_clarification_id")
+    outcome_evidence_refs = [
+        *( [f"dfd_edge:{flow_edge_id}"] if flow_edge_id else [] ),
+        *( [f"qa_clarification_id:{qa_clarification_id}"] if qa_clarification_id else [] ),
+    ]
     assertions: list[dict[str, Any]] = [
-        {"kind": "no_validation_error", "screen_code": screen.screen_code},
-        {"kind": "screen_visible", "screen_code": dest_screen.screen_code},
+        {
+            "kind": "enabled",
+            "locator_key": submit_lkey,
+            "phase": "before_submit",
+            "before_action_locator_key": submit_lkey,
+            "mandatory": True,
+        },
+        {"kind": "screen_visible", "screen_code": dest_screen.screen_code, "target_screen_id": dest_screen.id, "handle_os_permissions": True, "mandatory": True},
     ]
+    if state_el is not None:
+        assertions.append(
+            {
+                "kind": "visible",
+                "locator_key": state_el.element_key or state_locator or "",
+                "automation_id": state_locator,
+                "element_id": state_el.id,
+                "screen_code": dest_screen.screen_code,
+                "target_screen_id": dest_screen.id,
+                "source_state_screen_id": success_flow.from_screen_id if success_flow else None,
+                "behavioral_oracle": "approved_destination_state",
+                "evidence_refs": outcome_evidence_refs,
+                "method": "appium" if state_locator else "manual_missing_locator",
+                "figma_element_node_id": state_el.figma_component_node,
+                "expected_copy": state_el.expected_copy or state_el.name,
+                "mandatory": True,
+            }
+        )
+    elif resolved_inputs:
+        # If design has no named post-success state marker, preserve a valid manual
+        # positive case and use the registered executable input-acceptance oracle.
+        assertions.append(
+            {
+                "kind": "input_accepted",
+                "locator_key": resolved_inputs[0][3],
+                "phase": "before_submit",
+                "before_action_locator_key": submit_lkey,
+                "partition": resolved_inputs[0][4].get("partition") or "valid_input",
+                "mandatory": True,
+            }
+        )
     expected_results = [
-        f"All valid inputs are accepted on '{target}' with no validation error displayed",
-        f"App completes '{submit_label}' and navigates to '{dst_lbl}'",
+        f"'{submit_label}' is enabled after entering valid registered credentials",
+        f"After successful authentication, the app reaches '{dst_lbl}' and displays its approved logged-in state indicator",
     ]
+    exec_steps.insert(
+        max(1, len(exec_steps) - 1),
+        f"Verify '{submit_label}' is enabled after entering the valid registered credentials",
+    )
+    # The state check is executable immediately before submit, not an after-submit locator lookup.
+    exec_steps.append("If a native Notification permission prompt appears, handle it with the approved OS permission handler")
+    if state_el is not None:
+        indicator = state_el.element_key or state_locator or state_el.name or "approved logged-in state indicator"
+        exec_steps.append(f"Synchronize on '{dst_lbl}' and verify the approved logged-in state indicator '{indicator}'")
 
-    total_targets = len(resolved_inputs) + 1
-    avail_locs = sum(1 for _, _, lv, _, _ in resolved_inputs if lv) + (1 if submit_loc else 0)
+    total_targets = len(resolved_inputs) + 1 + (1 if state_el is not None else 0)
+    avail_locs = sum(1 for _, _, lv, _, _ in resolved_inputs if lv) + (1 if submit_loc else 0) + (1 if state_locator else 0)
     feas, dims = classify_automation_feasibility(
         has_nav_path=has_nav,
         total_locator_targets=total_targets,
@@ -1380,9 +1969,9 @@ def build_positive_functional_candidate(
         "target_screen": target,
         "screen_id": screen.id,
         "screen_code": screen.screen_code,
-        "title": f"Verify successful '{submit_label}' operation with valid inputs on {target}",
+        "title": f"Verify successful '{submit_label}' operation reaches '{dst_lbl}' from {target}",
         "objective": f"Verify complete positive business flow '{submit_label}' succeeds on '{target}' with all valid inputs.",
-        "preconditions": f"Reach '{target}' via documented navigation path.",
+        "preconditions": "An active registered account exists and its approved email and password fixtures are configured.",
         "navigation_steps": nav_lines,
         "navigation_steps_structured": nav_struct,
         "execution_steps": exec_steps,
@@ -1392,7 +1981,17 @@ def build_positive_functional_candidate(
         "actions": actions,
         "assertions": assertions,
         "required_locator_keys": loc_keys,
-        "locator_refs": _locator_refs_for_elements([*(el for el, *_ in resolved_inputs), submit_el], verified_keys),
+        "required_locator_screen_codes": (
+            {(state_el.element_key or state_locator or "").strip(): dest_screen.screen_code}
+            if state_el is not None and state_locator
+            else {}
+        ),
+        "manual_checks": (
+            [f"On '{dst_lbl}', manually verify approved logged-in state indicator '{state_el.name or state_el.element_key}' (Figma node {state_el.figma_component_node})"]
+            if state_el is not None and not state_locator
+            else []
+        ),
+        "locator_refs": _locator_refs_for_elements([*(el for el, *_ in resolved_inputs), submit_el, *([state_el] if state_el is not None else [])], verified_keys),
         "android": platform in {"android", "both"},
         "ios": platform in {"ios", "both"},
         "automation_readiness": "draft|locators_available" if avail_locs == total_targets else "draft|manual_missing_locators",
@@ -1980,10 +2579,12 @@ def generate_candidates(
     fix_gaps_only: bool = False,
 ) -> dict[str, Any]:
     """Build automation-focused case drafts. Does not write to DB."""
-    existing_ids, existing_titles, screens_with_cases, existing_scenarios, titles_by_screen = (
+    existing_ids, existing_titles, screens_with_cases, existing_scenarios, titles_by_screen, active_case_rows = (
         _existing_indexes(db, project_id)
     )
     existing_count = len(existing_ids)
+    existing_active_count = len(active_case_rows)
+    existing_historical_count = existing_count - existing_active_count
     active_categories = [c for c in (categories or list(DEFAULT_CATEGORIES)) if c in CATEGORIES]
     if not active_categories:
         active_categories = list(DEFAULT_CATEGORIES)
@@ -1992,6 +2593,9 @@ def generate_candidates(
         inv = build_coverage_inventory(db, project_id, screen_ids=screen_ids or [])
         return {
             "existing_case_count": existing_count,
+            "existing_total_case_count": existing_count,
+            "existing_active_case_count": existing_active_count,
+            "existing_historical_case_count": existing_historical_count,
             "candidates": [],
             "candidate_count": 0,
             "skipped_existing_title": 0,
@@ -2038,6 +2642,9 @@ def generate_candidates(
         inv = build_coverage_inventory(db, project_id, screen_ids=[])
         return {
             "existing_case_count": existing_count,
+            "existing_total_case_count": existing_count,
+            "existing_active_case_count": existing_active_count,
+            "existing_historical_case_count": existing_historical_count,
             "candidates": [],
             "candidate_count": 0,
             "generation_blocked": True,
@@ -2237,6 +2844,7 @@ def generate_candidates(
                 flow_sequence=sequence,
                 verified_keys=verified,
                 case_id=cid_pos,
+                destination_elements_by_screen=elements_by_screen,
             )
             if not pos_cand:
                 proposed_ids.discard(cid_pos)
@@ -2314,6 +2922,7 @@ def generate_candidates(
     scenario_qa_clarifications: list[dict[str, Any]] = []
     seen_scenario_inventory_ids: set[str] = set()
     scenario_definitions: dict[str, str] = {}
+    accepted_evidence_scenarios: list[dict[str, Any]] = []
 
     if requested_scenario_families:
         for screen in screens:
@@ -2352,6 +2961,12 @@ def generate_candidates(
             ):
                 if limit is not None and len(candidates) >= limit:
                     break
+                if any(_same_logical_scenario(req_cand, prior, screen_by_id) for prior in active_case_rows) or any(
+                    _same_logical_scenario(req_cand, prior, screen_by_id) for prior in accepted_evidence_scenarios
+                ):
+                    skipped_gap += 1
+                    proposed_ids.discard(str(req_cand.get("case_id") or ""))
+                    continue
                 nt_req = _norm_title(req_cand.get("title"))
                 title_key = f"{screen.id}:{nt_req}"
                 if nt_req in existing_screen_titles or title_key in proposed_titles:
@@ -2360,6 +2975,61 @@ def generate_candidates(
                     continue
                 proposed_titles.add(title_key)
                 candidates.append(req_cand)
+                accepted_evidence_scenarios.append(req_cand)
+
+    # Compose a complete E2E only when two already-approved cases meet at the
+    # same screen: one supplies an explicitly confirmed platform path and the
+    # other supplies a successful form operation with its own approved outcome.
+    # This preserves each source case and lets every missing UI ID remain a
+    # manual/Pending Locators concern instead of suppressing the functional case.
+    if "functional" in active_categories or "multi_step" in active_categories:
+        composed_screens_by_code: dict[str, Screen] = {}
+        for mapped_screen in screen_by_id.values():
+            code = str(mapped_screen.screen_code or "").strip().casefold()
+            if code:
+                composed_screens_by_code[code] = mapped_screen
+                composed_screens_by_code.setdefault(code.split("__", 1)[0], mapped_screen)
+        approved_qa_by_id = {int(row.id): row for row in approved_qa_rows}
+        for path_case in active_case_rows:
+            if limit is not None and len(candidates) >= limit:
+                break
+            path_data = _loads(path_case.test_data) or {}
+            path_meta = path_data.get("metadata") if isinstance(path_data.get("metadata"), dict) else {}
+            source_evidence = path_meta.get("source_evidence")
+            if not isinstance(source_evidence, dict) or not isinstance(source_evidence.get("confirmed_path"), list):
+                continue
+            for operation_case in active_case_rows:
+                if limit is not None and len(candidates) >= limit:
+                    break
+                operation_data = _loads(operation_case.test_data) or {}
+                operation_meta = operation_data.get("metadata") if isinstance(operation_data.get("metadata"), dict) else {}
+                if str(operation_meta.get("scenario_type") or "").casefold() != "positive":
+                    continue
+                if path_case.id == operation_case.id or path_case.screen_id != operation_case.screen_id:
+                    continue
+                candidate_id = _alloc_case_id()
+                composed = _compose_approved_path_e2e_candidate(
+                    db=db, project_id=project_id, path_case=path_case, operation_case=operation_case,
+                    screens_by_id=screen_by_id, screens_by_code=composed_screens_by_code,
+                    approved_qa_by_id=approved_qa_by_id, case_id=candidate_id,
+                )
+                if composed is None:
+                    proposed_ids.discard(candidate_id)
+                    continue
+                if any(_same_logical_scenario(composed, prior, screen_by_id) for prior in active_case_rows) or any(
+                    _same_logical_scenario(composed, prior, screen_by_id) for prior in accepted_evidence_scenarios
+                ):
+                    proposed_ids.discard(candidate_id)
+                    skipped_gap += 1
+                    continue
+                title_key = f"{composed['screen_id']}:{_norm_title(composed.get('title'))}"
+                if title_key in proposed_titles or _norm_title(composed.get("title")) in titles_by_screen.get(composed["screen_id"], set()):
+                    proposed_ids.discard(candidate_id)
+                    skipped_gap += 1
+                    continue
+                proposed_titles.add(title_key)
+                candidates.append(composed)
+                accepted_evidence_scenarios.append(composed)
 
     # Category-only requests retain only the requested logical family after the shared
     # functional/navigation builders expand their established candidates.
@@ -2409,12 +3079,11 @@ def generate_candidates(
     }.values())
 
     coverage_report = build_coverage_report(inventory, candidates, duplicate_titles=duplicate_titles)
-    active_existing = sum(
-        1 for r in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all() if is_active_case(r)
-    )
     return {
         "existing_case_count": existing_count,
-        "existing_active_case_count": active_existing,
+        "existing_total_case_count": existing_count,
+        "existing_active_case_count": existing_active_count,
+        "existing_historical_case_count": existing_historical_count,
         "candidates": candidates,
         "candidate_count": len(candidates),
         "scenario_qa_clarifications": scenario_qa_clarifications,
@@ -2429,7 +3098,8 @@ def generate_candidates(
         "coverage_report": coverage_report,
         "message": (
             f"Generated {len(candidates)} draft candidate(s) "
-            f"({','.join(active_categories)}); existing suite cases={existing_count}"
+            f"({','.join(active_categories)}); existing suite={existing_active_count} active / "
+            f"{existing_count} total ({existing_historical_count} historical)"
         ),
     }
 
@@ -2646,6 +3316,16 @@ def generate_test_cases(
         db.scalar(select(func.count()).select_from(TestCase).where(TestCase.project_id == project_id))
         or 0
     )
+    from app.services.universal_tc_rules import is_active_case
+
+    result["existing_total_case_count"] = result["existing_case_count"]
+    result["existing_active_case_count"] = sum(
+        1 for row in db.scalars(select(TestCase).where(TestCase.project_id == project_id)).all()
+        if is_active_case(row)
+    )
+    result["existing_historical_case_count"] = (
+        result["existing_total_case_count"] - result["existing_active_case_count"]
+    )
     # Post-insert coverage (test-design coverage vs inventory — not automation readiness).
     post_inv = build_coverage_inventory(
         db, project_id, screen_ids=screen_ids or [c.get("screen_id") for c in built["candidates"] if c.get("screen_id")]
@@ -2818,76 +3498,26 @@ def approve_test_cases(
         if nav_ctx is not None:
             data = parse_structured_test_data(row) or {}
             meta = data.get("metadata") or {}
-            # TC-GEN-UNIV-001 Section 5: block generic placeholders, gap-coverage duplicates,
-            # and unconfirmed speculative bundles from passing approval.
-            placeholder_reason = detect_generic_placeholder(row)
-            if placeholder_reason:
-                nav_rejected.append({
-                    "case_id": row.case_id,
-                    "rule": UNIV_RULE_ID,
-                    "nav_path_status": "rejected_quality_gate",
-                    "reasons": [f"Generic placeholder or duplicate gap-coverage case blocked from approval ({placeholder_reason})."],
-                    "missing_requirement": "Replace generic placeholder with concrete, evidence-backed steps, data, and expected results.",
-                    "affected_step": "Execution steps / title",
-                    "evidence_checked": ["TC-GEN-UNIV-001 quality gate"],
-                    "auto_resolution_reason": f"Matched forbidden legacy pattern: {placeholder_reason}",
-                    "blocking_clarification_ids": [],
-                    "related_clarification_ids": [],
-                })
-                continue
             # Auto-reclassify mislabeled Transition cases before applying the Positive assertion gate
             acts_kinds = {str(a.get("kind") or "").lower() for a in (data.get("actions") or []) if isinstance(a, dict)}
             if (row.test_type or "").strip().lower() == "positive" and acts_kinds == {"verify_figma_transition"}:
                 row.test_type = "Transition"
-            # TC-GEN-UNIV-002 Section 8: block Positive/Negative/Field Validation cases with
-            # weak visibility-only or enabled-only assertions from passing approval.
-            ttype_norm = (row.test_type or "").strip().lower()
-            scenario_meta = meta if isinstance(meta, dict) else {}
-            requires_behavioral_oracle = ttype_norm in {"positive", "negative", "field validation", "boundary", "edge"}
-            requires_behavioral_oracle = requires_behavioral_oracle or (
-                ttype_norm == "functional"
-                and scenario_meta.get("automation_feasibility") == FEASIBILITY_AUTOMATABLE
-            )
-            if requires_behavioral_oracle:
-                asrts = data.get("assertions") or []
-                kinds = {str(a.get("kind") or "").lower() for a in asrts if isinstance(a, dict)}
-                if asrts and kinds.issubset({"visible", "screen_visible", "enabled"}):
-                    is_misclassified_ui = acts_kinds == {"verify_screen_controls"}
-                    reason_cat = "classification_error" if is_misclassified_ui else "assertion_error"
-                    msg = (
-                        "Misclassified UI screen-control check labeled as Positive; merge into the screen's consolidated UI Verification case."
-                        if is_misclassified_ui
-                        else f"{row.test_type} case contains only visibility/enabled assertions ({sorted(kinds)}); behavioral assertion required."
-                    )
-                    nav_rejected.append({
-                        "case_id": row.case_id,
-                        "rule": UNIV_RULE_ID,
-                        "reason_category": reason_cat,
-                        "nav_path_status": "rejected_classification" if is_misclassified_ui else "rejected_weak_assertion",
-                        "reasons": [msg],
-                        "missing_requirement": (
-                            "Consolidate into UI Verification or remove redundant draft."
-                            if is_misclassified_ui
-                            else "Replace visibility/enabled assertion with an actual acceptance/rejection/error behavioral assertion."
-                        ),
-                        "affected_step": "Classification / Actions" if is_misclassified_ui else "Structured assertions",
-                        "evidence_checked": ["TC-GEN-UNIV-001 classification & assertion gate"],
-                        "auto_resolution_reason": "No QA clarification required — generation classification/assertion defect.",
-                        "blocking_clarification_ids": [],
-                        "related_clarification_ids": [],
-                    })
-                    continue
-            if meta.get("generation_evidence") == "unconfirmed_behavior":
-                reason_txt = meta.get("clarification_reason") or "Approved behavior, test data, and expected outcome are required."
+            # The Review/Approve All Eligible preview and commit path call this same
+            # universal quality validator; do not maintain a second set of rules here.
+            from app.services.case_quality import evaluate_case_quality
+
+            quality = evaluate_case_quality(db, project_id, row, platform=platform)
+            if not quality["eligible"]:
+                reason_txt = quality.get("reason") or "Test-case quality validation failed."
                 nav_rejected.append({
                     "case_id": row.case_id,
-                    "rule": "GEN-EVIDENCE-001",
-                    "nav_path_status": "blocked_by_qa",
+                    "rule": quality.get("rule") or UNIV_RULE_ID,
+                    "nav_path_status": quality.get("status") or "rejected_quality_gate",
                     "reasons": [reason_txt],
                     "missing_requirement": reason_txt,
-                    "affected_step": "Execution steps (unconfirmed speculative behavior)",
-                    "evidence_checked": ["Figma screen elements", "Figma prototype reactions", "Approved DFD", "Approved QA clarifications"],
-                    "auto_resolution_reason": "No documented Figma transition or validation evidence matched this speculative draft.",
+                    "affected_step": "Test-case actions, assertions, and linked evidence",
+                    "evidence_checked": ["TC-GEN-UNIV-001 quality validator", "assertion registry", "approved Figma/DFD/QA evidence"],
+                    "auto_resolution_reason": "Shared deterministic quality validation used by Review and Approve All Eligible.",
                     "blocking_clarification_ids": [],
                     "related_clarification_ids": [],
                 })
@@ -2968,7 +3598,14 @@ def approve_test_cases(
     if normalized == "approved" and updated_ids:
         from app.services.test_case_locator_mapper import remap_project_test_case_locators
 
-        remap_project_test_case_locators(db, project_id, platform="android", commit=False)
+        remap_project_test_case_locators(
+            db,
+            project_id,
+            platform=platform,
+            case_ids=updated_ids,
+            normalize_strategies=False,
+            commit=False,
+        )
     if updated_ids or launch_question is not None or created_questions or (repair_summary and (repair_summary.get("repaired_count") or repair_summary.get("created_count"))):
         db.commit()
     message = f"Updated {len(updated_ids)} test case(s) to '{normalized}'"

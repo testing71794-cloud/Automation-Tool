@@ -154,6 +154,94 @@ def probe_android_device_health_with_recovery(
         return last
 
 
+def verify_android_device_transport_stable(
+    udid: str,
+    *,
+    app_package: str | None = None,
+    app_activity: str | None = None,
+    adb_path: str | None = None,
+    samples: int = 3,
+    sample_interval_s: float = 0.25,
+    reconnect_wait_s: float = 15.0,
+) -> dict[str, Any]:
+    """Require several consecutive ADB round trips before starting Android automation.
+
+    A single ``adb devices`` snapshot is insufficient for USB transports that briefly
+    disappear during Appium startup. This check is device-scoped, never restarts the
+    shared ADB server, and waits for the same UDID before one bounded sample retry.
+    """
+    adb = adb_path or pinned_adb_path() or "adb"
+    health = probe_android_device_health_with_recovery(
+        udid,
+        app_package=app_package,
+        app_activity=app_activity,
+        adb_path=adb,
+        transport_retries=2,
+        reconnect_wait_s=reconnect_wait_s,
+    )
+    if not health.get("ok"):
+        return {
+            **health,
+            "checks": {**(health.get("checks") or {}), "adb_stability_samples": 0},
+        }
+
+    sample_count = max(2, min(5, int(samples)))
+
+    def _sample_transport() -> tuple[bool, int, str]:
+        completed = 0
+        for index in range(sample_count):
+            state = run_adb(
+                ["get-state"], udid=udid, timeout=5, adb_path=adb, transport_retries=1
+            )
+            shell = run_adb(
+                ["shell", "echo", "__map_transport_ready__"],
+                udid=udid,
+                timeout=5,
+                adb_path=adb,
+                transport_retries=1,
+            )
+            state_ok = state.returncode == 0 and (state.stdout or "").strip().lower() == "device"
+            shell_ok = shell.returncode == 0 and "__map_transport_ready__" in (shell.stdout or "")
+            if not state_ok or not shell_ok:
+                detail = (state.stderr or state.stdout or shell.stderr or shell.stdout or "ADB transport probe failed").strip()
+                return False, completed, detail
+            completed += 1
+            if index + 1 < sample_count:
+                time.sleep(max(0.0, min(2.0, float(sample_interval_s))))
+        return True, completed, f"{completed} consecutive ADB get-state/shell probes passed"
+
+    stable, completed, detail = _sample_transport()
+    recovered = bool(health.get("recovered"))
+    if not stable:
+        reconnect = wait_for_device_reconnect(
+            udid,
+            timeout_s=reconnect_wait_s,
+            poll_s=1.0,
+            app_package=app_package,
+            adb_path=adb,
+        )
+        if not reconnect.get("ok"):
+            return {
+                "ok": False,
+                "state": reconnect.get("state") or "disconnected",
+                "detail": f"ADB transport unstable for '{udid}': {detail}; {reconnect.get('detail') or 'same device did not recover'}",
+                "recovered": False,
+                "recovery_attempts": int(health.get("recovery_attempts") or 0) + 1,
+                "checks": {**(health.get("checks") or {}), "adb_stability_samples": completed},
+            }
+        stable, completed, detail = _sample_transport()
+        recovered = True
+
+    return {
+        **health,
+        "ok": stable,
+        "state": "ready" if stable else "unresponsive",
+        "detail": detail if stable else f"ADB transport remained unstable for '{udid}': {detail}",
+        "recovered": recovered,
+        "checks": {**(health.get("checks") or {}), "adb_stability_samples": completed},
+    }
+
+
 def refresh_live_android_devices(app_package: str | None = None) -> dict[str, Any]:
     """Immediate single-pass ADB device list using the same serialized pinned binary as execution."""
     from app.services.devices import list_android_devices

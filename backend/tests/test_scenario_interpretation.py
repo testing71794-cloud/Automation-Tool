@@ -64,6 +64,29 @@ def test_derives_dfd_conditional_only_when_condition_action_and_target_are_prese
     ]
 
 
+def test_derives_provider_login_from_continue_label_only_with_unambiguous_screen_context():
+    evidence = [
+        ("figma", "figma_element_node:login-facebook", "Continue with Facebook", None),
+        ("approved_qa", "qa:social", {
+            "answer": "iOS supports Google, Facebook and Apple. Successful authorization reaches CR_01A Home. "
+                      "External authorization screens are third-party screens."
+        }, None),
+    ]
+
+    login = derive_deterministic_scenarios(
+        evidence, screen_platforms=["ios"],
+        screen_name="ON_03A_Log In Options (iOS)", screen_code="ON_03A",
+    )
+    ambiguous = derive_deterministic_scenarios(
+        evidence, screen_platforms=["ios"], screen_name="Provider Options", screen_code="ON_03A",
+    )
+
+    assert len(login) == 1
+    assert login[0][2]["title"] == "Complete Log In with Facebook authorization (ios)"
+    assert login[0][2]["requires_manual_execution"] is True
+    assert ambiguous == []
+
+
 def test_ai_interpretation_requires_exact_local_quote_and_returns_resolver_payload(monkeypatch):
     import app.services.ai.config_store as config_store
     import app.services.ai.service as ai_service
@@ -88,3 +111,45 @@ def test_ai_interpretation_requires_exact_local_quote_and_returns_resolver_paylo
     assert len(result) == 1
     assert result[0][2]["generation_method"] == "validated_ai_evidence_interpretation"
     assert result[0][2]["source_refs"] == ["qa:recovery"]
+
+
+def test_ai_interprets_only_uncovered_cross_cutting_evidence(monkeypatch):
+    import app.services.ai.config_store as config_store
+    import app.services.ai.service as ai_service
+    from app.services.scenario_interpretation import interpret_with_ai_if_needed
+
+    covered = "The Log In button remains disabled until email is present."
+    uncovered = "When network is offline, the app shows a Retry option before another submission."
+    captured = {}
+    monkeypatch.setattr(config_store, "module_availability", lambda *_: {"available": True})
+
+    def fake_ai(*_args, **kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(ok=True, data={
+            "scenarios": [{
+                "scenario_type": "recovery",
+                "title": "Verify Retry option shows when network is offline",
+                "steps": ["Observe the documented network offline condition and the Retry option."],
+                "expected_results": ["The app shows a Retry option before another submission."],
+                "evidence_refs": ["qa:network"],
+                "source_quotes": [uncovered],
+            }],
+            "clarification_questions": [],
+        })
+
+    monkeypatch.setattr(ai_service, "run_ai_task", fake_ai)
+    deterministic = [("approved_qa", "qa:auth", {
+        "scenario_type": "business_logic", "source_refs": ["qa:auth"], "source_quotes": [covered],
+    }, "business_logic")]
+    rows = [
+        ("approved_qa", "qa:auth", covered, None),
+        ("approved_qa", "qa:network", uncovered, None),
+    ]
+
+    result, _questions = interpret_with_ai_if_needed(
+        SimpleNamespace(scalar=lambda *_: None), 1, rows, deterministic, "LOGIN_01A"
+    )
+
+    assert len(result) == 1
+    assert result[0][2]["source_refs"] == ["qa:network"]
+    assert [item["source_ref"] for item in captured["payload"]["evidence"]] == ["qa:network"]

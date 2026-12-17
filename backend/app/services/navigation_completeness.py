@@ -555,16 +555,17 @@ def _edge_priority_key(edge: dict[str, Any]) -> tuple[int, int, int, int]:
     return (is_err, is_inf, _EVIDENCE_RANK.get(str(edge.get("evidence") or ""), 5), int(edge.get("id") or 0))
 
 
-def resolve_launch_path(ctx: dict[str, Any], target_screen_id: int) -> list[dict[str, Any]] | None:
-    """Lowest-cost confirmed edge path entry→target preferring documented non-error edges."""
-    entry = ctx["entry"]["screen_id"]
-    if entry is None:
+def resolve_path_between(
+    ctx: dict[str, Any], start_screen_id: int, target_screen_id: int
+) -> list[dict[str, Any]] | None:
+    """Lowest-cost confirmed edge path between two screens, preferring documented non-error edges."""
+    if start_screen_id not in ctx["screens"] or target_screen_id not in ctx["screens"]:
         return None
-    if entry == target_screen_id:
+    if start_screen_id == target_screen_id:
         return []
-    best_cost: dict[int, tuple[int, int, int, int]] = {entry: (0, 0, 0, 0)}
+    best_cost: dict[int, tuple[int, int, int, int]] = {start_screen_id: (0, 0, 0, 0)}
     prev: dict[int, dict[str, Any]] = {}
-    heap: list[tuple[tuple[int, int, int, int], int]] = [((0, 0, 0, 0), entry)]
+    heap: list[tuple[tuple[int, int, int, int], int]] = [((0, 0, 0, 0), start_screen_id)]
     while heap:
         cost, sid = heapq.heappop(heap)
         if cost > best_cost.get(sid, cost):
@@ -572,7 +573,7 @@ def resolve_launch_path(ctx: dict[str, Any], target_screen_id: int) -> list[dict
         if sid == target_screen_id:
             path: list[dict[str, Any]] = []
             cur = target_screen_id
-            while cur != entry:
+            while cur != start_screen_id:
                 edge = prev[cur]
                 path.append(edge)
                 cur = edge["from_screen_id"]
@@ -588,9 +589,17 @@ def resolve_launch_path(ctx: dict[str, Any], target_screen_id: int) -> list[dict
     # Source/hybrid: shell chrome (tabs/global alerts) is present after launch with no dedicated route.
     mode = ctx.get("evidence_mode") or EVIDENCE_MODE_DESIGN
     target_sc = ctx["screens"].get(target_screen_id)
-    if mode in {EVIDENCE_MODE_SOURCE, EVIDENCE_MODE_HYBRID} and is_chrome_screen(target_sc):
+    if start_screen_id == ctx.get("entry", {}).get("screen_id") and mode in {EVIDENCE_MODE_SOURCE, EVIDENCE_MODE_HYBRID} and is_chrome_screen(target_sc):
         return []
     return None
+
+
+def resolve_launch_path(ctx: dict[str, Any], target_screen_id: int) -> list[dict[str, Any]] | None:
+    """Lowest-cost confirmed edge path entry→target preferring documented non-error edges."""
+    entry = ctx["entry"]["screen_id"]
+    if entry is None:
+        return None
+    return resolve_path_between(ctx, int(entry), target_screen_id)
 
 
 def _screen_anchors(ctx: dict[str, Any], sid: int) -> list[list[str]]:
@@ -737,6 +746,39 @@ def _resolve_semantic_prerequisite(
         hits = [f for f in inputs if target_kw in f["locator_key"].lower()]
         return hits or list(inputs)
 
+    # A field-validation transition must not tap a submit control when the approved
+    # screen evidence explicitly says that control remains disabled for the input.
+    # This is evidence-driven and applies to any app/screen; absent that evidence the
+    # existing prerequisite resolution remains unchanged.
+    if "invalid email" in low:
+        notes = " ".join(
+            str(getattr(ctx.get("screens", {}).get(sid), "design_notes", "") or "")
+            for sid in (edge.get("from_screen_id"), edge.get("to_screen_id"))
+        ).lower()
+        disabled_submit = re.search(
+            r"\b(?:send|submit|primary)\b[^.!?]{0,100}\b(?:disabled|inactive)\b"
+            r"|\b(?:disabled|inactive)\b[^.!?]{0,100}\b(?:send|submit|primary)\b",
+            notes,
+        )
+        email_inputs = _pick_inputs("email")
+        if disabled_submit and email_inputs:
+            email = dict(email_inputs[0])
+            email["test_value"] = "invalid-email-format"
+            return {
+                "kind": "input",
+                "locator_key": email["locator_key"],
+                "strategy": email["strategy"],
+                "value": email["value"],
+                "input_fields": [email],
+                "dismiss_keyboard": True,
+                "figma_locator_found": True,
+                "locator_source": "figma_input_fields",
+                "trigger_name": lbl,
+                "semantic_role": sem_role,
+                "validation_on_input": True,
+                "submit_suppressed_by_evidence": True,
+            }
+
     if sem_role == "input" or canon.get("action") == "input":
         kw = "email" if "email" in low else ("password" if "password" in low else None)
         chosen = _pick_inputs(kw)
@@ -879,6 +921,14 @@ def _edge_action(ctx: dict[str, Any], edge: dict[str, Any]) -> dict[str, Any] | 
     evidence = str(edge.get("evidence") or payload.get("evidence") or "").strip().lower()
     ttype = str(trigger.get("type") or "").upper()
     direction = _swipe_direction_from_trigger(trigger, payload)
+    back_label = _clean_prototype_trigger_label(
+        trigger.get("label") or trigger.get("name") or payload.get("dfd_label")
+    ) or "Back"
+    if payload.get("dfd_action") == "back" or (
+        ttype in {"BACK", "DFD_ACTION", "ANDROID_BACK", "IOS_BACK"}
+        and re.match(r"^back\b", back_label, re.IGNORECASE)
+    ):
+        return {"kind": "back", "trigger_name": "Back", "documented_trigger_name": back_label}
     # Source-code launch / automatic transition after local initialization.
     if evidence in _SOURCE_EDGE_EVIDENCE and (
         ttype == "AFTER_TIMEOUT" or _LAUNCH_TRIGGER_RE.match(str(trigger.get("name") or trigger.get("label") or ""))
@@ -1258,13 +1308,19 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
         return [dict(s) for s in cached]
     screens = ctx["screens"]
     entry = ctx["entry"]["screen_id"]
+    resolved_platform = str(ctx.get("platform") or "android").strip().lower()
     steps: list[dict[str, Any]] = [
         {
             "kind": "clean_state_init",
             "text": "Initialize clean app state (clean_run_start: terminate the app and clear app data)",
             "expected": "App is closed with no retained session or data",
+            "resolved_platform": resolved_platform,
+            "platform_handlers": {
+                "android": "terminate_app_then_clear_app_data_or_consume_pre_session_clean",
+                "ios": "xcuitest_no_reset_false_then_terminate_and_launch",
+            },
         },
-        {"kind": "launch", "text": "Launch the application", "expected": "Application process starts"},
+        {"kind": "launch", "text": "Launch the application", "expected": "Application process starts", "resolved_platform": resolved_platform},
     ]
 
     def _sync_target(sid: int, *, is_transient: bool = False) -> dict[str, Any]:
@@ -1333,6 +1389,8 @@ def build_path_steps(ctx: dict[str, Any], path: list[dict[str, Any]], target_scr
                 f"On '{src_name}', verify condition '{trig_lbl}' to reach '{dst_name}' "
                 "(Approved DFD condition/outcome — requires controlled fixture/fault injection; not a UI tap)"
             )
+        elif action.get("kind") == "back":
+            text = f"On '{src_name}', press Back to return to '{dst_name}'"
         elif action.get("kind") == "auto":
             t_sec = action.get("timeout_ms")
             src_meta = _transient_screen_meta(ctx, src.id, explicit_transient=True)
@@ -1533,29 +1591,52 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
                 result["related_clarification_ids"] = _blocking_refs_for_gap(ctx, reach, target_screen_id=target)
         return result
 
-    path = resolve_launch_path(ctx, target)
-    if path is None:
-        reach = _reachable(ctx, entry)
-        key = f"{UNREACHABLE_QUESTION_PREFIX}{target}"
-        dedicated = ctx["clarifs_by_key"].get(key)
-        result["status"] = STATUS_BLOCKED
-        result["blocking_clarification_ids"] = (
-            [dedicated.id] if dedicated is not None and dedicated.status != "dismissed" else []
-        )
-        # Open questions on reachable screens may also open a path, but they are not the direct blocker.
-        result["related_clarification_ids"] = _blocking_refs_for_gap(ctx, reach, target_screen_id=target)
-        result["blocking_gaps"].append(
-            {
-                "gap": "unreachable_target",
+    td = _loads(case.test_data, {})
+    meta = td.get("metadata") if isinstance(td.get("metadata"), dict) else {}
+    platform_waypoints = meta.get("required_navigation_screen_ids_by_platform")
+    raw_waypoints = (
+        platform_waypoints.get(platform)
+        if isinstance(platform_waypoints, dict) and platform in platform_waypoints
+        else meta.get("required_navigation_screen_ids")
+    ) or []
+    waypoints: list[int] = []
+    if isinstance(raw_waypoints, list):
+        try:
+            waypoints = [int(value) for value in raw_waypoints]
+        except (TypeError, ValueError):
+            result["status"] = STATUS_BLOCKED
+            result["blocking_gaps"].append({"gap": "invalid_required_navigation_waypoints", "key": f"nav-path:required-waypoints:{case.case_id}"})
+            return result
+    checkpoints = [entry] + [sid for sid in waypoints if sid != entry] + [target]
+    path: list[dict[str, Any]] = []
+    route_screen_ids = [entry]
+    for next_sid in checkpoints[1:]:
+        if next_sid not in screens:
+            result["status"] = STATUS_BLOCKED
+            result["blocking_gaps"].append({"gap": "missing_required_navigation_screen", "screen_id": next_sid, "key": f"nav-path:required-waypoint:{case.case_id}:{next_sid}"})
+            return result
+        segment = resolve_path_between(ctx, route_screen_ids[-1], next_sid)
+        if segment is None:
+            reach = _reachable(ctx, route_screen_ids[-1])
+            result["status"] = STATUS_BLOCKED
+            key = f"{UNREACHABLE_QUESTION_PREFIX}{next_sid}"
+            dedicated = ctx["clarifs_by_key"].get(key)
+            if dedicated is not None and dedicated.status != "dismissed":
+                result["blocking_clarification_ids"].append(dedicated.id)
+            result["related_clarification_ids"] = _blocking_refs_for_gap(ctx, reach, target_screen_id=next_sid)
+            result["blocking_gaps"].append({
+                "gap": "unreachable_required_navigation_screen" if next_sid != target else "unreachable_target",
                 "key": key,
+                "screen_id": next_sid,
                 "reachable_screen_ids": reach,
                 "has_existing_clarification": bool(result["blocking_clarification_ids"]),
-            }
-        )
-        return result
+            })
+            return result
+        path.extend(segment)
+        route_screen_ids.extend(edge["to_screen_id"] for edge in segment)
 
     result["path_flow_ids"] = [e.get("id") for e in path]
-    result["path_screen_ids"] = [entry] + [e["to_screen_id"] for e in path]
+    result["path_screen_ids"] = route_screen_ids
     for e in path:
         action = _edge_action(ctx, e)
         if action is None:
@@ -1640,8 +1721,6 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
         else:
             cursor = idx
 
-    td = _loads(case.test_data, {})
-    meta = td.get("metadata") if isinstance(td.get("metadata"), dict) else {}
     if meta.get("same_screen_on_error") and ctx["self_edges"].get(target):
         exp = (case.expected_result or "").lower()
         if RESOLUTION_SOURCE_KB_RULE.lower() not in exp and "no unintended navigation" not in exp:
@@ -1657,9 +1736,21 @@ def validate_case(ctx: dict[str, Any], case: TestCase) -> dict[str, Any]:
     return result
 
 
-def resolve_screen_nav_path(ctx: dict[str, Any], screen_id: int | None) -> dict[str, Any]:
+def resolve_screen_nav_path(
+    ctx: dict[str, Any],
+    screen_id: int | None,
+    *,
+    required_navigation_screen_ids: list[int] | None = None,
+) -> dict[str, Any]:
     """Launch-to-screen path for generation templates: ``resolved`` with steps, or ``blocked`` with QA refs."""
-    probe = TestCase(project_id=ctx["project_id"], case_id="__nav_path_probe__", screen_id=screen_id, steps="")
+    probe_data = (
+        _dumps({"metadata": {"required_navigation_screen_ids": required_navigation_screen_ids}})
+        if required_navigation_screen_ids else None
+    )
+    probe = TestCase(
+        project_id=ctx["project_id"], case_id="__nav_path_probe__", screen_id=screen_id,
+        steps="", test_data=probe_data,
+    )
     v = validate_case(ctx, probe)
     if v["status"] == STATUS_BLOCKED or not v["expected_path_steps"]:
         return {"status": "blocked", "steps": [], "blocking_clarification_ids": v["blocking_clarification_ids"]}

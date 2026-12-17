@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import io
 from openpyxl import Workbook
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import sessionmaker
 
-from app.database import SessionLocal
-from app.models import Element, Locator, Project, Screen
+from app.database import Base, SessionLocal
+from app.models import Element, Locator, LocatorEvidence, Project, Screen
 from app.services.excel_locator_reconcile import reconcile_excel_locators
 
 
@@ -97,3 +98,61 @@ def test_excel_reconcile_alias_repeated_ids_and_provenance() -> None:
         assert terms is not None and terms.source == "developer_provided" and terms.figma_element_node_id == "I1:3;20"
         figma_btn = db.scalar(select(Locator).where(Locator.project_id == proj.id, Locator.screen_id == s3.id, Locator.element_key == "onboarding_btn_get_started"))
         assert figma_btn is not None and figma_btn.value == "figma_get_started_btn"
+
+
+def test_new_developer_document_restores_stale_exact_mapping_without_losing_history():
+    engine = create_engine("sqlite:///:memory:", future=True)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine, future=True)()
+    try:
+        proj = Project(name="Stale Locator Reconcile", slug="stale-locator-reconcile")
+        db.add(proj)
+        db.flush()
+        screen = Screen(project_id=proj.id, screen_code="ON_06E", name="ON_06E_Onboarding Step 4 (Sense)", figma_node_id="1:3")
+        db.add(screen)
+        db.flush()
+        element = Element(
+            project_id=proj.id, screen_id=screen.id, element_key="terms_link",
+            name="Terms & Conditions link", type="text", expected_copy="Terms & Conditions",
+            figma_component_node="I1:3;20",
+        )
+        locator = Locator(
+            project_id=proj.id, screen_id=screen.id, element_key="onboarding_link_terms",
+            platform="android", strategy="ID", value="onboarding_link_terms",
+            source="developer_provided", verification_status="figma_extracted",
+            provenance_status="non_figma_unverified", figma_element_node_id="I1:3;20",
+            notes='{"doc_name":"Sprocket_Automation_IDs (2).xlsm","doc_sha256":"old"}',
+        )
+        db.add_all([element, locator])
+        db.flush()
+        evidence = LocatorEvidence(
+            project_id=proj.id, locator_id=locator.id, kind="runtime_diagnostic",
+            result="strategy_mismatch", detail="Preserve audit evidence",
+        )
+        db.add(evidence)
+        db.commit()
+
+        result = reconcile_excel_locators(
+            db, proj.id,
+            file_bytes=_make_xlsx([("ON_06E_Onboarding Step 4 (Sense)", "Terms & Conditions link", "onboarding_link_terms")]),
+            filename="Sprocket_Automation_IDs (5).xlsm",
+            platforms=("android",), apply=True, update_cases_and_scripts=False, actor="test",
+        )
+
+        db.refresh(locator)
+        assert result["totals"]["refreshed_developer_provided"] == 1
+        assert result["totals"]["inserted_developer_provided"] == 0
+        assert locator.id == result["refreshed"][0]["locator_id"]
+        assert locator.value == "onboarding_link_terms"
+        assert locator.strategy == "ID"
+        assert locator.verification_status == "developer_provided"
+        assert locator.provenance_status == "developer_provided"
+        assert "Sprocket_Automation_IDs (5).xlsm" in locator.notes
+        assert "Sprocket_Automation_IDs (2).xlsm" in locator.notes
+        assert db.scalar(select(LocatorEvidence.id).where(LocatorEvidence.locator_id == locator.id)) == evidence.id
+        assert len(db.scalars(select(Locator).where(
+            Locator.project_id == proj.id, Locator.element_key == "onboarding_link_terms",
+        )).all()) == 1
+    finally:
+        db.close()
+        engine.dispose()

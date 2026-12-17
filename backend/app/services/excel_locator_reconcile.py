@@ -397,6 +397,7 @@ def reconcile_excel_locators(
         )
 
     matched_records: list[dict[str, Any]] = []
+    refreshed_records: list[dict[str, Any]] = []
     inserted_records: list[dict[str, Any]] = []
     conflicting_records: list[dict[str, Any]] = []
     unresolved_records: list[dict[str, Any]] = []
@@ -431,6 +432,70 @@ def reconcile_excel_locators(
 
             if aid in by_val:
                 existing = by_val[aid]
+                # A newer, project-scoped developer document can restore a matching
+                # developer row whose status was corrupted by runtime diagnostics.
+                # Never refresh Figma rows or rows already superseded by a higher source.
+                if existing.source == SOURCE and existing.provenance_status not in {
+                    "superseded_by_figma", "superseded_by_developer", "not_in_app",
+                    "retired_not_in_current_doc", "removed_in_figma",
+                }:
+                    element_node = matched_el.figma_component_node if matched_el else None
+                    node_matches = not (
+                        existing.figma_element_node_id
+                        and element_node
+                        and existing.figma_element_node_id != element_node
+                    )
+                    prior_notes = existing.notes or ""
+                    try:
+                        prior_payload = json.loads(prior_notes)
+                    except (TypeError, json.JSONDecodeError):
+                        prior_payload = {}
+                    document_changed = (
+                        str(prior_payload.get("doc_sha256") or "") != parsed["sha256"]
+                        or str(prior_payload.get("doc_name") or "") != parsed["filename"]
+                    )
+                    needs_refresh = (
+                        existing.verification_status not in {"developer_provided", "verified", "mapped", "imported"}
+                        or existing.provenance_status != PROV
+                        or existing.strategy != PLATFORM_STRATEGY.get(plat, "ID")
+                        or document_changed
+                    )
+                    if node_matches and needs_refresh:
+                        refresh_info = {
+                            **row,
+                            "platform": plat,
+                            "screen_id": sc.id,
+                            "screen_name": sc.name,
+                            "screen_match_method": res["method"],
+                            "locator_id": existing.id,
+                            "previous_status": existing.verification_status,
+                            "previous_provenance": existing.provenance_status,
+                            "status": "refreshed_developer_provided" if apply else "would_refresh_developer_provided",
+                        }
+                        if apply:
+                            notes_payload = {
+                                "label": LABEL,
+                                "resolution_source": RESOLUTION_SOURCE,
+                                "doc_name": parsed["filename"],
+                                "doc_sha256": parsed["sha256"],
+                                "sheet_name": parsed["sheet_name"],
+                                "excel_row": row["row_number"],
+                                "excel_screen": xl_scr,
+                                "excel_element": xl_el,
+                                "screen_match_method": res["method"],
+                                "screen_match_evidence": res["evidence"],
+                                "element_match_reason": el_reason,
+                                "previous_mapping_notes": prior_notes,
+                            }
+                            existing.strategy = PLATFORM_STRATEGY.get(plat, "ID")
+                            existing.verification_status = STATUS
+                            existing.provenance_status = PROV
+                            existing.figma_screen_node_id = existing.figma_screen_node_id or sc.figma_node_id
+                            existing.figma_element_node_id = existing.figma_element_node_id or element_node
+                            existing.figma_element_name = existing.figma_element_name or (matched_el.name if matched_el else xl_el)
+                            existing.notes = json.dumps(notes_payload, ensure_ascii=False)
+                            affected_screen_ids.add(sc.id)
+                        refreshed_records.append(refresh_info)
                 matched_records.append({
                     **row,
                     "platform": plat,
@@ -650,11 +715,13 @@ def reconcile_excel_locators(
             "unique_ids": parsed["unique_ids"],
             "source_screens": parsed["unique_screens"],
             "matched_existing": len(matched_records),
+            "refreshed_developer_provided": len(refreshed_records),
             "inserted_developer_provided": len(inserted_records),
             "conflicting": len(conflicting_records),
             "unresolved": len(unresolved_records),
         },
         "screen_alias_resolutions": alias_summary,
+        "refreshed": refreshed_records,
         "inserted": inserted_records,
         "conflicting": conflicting_records,
         "unresolved": unresolved_records,
